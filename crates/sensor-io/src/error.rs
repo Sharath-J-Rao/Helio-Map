@@ -35,4 +35,13 @@ pub enum SensorIoError {
 
     #[error("invalid raster buffer length: expected {expected}, got {actual}")]
     BufferLengthMismatch { expected: usize, actual: usize },
+
+    #[error("missing required FLIR calibration parameter: {0}")]
+    MissingCalibrationParam(&'static str),
+
+    #[error("invalid FLIR calibration parameter {name}: {value}")]
+    InvalidCalibrationParam { name: &'static str, value: f64 },
+
+    #[error("unsupported sensor profile: make={make}, model={model}")]
+    UnsupportedSensor { make: String, model: String },
 }
