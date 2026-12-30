@@ -43,6 +43,10 @@ pub struct CliArgs {
     /// Calibrated focal length in pixels (fx = fy). Defaults to nominal M3T 758.33 px.
     #[arg(long, default_value_t = 758.3333)]
     pub fx: f64,
+
+    /// Radial lens distortion coefficient k1 (`x_d = x_u * (1 + k1 * r^2)`).
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    pub k1: f64,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

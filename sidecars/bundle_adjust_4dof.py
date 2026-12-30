@@ -30,6 +30,7 @@ def run_bundle_adjust(
     epsg: int = 32610,
     min_overlap: float = 0.15,
     min_inliers: int = 12,
+    k1: float = -0.20,
 ) -> dict:
     t0 = time.time()
     rows = [
@@ -125,18 +126,31 @@ def run_bundle_adjust(
             cand_edges.append((i, j))
 
     # Step 4: Match ALL pairs via 4-DOF RANSAC (`estimateAffinePartial2D`) -> keep pairwise tie-points!
+    def undistort_norm(pts_uv):
+        xd = (pts_uv[:, 0] - cx) / fx_cal
+        yd = (pts_uv[:, 1] - cy) / fx_cal
+        xu, yu = xd.copy(), yd.copy()
+        if abs(k1) > 1e-9:
+            for _ in range(3):
+                f = 1.0 + k1 * (xu * xu + yu * yu)
+                xu = xd / f
+                yu = yd / f
+        return xu, yu
+
     def cam_to_world(pts_uv, e_c, n_c, a_c, y_deg):
         rad = math.radians(y_deg)
         cyaw, syaw = math.cos(rad), math.sin(rad)
-        e0 = ((pts_uv[:, 0] - cx) / fx_cal) * a_c
-        n0 = -((pts_uv[:, 1] - cy) / fx_cal) * a_c
+        xu, yu = undistort_norm(pts_uv)
+        e0 = xu * a_c
+        n0 = -yu * a_c
         return np.column_stack([e_c + e0 * cyaw + n0 * syaw, n_c - e0 * syaw + n0 * cyaw])
 
     def cam_offsets(pts_uv, a_c, y_deg):
         rad = math.radians(y_deg)
         cyaw, syaw = math.cos(rad), math.sin(rad)
-        e0 = ((pts_uv[:, 0] - cx) / fx_cal) * a_c
-        n0 = -((pts_uv[:, 1] - cy) / fx_cal) * a_c
+        xu, yu = undistort_norm(pts_uv)
+        e0 = xu * a_c
+        n0 = -yu * a_c
         return e0 * cyaw + n0 * syaw, -e0 * syaw + n0 * cyaw
 
     edge_matches = []  # (i, j, pts_i_uv, pts_j_uv)
@@ -273,6 +287,7 @@ def run_bundle_adjust(
     return {
         "frames": n,
         "calibrated_fx_px": round(fx_cal, 2),
+        "k1": k1,
         "matched_edges": len(edge_matches),
         "connected_frames": len({x for m in edge_matches for x in (m[0], m[1])}),
         "total_tie_points": int(sum(len(m[2]) for m in edge_matches)),
@@ -292,6 +307,7 @@ if __name__ == "__main__":
     p.add_argument("--metadata-csv", required=True)
     p.add_argument("--cache-dir", required=True)
     p.add_argument("--out-csv", required=True)
+    p.add_argument("--k1", type=float, default=-0.20)
     args = p.parse_args()
-    stats = run_bundle_adjust(Path(args.metadata_csv), Path(args.cache_dir), Path(args.out_csv))
+    stats = run_bundle_adjust(Path(args.metadata_csv), Path(args.cache_dir), Path(args.out_csv), k1=args.k1)
     print(json.dumps(stats, indent=2))

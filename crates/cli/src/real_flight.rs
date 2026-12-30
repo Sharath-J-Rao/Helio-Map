@@ -27,6 +27,7 @@ pub struct AerialFrameRow {
 }
 
 /// Runs the Phase 2 real aerial DJI M3T strip pipeline using cached `dji_irp.exe` Float32 frames.
+#[allow(clippy::too_many_arguments)]
 pub fn run_real_aerial_m3t(
     csv_path: &Path,
     cache_dir: &Path,
@@ -35,6 +36,7 @@ pub fn run_real_aerial_m3t(
     run_id: &str,
     gsd_m: f64,
     fx_px: f64,
+    k1: f64,
 ) -> Result<RunManifest> {
     let all_rows = parse_metadata_csv(csv_path)?;
     if all_rows.is_empty() {
@@ -156,6 +158,7 @@ pub fn run_real_aerial_m3t(
             row.width,
             row.height,
             &intr,
+            k1,
             pose,
             bb,
             &spec,
@@ -281,6 +284,7 @@ fn warp_frame_nearest_nadir(
     fw: usize,
     fh: usize,
     intr: &PinholeIntrinsics,
+    k1: f64,
     pose: &FramePose,
     bb: &FootprintBbox,
     spec: &MosaicGridSpec,
@@ -311,11 +315,15 @@ fn warp_frame_nearest_nadir(
         for gx in x0..x1 {
             let e = spec.origin_easting + (gx as f64 + 0.5) * spec.gsd_m;
             let de = e - pose.easting;
-            // Inverse yaw clockwise rotation: ENU -> camera horizontal plane (cam_x=+E0, cam_y=-N0).
+            // Inverse yaw clockwise rotation: ENU -> camera normalized plane (xn, yn).
             let e0 = de * cy - dn * sy;
             let n0 = de * sy + dn * cy;
-            let u = intr.cx + (e0 / alt) * intr.fx;
-            let v = intr.cy + (-n0 / alt) * intr.fy;
+            let xn = e0 / alt;
+            let yn = -n0 / alt;
+            let r2 = xn * xn + yn * yn;
+            let dist_factor = 1.0 + k1 * r2;
+            let u = intr.cx + xn * dist_factor * intr.fx;
+            let v = intr.cy + yn * dist_factor * intr.fy;
             if u < 0.0 || v < 0.0 || u >= fw as f64 || v >= fh as f64 {
                 continue;
             }

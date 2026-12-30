@@ -290,8 +290,11 @@ function render() {
   jobStatus.textContent = lastLog;
 
   const buildBtn = document.getElementById("run-sift-btn");
+  const cancelBtn = document.getElementById("cancel-job-btn");
   const buildHint = document.getElementById("build-hint");
   buildBtn.disabled = job.running || !appState.has_cached_ir;
+  cancelBtn.hidden = !job.running;
+  cancelBtn.disabled = !job.running || job.stage === "Cancelling";
   if (!appState.has_cached_ir) {
     buildHint.hidden = false;
     buildHint.textContent = "Add a decoded flight strip first.";
@@ -330,6 +333,10 @@ async function startJob(kind) {
 
 document.getElementById("run-sift-btn").addEventListener("click", () => startJob("stitch_cached"));
 document.getElementById("run-test-btn").addEventListener("click", () => startJob("test"));
+document.getElementById("cancel-job-btn").addEventListener("click", async () => {
+  await fetch("/api/cancel", { method: "POST" });
+  await fetchState();
+});
 
 const dropzone = document.getElementById("dropzone");
 const fileInput = document.getElementById("file-input");

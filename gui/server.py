@@ -24,6 +24,8 @@ CACHE_DIR = FILES_DIR / "cache"
 HELIOMAP_EXE = ROOT / "target" / "release" / "heliomap.exe"
 
 STATE_LOCK = threading.Lock()
+ACTIVE_PROC: subprocess.Popen | None = None
+CANCEL_REQUESTED = False
 JOB_STATE = {
     "running": False,
     "stage": "Idle",
@@ -99,55 +101,87 @@ def _render_preview_if_missing(run_dir: Path) -> Path | None:
         return None
 
 
+def _run_subprocess(cmd: list[str], cwd: str) -> tuple[int, str, str]:
+    global ACTIVE_PROC
+    with STATE_LOCK:
+        if CANCEL_REQUESTED:
+            return (-1, "", "Cancelled")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)
+        ACTIVE_PROC = proc
+    out, err = proc.communicate()
+    with STATE_LOCK:
+        if ACTIVE_PROC is proc:
+            ACTIVE_PROC = None
+    return (proc.returncode, out, err)
+
+
 def _run_job(kind: str, gsd: float) -> None:
     try:
         if kind == "test":
             _append_log("Running synthetic vertical-slice check…", "Synthetic Test", 25)
             cmd = [str(HELIOMAP_EXE), "--workspace-root", str(ROOT), "--mode", "test", "--run-id", "latest"]
-            res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT))
-            _append_log(res.stdout.strip() or res.stderr.strip(), "Done" if res.returncode == 0 else "Failed", 100)
+            rc, out, err = _run_subprocess(cmd, str(ROOT))
             with STATE_LOCK:
-                JOB_STATE["last_exit"] = res.returncode
+                cancelled = CANCEL_REQUESTED
+            if cancelled:
+                _append_log("Job cancelled by user.", "Cancelled", 0)
+            else:
+                _append_log(out.strip() or err.strip(), "Done" if rc == 0 else "Failed", 100)
+            with STATE_LOCK:
+                JOB_STATE["last_exit"] = rc
             return
 
         if kind == "stitch_cached":
-            run_id = f"ir_sift_{int(round(gsd * 100)):02d}cm"
-            solved = CACHE_DIR / "ir_poses_sift.csv"
+            run_id = f"ir_k1_{int(round(gsd * 100)):02d}cm"
+            solved = CACHE_DIR / "ir_poses_k1.csv"
             if not solved.exists():
-                _append_log("Solving SIFT + RANSAC pose graph…", "Aligning", 20)
-                subprocess.run(
+                _append_log("Solving 4-DOF + k1 bundle adjustment…", "Aligning", 20)
+                rc, out, err = _run_subprocess(
                     [
-                        "python", str(ROOT / "sidecars" / "align_sift_ransac.py"),
+                        "python", str(ROOT / "sidecars" / "bundle_adjust_4dof.py"),
                         "--metadata-csv", str(CACHE_DIR / "ir_metadata.csv"),
                         "--cache-dir", str(CACHE_DIR / "decoded_ir"),
                         "--out-csv", str(solved),
+                        "--k1", "-0.20",
                     ],
-                    check=True, cwd=str(ROOT),
+                    str(ROOT),
                 )
-            _append_log(f"Running heliomap.exe at {gsd:.2f} m/px GSD…", "Warping", 55)
-            res = subprocess.run(
+                if rc != 0:
+                    _append_log(err.strip() or "Alignment cancelled/failed.", "Cancelled" if CANCEL_REQUESTED else "Failed", 0)
+                    return
+            _append_log(f"Running heliomap.exe (k1=-0.20) at {gsd:.2f} m/px GSD…", "Warping", 55)
+            rc, out, err = _run_subprocess(
                 [
                     str(HELIOMAP_EXE), "--workspace-root", str(ROOT), "--mode", "production",
                     "--run-id", run_id, "--metadata-csv", str(solved), "--gsd", str(gsd),
+                    "--fx", "819.25", "--k1", "-0.20",
                 ],
-                capture_output=True, text=True, cwd=str(ROOT),
+                str(ROOT),
             )
-            _append_log(res.stdout.strip() or res.stderr.strip(), "Packaging COG", 80)
-            if res.returncode == 0:
+            with STATE_LOCK:
+                cancelled = CANCEL_REQUESTED
+            if cancelled:
+                _append_log("Job cancelled by user.", "Cancelled", 0)
+                return
+            _append_log(out.strip() or err.strip(), "Packaging COG", 80)
+            if rc == 0:
                 out_dir = OUTPUTS_DIR / run_id
-                subprocess.run(
+                rc2, _, err2 = _run_subprocess(
                     [
                         "python", str(ROOT / "sidecars" / "cog_validator" / "package_and_validate_cog.py"),
                         str(out_dir / "orthomosaic_measured_f32.tif"),
                         str(out_dir / "orthomosaic_measured_cog.tif"),
                         "--georef", str(out_dir / "grid_georef.json"),
                     ],
-                    check=True, cwd=str(ROOT),
+                    str(ROOT),
                 )
+                if rc2 != 0:
+                    _append_log(err2.strip() or "COG step cancelled/failed.", "Cancelled" if CANCEL_REQUESTED else "Failed", 0)
+                    return
                 _render_preview_if_missing(out_dir)
                 _append_log(f"Complete -> files/outputs/{run_id}/", "Done", 100)
             with STATE_LOCK:
-                JOB_STATE["last_exit"] = res.returncode
+                JOB_STATE["last_exit"] = rc
     except Exception as exc:
         _append_log(f"Error: {exc}", "Failed", 0)
         with STATE_LOCK:
@@ -305,7 +339,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        global CANCEL_REQUESTED
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/api/cancel", "/api/v1/heliorise/jobs/cancel"):
+            with STATE_LOCK:
+                CANCEL_REQUESTED = True
+                proc = ACTIVE_PROC
+                JOB_STATE["stage"] = "Cancelling"
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            return self._send_json({"cancelling": True})
+
         if parsed.path in ("/api/run", "/api/v1/heliorise/jobs"):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length) or b"{}")
@@ -314,6 +361,7 @@ class Handler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 if JOB_STATE["running"]:
                     return self._send_json({"error": "A job is already running"}, 409)
+                CANCEL_REQUESTED = False
                 JOB_STATE.update({"running": True, "stage": "Starting", "progress": 5, "log": [], "last_exit": None})
             threading.Thread(target=_run_job, args=(kind, gsd), daemon=True).start()
             return self._send_json({"started": True, "kind": kind, "gsd": gsd})

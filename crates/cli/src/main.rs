@@ -40,6 +40,7 @@ fn main() -> Result<()> {
             &args.run_id,
             args.gsd,
             args.fx,
+            args.k1,
         )?;
         println!(
             "Helio Map v17.3 real M3T mosaic complete -> {:?} (ingested={}, quarantined={}, comps={}, valid={}, filled={}, peak_delta={:+.3}°C)",
