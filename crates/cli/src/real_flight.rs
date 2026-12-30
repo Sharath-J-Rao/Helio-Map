@@ -34,6 +34,7 @@ pub fn run_real_aerial_m3t(
     quarantine_path: &Path,
     run_id: &str,
     gsd_m: f64,
+    fx_px: f64,
 ) -> Result<RunManifest> {
     let all_rows = parse_metadata_csv(csv_path)?;
     if all_rows.is_empty() {
@@ -65,7 +66,7 @@ pub fn run_real_aerial_m3t(
     let (zone, _is_north, epsg) = auto_detect_utm_epsg(mean_lat, mean_lon)?;
 
     // Nominal M3T intrinsics: 9.1 mm focal length / 12 um pixel pitch = 758.33 px.
-    let intr = PinholeIntrinsics::new(758.3333, 758.3333, 320.0, 256.0, 640, 512)?;
+    let intr = PinholeIntrinsics::new(fx_px, fx_px, 320.0, 256.0, 640, 512)?;
     let plane = FlatPlane::new(0.0, VerticalDatum::LocalArbitrary);
 
     let mut poses = Vec::with_capacity(nadir_rows.len());

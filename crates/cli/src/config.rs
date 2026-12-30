@@ -39,6 +39,10 @@ pub struct CliArgs {
     /// Output ground sample distance (meters/pixel).
     #[arg(long, default_value_t = 0.10)]
     pub gsd: f64,
+
+    /// Calibrated focal length in pixels (fx = fy). Defaults to nominal M3T 758.33 px.
+    #[arg(long, default_value_t = 758.3333)]
+    pub fx: f64,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
