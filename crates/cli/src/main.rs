@@ -41,7 +41,7 @@ fn main() -> Result<()> {
             args.gsd,
         )?;
         println!(
-            "FeatherMap v17.3 real M3T mosaic complete -> {:?} (ingested={}, quarantined={}, comps={}, valid={}, filled={}, peak_delta={:+.3}°C)",
+            "Helio Map v17.3 real M3T mosaic complete -> {:?} (ingested={}, quarantined={}, comps={}, valid={}, filled={}, peak_delta={:+.3}°C)",
             run_dir,
             manifest.frames_ingested,
             manifest.frames_quarantined,
@@ -80,7 +80,7 @@ fn main() -> Result<()> {
     manifest.write_json(&run_dir.join("run_manifest.json"))?;
 
     println!(
-        "FeatherMap v17.3 vertical slice complete -> {:?} (valid={}, filled={}, peak_delta={:+.3}°C)",
+        "Helio Map v17.3 vertical slice complete -> {:?} (valid={}, filled={}, peak_delta={:+.3}°C)",
         run_dir,
         manifest.sample_transfer.measured_valid_pixels,
         manifest.sample_transfer.continuous_filled_pixels,

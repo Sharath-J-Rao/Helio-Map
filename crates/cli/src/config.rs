@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// CLI arguments for the FeatherMap v17.3 vertical slice.
+/// CLI arguments for the Helio Map v17.3 vertical slice.
 #[derive(Debug, Parser)]
 #[command(
-    name = "feathermap",
-    about = "FeatherMap v17.3 Thermal Orthomosaic Engine"
+    name = "heliomap",
+    about = "Helio Map v17.3 Thermal Orthomosaic Engine"
 )]
 pub struct CliArgs {
     /// Workspace root containing the automatic `files/` folder.
