@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Declare supported color schemes early to minimize FOUC -->
+  <meta name="color-scheme" content="light dark">
+  <title>Helio Map — Thermal Orthomosaic Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">HM</span>
+        <div>
+          <h1>Helio Map</h1>
+          <p class="subtitle">Radiometric Thermal Orthomosaic Engine · v17.3</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-ghost" command="show-modal" commandfor="sensors-dialog">
+          Sensors (15)
+        </button>
+        <button type="button" class="btn btn-ghost" command="show-modal" commandfor="quarantine-dialog">
+          Quarantine <span id="quar-badge" class="badge">0</span>
+        </button>
+        <button type="button" class="btn btn-primary" command="show-modal" commandfor="manifest-dialog">
+          Run Manifest
+        </button>
+      </div>
+    </header>
+
+    <aside class="sidebar" aria-label="Workspace controls">
+      <section class="panel">
+        <h2>Runs</h2>
+        <label class="sr-only" for="run-select">Select orthomosaic run</label>
+        <select id="run-select" class="input"></select>
+        <div class="view-toggle" role="group" aria-label="Preview layer">
+          <button type="button" class="btn btn-small active" data-view="measured">Measured</button>
+          <button type="button" class="btn btn-small" data-view="zoom" id="zoom-btn">Before / After</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Run Pipeline</h2>
+        <label class="field-label" for="gsd-select">Output GSD</label>
+        <select id="gsd-select" class="input">
+          <option value="0.10" selected>0.10 m/px (Fast overview)</option>
+          <option value="0.05">0.05 m/px (High detail)</option>
+          <option value="0.03">0.03 m/px (Native M3T)</option>
+        </select>
+        <div class="btn-stack">
+          <button type="button" id="run-sift-btn" class="btn btn-primary">
+            Re-stitch SIFT + COG
+          </button>
+          <button type="button" id="run-test-btn" class="btn btn-ghost">
+            Run Synthetic Self-Test
+          </button>
+        </div>
+        <div class="progress-wrap">
+          <div class="progress-head">
+            <label for="job-progress" id="job-stage">Idle</label>
+            <span id="job-pct">0%</span>
+          </div>
+          <progress id="job-progress" max="100" value="0"></progress>
+          <p id="job-status" class="status-text" role="status" aria-live="polite">Ready.</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Add Frames</h2>
+        <label class="dropzone" id="dropzone" for="file-input">
+          <span>Drop DJI / FLIR images here or click to browse</span>
+          <small>Saved automatically to <code>files/inputs/</code></small>
+        </label>
+        <input id="file-input" type="file" multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
+        <p id="inputs-summary" class="status-text">0 frames in files/inputs/</p>
+      </section>
+    </aside>
+
+    <main class="workspace">
+      <section class="kpi-grid" aria-label="Active run metrics">
+        <article class="kpi-card">
+          <span class="kpi-label">Frames Ingested</span>
+          <strong class="kpi-value" id="kpi-ingested">—</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Quarantined</span>
+          <strong class="kpi-value" id="kpi-quarantined">—</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">CRS / Grid</span>
+          <strong class="kpi-value" id="kpi-epsg">—</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Measured Pixels</span>
+          <strong class="kpi-value" id="kpi-valid">—</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Flagged Fill</span>
+          <strong class="kpi-value" id="kpi-filled">—</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Resampling</span>
+          <strong class="kpi-value" id="kpi-resampling">NEAREST</strong>
+        </article>
+      </section>
+
+      <section class="viewer-card">
+        <div class="viewer-header">
+          <h2 id="viewer-title">Orthomosaic Preview</h2>
+          <span class="pill" id="viewer-pill">Authoritative Measured Raster</span>
+        </div>
+        <div class="viewer-stage">
+          <img id="preview-img" alt="Helio Map thermal orthomosaic preview">
+          <p id="preview-empty" class="empty-msg" hidden>No preview available for this run yet.</p>
+        </div>
+        <div class="file-chips" id="file-chips" aria-label="Generated files"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native modal dialogs (no role="dialog" / aria-modal per modern-web-guidance) -->
+  <dialog id="sensors-dialog" closedby="any" aria-labelledby="sensors-title">
+    <div class="dialog-head">
+      <h1 id="sensors-title">Supported DJI &amp; FLIR Drones</h1>
+      <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
+    </div>
+    <p class="dialog-note">Honest v17.3 support tiers: models remain Candidate until real sample parity is verified.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Vendor</th><th>Model</th><th>Resolution</th><th>Decoder</th><th>Status</th></tr>
+        </thead>
+        <tbody id="sensors-tbody"></tbody>
+      </table>
+    </div>
+  </dialog>
+
+  <dialog id="quarantine-dialog" closedby="any" aria-labelledby="quar-title">
+    <div class="dialog-head">
+      <h1 id="quar-title">Quarantined Frames</h1>
+      <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
+    </div>
+    <p class="dialog-note">Frames isolated into <code>files/quarantine/quarantined_frames.json</code> so oblique or corrupt captures never distort the orthomosaic.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>File</th><th>Reason</th></tr></thead>
+        <tbody id="quar-tbody"></tbody>
+      </table>
+    </div>
+  </dialog>
+
+  <dialog id="manifest-dialog" closedby="any" aria-labelledby="manifest-title">
+    <div class="dialog-head">
+      <h1 id="manifest-title">Run Manifest</h1>
+      <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
+    </div>
+    <pre id="manifest-pre" class="code-box">{}</pre>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>
