@@ -161,11 +161,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         return
 
+    def _cors_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self._cors_headers()
+        self.end_headers()
+
     def _send_json(self, payload: object, code: int = 200) -> None:
         body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._cors_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -178,12 +189,67 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", mime or "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
+        self._cors_headers()
         self.end_headers()
         self.wfile.write(data)
+
+    def _connector_runs_payload(self) -> list[dict]:
+        runs = []
+        if not OUTPUTS_DIR.exists():
+            return runs
+        for d in sorted(OUTPUTS_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if not d.is_dir():
+                continue
+            man_p = d / "run_manifest.json"
+            geo_p = d / "grid_georef.json"
+            manifest = json.loads(man_p.read_text(encoding="utf-8")) if man_p.exists() else None
+            georef = json.loads(geo_p.read_text(encoding="utf-8")) if geo_p.exists() else None
+            base = f"/api/v1/heliorise/runs/{d.name}/artifacts"
+            files = {f.name: f"{base}/{f.name}" for f in d.iterdir() if f.is_file()}
+            runs.append({
+                "run_id": d.name,
+                "epsg": georef.get("epsg") if georef else (manifest.get("epsg") if manifest else None),
+                "gsd_m": georef.get("gsd_m") if georef else None,
+                "nodata": georef.get("nodata", -9999.0) if georef else -9999.0,
+                "primary_measurement_url": files.get("orthomosaic_measured_cog.tif"),
+                "continuous_display_url": files.get("orthomosaic_continuous_cog.tif"),
+                "estimated_fill_mask_url": files.get("estimated_fill_mask_u8.tif"),
+                "manifest": manifest,
+                "artifacts": files,
+            })
+        return runs
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/v1/heliorise/health":
+            with STATE_LOCK:
+                running = JOB_STATE["running"]
+            return self._send_json({
+                "service": "helio-map",
+                "connector_version": "1.0",
+                "spec_version": "v17.3",
+                "engine_ready": HELIOMAP_EXE.exists(),
+                "supported_sensors": len(SENSOR_REGISTRY),
+                "job_running": running,
+                "stats_policy": "Use primary_measurement_url (true NoData) or mask estimated_fill_mask_u8 == 0",
+            })
+
+        if path == "/api/v1/heliorise/runs":
+            return self._send_json({"runs": self._connector_runs_payload()})
+
+        if path.startswith("/api/v1/heliorise/runs/") and "/artifacts/" in path:
+            rest = path[len("/api/v1/heliorise/runs/"):]
+            run_id, _, filename = rest.partition("/artifacts/")
+            target = (OUTPUTS_DIR / run_id / Path(filename).name).resolve()
+            if OUTPUTS_DIR.resolve() not in target.parents:
+                return self.send_error(HTTPStatus.FORBIDDEN)
+            return self._send_file(target)
+
+        if path == "/api/v1/heliorise/jobs/current":
+            with STATE_LOCK:
+                return self._send_json(dict(JOB_STATE))
 
         if path == "/api/state":
             runs = []
@@ -239,7 +305,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/run":
+        if parsed.path in ("/api/run", "/api/v1/heliorise/jobs"):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length) or b"{}")
             kind = body.get("kind", "test")
