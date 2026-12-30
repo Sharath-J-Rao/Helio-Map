@@ -7,3 +7,5 @@
 /files/models/**/*.onnx
 *.tmp
 *.raw
+__pycache__/
+*.pyc
