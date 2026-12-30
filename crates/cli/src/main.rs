@@ -1,4 +1,5 @@
 mod config;
+mod real_flight;
 
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -7,6 +8,7 @@ use ortho_core::{
     build_strip_edges, connected_components, select_observation, CandidateObservation, Celsius,
     ImageId, QcStatus, ResamplingPolicy, RuntimeMode,
 };
+use real_flight::run_real_aerial_m3t;
 use sensor_io::{
     write_f32_tiff, write_u16_tiff, write_u32_tiff, write_u8_tiff, DualMosaicOutput,
     MosaicGridSpec, QuarantineReport, RunManifest, SampleTransferSummary, WorkspaceLayout,
@@ -24,14 +26,40 @@ fn main() -> Result<()> {
     let _cfg = load_config(cfg_path)?;
 
     let run_dir = layout.run_output_dir(&args.run_id)?;
-    let quarantine = QuarantineReport::default();
+    let quarantine_path = layout.quarantine_dir.join("quarantined_frames.json");
 
+    if let Some(csv_path) = args.metadata_csv.as_deref() {
+        let cache_dir = args
+            .decoded_cache
+            .unwrap_or_else(|| layout.cache_dir.join("decoded_ir"));
+        let manifest = run_real_aerial_m3t(
+            csv_path,
+            &cache_dir,
+            &run_dir,
+            &quarantine_path,
+            &args.run_id,
+            args.gsd,
+        )?;
+        println!(
+            "FeatherMap v17.3 real M3T mosaic complete -> {:?} (ingested={}, quarantined={}, comps={}, valid={}, filled={}, peak_delta={:+.3}°C)",
+            run_dir,
+            manifest.frames_ingested,
+            manifest.frames_quarantined,
+            manifest.connected_components,
+            manifest.sample_transfer.measured_valid_pixels,
+            manifest.sample_transfer.continuous_filled_pixels,
+            manifest.sample_transfer.peak_delta_celsius
+        );
+        return Ok(());
+    }
+
+    let quarantine = QuarantineReport::default();
     let input_frames = collect_input_images(&layout.inputs_dir)?;
     if input_frames.is_empty() && mode == RuntimeMode::Production {
-        quarantine.write_json(&layout.quarantine_dir.join("quarantined_frames.json"))?;
+        quarantine.write_json(&quarantine_path)?;
         bail!(
             "No input R-JPEG frames found in {:?}. Place DJI M3T frames in files/inputs/ \
-             or run with `--mode test` to execute the synthetic vertical-slice check.",
+             or pass `--metadata-csv` for real aerial stitching, or `--mode test`.",
             layout.inputs_dir
         );
     }
@@ -39,17 +67,16 @@ fn main() -> Result<()> {
     let (output, manifest) = if mode == RuntimeMode::Test {
         run_synthetic_vertical_slice(&args.run_id, &run_dir)?
     } else {
-        quarantine.write_json(&layout.quarantine_dir.join("quarantined_frames.json"))?;
+        quarantine.write_json(&quarantine_path)?;
         bail!(
-            "Found {} frame(s) in {:?}. Real aerial M3T GPS/gimbal XMP ingestion is gated on \
-             Phase 2 aerial flight strip validation (see docs/phase0a_feasibility_scorecard.md).",
+            "Found {} frame(s) in {:?}. Pass `--metadata-csv` to run the Phase 2 aerial M3T pipeline.",
             input_frames.len(),
             layout.inputs_dir
         );
     };
 
     write_dual_bundle(&run_dir, &output)?;
-    quarantine.write_json(&layout.quarantine_dir.join("quarantined_frames.json"))?;
+    quarantine.write_json(&quarantine_path)?;
     manifest.write_json(&run_dir.join("run_manifest.json"))?;
 
     println!(

@@ -27,6 +27,18 @@ pub struct CliArgs {
     /// Optional explicit run ID under `files/outputs/<run_id>/`.
     #[arg(long, default_value = "latest")]
     pub run_id: String,
+
+    /// Optional `exiftool -n -csv` metadata file for real aerial M3T strip stitching.
+    #[arg(long)]
+    pub metadata_csv: Option<PathBuf>,
+
+    /// Optional decoded Float32 cache directory (defaults to `files/cache/decoded_ir`).
+    #[arg(long)]
+    pub decoded_cache: Option<PathBuf>,
+
+    /// Output ground sample distance (meters/pixel).
+    #[arg(long, default_value_t = 0.10)]
+    pub gsd: f64,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
