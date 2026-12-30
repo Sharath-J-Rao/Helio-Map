@@ -259,7 +259,7 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     man_p = d / "run_manifest.json"
                     manifest = json.loads(man_p.read_text(encoding="utf-8")) if man_p.exists() else None
-                    has_zoom = (d / "before_after_sift_zoom.png").exists()
+                    has_zoom = (d / "before_after_ba_zoom.png").exists() or (d / "before_after_sift_zoom.png").exists()
                     runs.append({
                         "id": d.name,
                         "manifest": manifest,
@@ -293,7 +293,8 @@ class Handler(BaseHTTPRequestHandler):
                 if OUTPUTS_DIR.resolve() not in run_dir.parents:
                     return self.send_error(HTTPStatus.FORBIDDEN)
                 if kind == "zoom":
-                    return self._send_file(run_dir / "before_after_sift_zoom.png")
+                    ba_zoom = run_dir / "before_after_ba_zoom.png"
+                    return self._send_file(ba_zoom if ba_zoom.exists() else run_dir / "before_after_sift_zoom.png")
                 img = _render_preview_if_missing(run_dir)
                 return self._send_file(img) if img else self.send_error(HTTPStatus.NOT_FOUND)
 

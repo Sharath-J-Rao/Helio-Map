@@ -1,6 +1,15 @@
 let appState = null;
 let activeView = "measured";
 let pollTimer = null;
+let lastPreviewKey = "";
+
+// Pan / zoom state for the interactive thermal canvas
+let scale = 1;
+let panX = 0;
+let panY = 0;
+let dragging = false;
+let dragStartX = 0;
+let dragStartY = 0;
 
 const runSelect = document.getElementById("run-select");
 const zoomBtn = document.getElementById("zoom-btn");
@@ -13,6 +22,11 @@ const jobProgress = document.getElementById("job-progress");
 const jobStage = document.getElementById("job-stage");
 const jobPct = document.getElementById("job-pct");
 const jobStatus = document.getElementById("job-status");
+const viewport = document.getElementById("canvas-viewport");
+const canvasInner = document.getElementById("canvas-inner");
+const zoomReadout = document.getElementById("zoom-readout");
+const cursorHud = document.getElementById("cursor-hud");
+const themeToggle = document.getElementById("theme-toggle");
 
 // Light-dismiss fallback for browsers without native <dialog closedby="any">
 if (!("closedBy" in HTMLDialogElement.prototype)) {
@@ -27,14 +41,149 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
   }
 }
 
+function applyTransform() {
+  canvasInner.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+  zoomReadout.textContent = `${Math.round(scale * 100)}%`;
+}
+
+function resetView() {
+  scale = 1;
+  panX = 0;
+  panY = 0;
+  applyTransform();
+}
+
+function zoomBy(factor) {
+  scale = Math.min(8, Math.max(0.5, scale * factor));
+  applyTransform();
+}
+
+viewport.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  zoomBy(e.deltaY < 0 ? 1.18 : 1 / 1.18);
+}, { passive: false });
+
+viewport.addEventListener("pointerdown", (e) => {
+  if (e.target.closest(".canvas-hud") || e.target.closest(".legend-hud")) return;
+  dragging = true;
+  dragStartX = e.clientX - panX;
+  dragStartY = e.clientY - panY;
+  viewport.classList.add("dragging");
+  viewport.setPointerCapture(e.pointerId);
+});
+
+viewport.addEventListener("pointermove", (e) => {
+  const rect = previewImg.getBoundingClientRect();
+  if (previewImg.naturalWidth && rect.width > 0 && rect.height > 0) {
+    const u = Math.round(((e.clientX - rect.left) / rect.width) * previewImg.naturalWidth);
+    const v = Math.round(((e.clientY - rect.top) / rect.height) * previewImg.naturalHeight);
+    if (u >= 0 && v >= 0 && u < previewImg.naturalWidth && v < previewImg.naturalHeight) {
+      cursorHud.textContent = `px: (${u}, ${v}) · ${previewImg.naturalWidth}×${previewImg.naturalHeight}`;
+    } else {
+      cursorHud.textContent = "px: —";
+    }
+  }
+  if (!dragging) return;
+  panX = e.clientX - dragStartX;
+  panY = e.clientY - dragStartY;
+  applyTransform();
+});
+
+viewport.addEventListener("pointerup", () => {
+  dragging = false;
+  viewport.classList.remove("dragging");
+});
+
+document.getElementById("zoom-in-btn").addEventListener("click", () => zoomBy(1.25));
+document.getElementById("zoom-out-btn").addEventListener("click", () => zoomBy(0.8));
+document.getElementById("fit-btn").addEventListener("click", resetView);
+document.getElementById("one-to-one-btn").addEventListener("click", () => {
+  scale = 2;
+  panX = 0;
+  panY = 0;
+  applyTransform();
+});
+
+// Explicit dark-first theme toggle
+themeToggle.addEventListener("click", () => {
+  const root = document.documentElement;
+  const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+  root.setAttribute("data-theme", next);
+  themeToggle.textContent = next === "dark" ? "Light" : "Dark";
+});
+
+// Keyboard shortcuts: 1/2 layer toggle, F fit, +/- zoom
+document.addEventListener("keydown", (e) => {
+  if (e.target.matches("input, select, textarea")) return;
+  if (e.key === "1") switchView("measured");
+  if (e.key === "2" && !zoomBtn.disabled) switchView("zoom");
+  if (e.key.toLowerCase() === "f") resetView();
+  if (e.key === "+" || e.key === "=") zoomBy(1.2);
+  if (e.key === "-") zoomBy(0.8);
+});
+
+function switchView(view) {
+  activeView = view;
+  for (const b of document.querySelectorAll("[data-view]")) {
+    b.classList.toggle("active", b.dataset.view === view);
+  }
+  resetView();
+  render();
+}
+
+function fmtNum(n) {
+  return typeof n === "number" ? n.toLocaleString() : "—";
+}
+
+function updateStepper(stage, running) {
+  const s = (stage || "").toLowerCase();
+  const nodes = {
+    ingest: document.querySelector('[data-step="ingest"]'),
+    align: document.querySelector('[data-step="align"]'),
+    cog: document.querySelector('[data-step="cog"]'),
+  };
+  for (const el of Object.values(nodes)) el.classList.remove("is-active", "is-done");
+  if (!running && s === "done") {
+    for (const el of Object.values(nodes)) el.classList.add("is-done");
+  } else if (s.includes("align")) {
+    nodes.ingest.classList.add("is-done");
+    nodes.align.classList.add("is-active");
+  } else if (s.includes("warp") || s.includes("cog")) {
+    nodes.ingest.classList.add("is-done");
+    nodes.align.classList.add("is-done");
+    nodes.cog.classList.add("is-active");
+  } else if (running) {
+    nodes.ingest.classList.add("is-active");
+  }
+}
+
 async function fetchState() {
   const res = await fetch("/api/state");
   appState = await res.json();
   render();
 }
 
-function fmtNum(n) {
-  return typeof n === "number" ? n.toLocaleString() : "—";
+function renderTableRows(tbody, rows, emptyMsg) {
+  tbody.innerHTML = "";
+  if (!rows.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.textContent = emptyMsg;
+    td.style.color = "var(--muted)";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const cols of rows) {
+    const tr = document.createElement("tr");
+    for (const val of cols) {
+      const td = document.createElement("td");
+      td.textContent = String(val);
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
 }
 
 function render() {
@@ -54,35 +203,61 @@ function render() {
   const run = appState.runs.find((r) => r.id === runSelect.value);
   if (run) {
     const m = run.manifest;
+    const quarCount = m ? m.frames_quarantined : 0;
+    const fillCount = m ? m.sample_transfer.continuous_filled_pixels : 0;
     document.getElementById("kpi-ingested").textContent = m ? fmtNum(m.frames_ingested) : "—";
-    document.getElementById("kpi-quarantined").textContent = m ? fmtNum(m.frames_quarantined) : "—";
+    document.getElementById("kpi-quarantined").textContent = m ? fmtNum(quarCount) : "—";
     document.getElementById("kpi-epsg").textContent = m ? `EPSG:${m.epsg}` : "—";
     document.getElementById("kpi-valid").textContent = m ? fmtNum(m.sample_transfer.measured_valid_pixels) : "—";
-    document.getElementById("kpi-filled").textContent = m ? fmtNum(m.sample_transfer.continuous_filled_pixels) : "—";
+    document.getElementById("kpi-filled").textContent = m ? fmtNum(fillCount) : "—";
     document.getElementById("kpi-resampling").textContent = m ? m.resampling_measured.toUpperCase() : "NEAREST";
+    document.getElementById("metric-quar").classList.toggle("is-warn", quarCount > 0);
+    document.getElementById("metric-fill").classList.toggle("is-warn", fillCount > 0);
     document.getElementById("manifest-pre").textContent = m ? JSON.stringify(m, null, 2) : "No manifest found.";
 
     zoomBtn.disabled = !run.has_zoom;
-    if (activeView === "zoom" && !run.has_zoom) activeView = "measured";
+    if (activeView === "zoom" && !run.has_zoom) {
+      activeView = "measured";
+      for (const b of document.querySelectorAll("[data-view]")) {
+        b.classList.toggle("active", b.dataset.view === "measured");
+      }
+    }
 
     const showPreview = activeView === "zoom" ? run.has_zoom : run.has_preview;
     if (showPreview) {
       previewImg.hidden = false;
       previewEmpty.hidden = true;
-      previewImg.src = `/api/preview/${encodeURIComponent(run.id)}/${activeView}?t=${Date.now()}`;
-      viewerTitle.textContent = activeView === "zoom" ? `${run.id} — Before / After Alignment` : `${run.id} — Measured Orthomosaic`;
-      viewerPill.textContent = activeView === "zoom" ? "SIFT + RANSAC Verification" : "Authoritative Measured Raster (True NoData)";
+      const key = `${run.id}:${activeView}`;
+      // Only reload image when run or layer changes (kills 1.5s polling flicker)
+      if (key !== lastPreviewKey) {
+        lastPreviewKey = key;
+        previewImg.src = `/api/preview/${encodeURIComponent(run.id)}/${activeView}`;
+      }
+      viewerTitle.textContent = activeView === "zoom"
+        ? `${run.id} — Alignment Comparison`
+        : `${run.id} — Measured Orthomosaic`;
+      viewerPill.textContent = activeView === "zoom"
+        ? "4-DOF Bundle Adj / SIFT Verification"
+        : "Measured · True NoData (-9999)";
     } else {
       previewImg.hidden = true;
       previewEmpty.hidden = false;
+      lastPreviewKey = "";
     }
 
     fileChips.innerHTML = "";
     for (const fn of run.files) {
-      const s = document.createElement("span");
-      s.className = "chip";
-      s.textContent = fn;
-      fileChips.appendChild(s);
+      const a = document.createElement("a");
+      a.className = "chip";
+      a.href = `/api/v1/heliorise/runs/${encodeURIComponent(run.id)}/artifacts/${encodeURIComponent(fn)}`;
+      a.download = fn;
+      const ext = fn.includes(".") ? fn.split(".").pop() : "file";
+      const label = document.createElement("span");
+      label.textContent = fn;
+      const tag = document.createElement("em");
+      tag.textContent = ext;
+      a.append(label, tag);
+      fileChips.appendChild(a);
     }
   }
 
@@ -90,24 +265,20 @@ function render() {
   const quarEntries = appState.quarantine.entries || [];
   document.getElementById("quar-badge").textContent = String(quarEntries.length);
 
-  const quarBody = document.getElementById("quar-tbody");
-  quarBody.innerHTML = "";
-  for (const e of quarEntries) {
-    const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${e.file_name}</td><td>${e.reason}</td>`;
-    quarBody.appendChild(tr);
-  }
-
-  const sensBody = document.getElementById("sensors-tbody");
-  sensBody.innerHTML = "";
-  for (const s of appState.sensors) {
-    const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${s.vendor}</td><td>${s.model}</td><td>${s.resolution}</td><td>${s.decoder}</td><td>${s.support}</td>`;
-    sensBody.appendChild(tr);
-  }
+  renderTableRows(
+    document.getElementById("quar-tbody"),
+    quarEntries.map((e) => [e.file_name, e.reason]),
+    "No frames quarantined."
+  );
+  renderTableRows(
+    document.getElementById("sensors-tbody"),
+    appState.sensors.map((s) => [s.vendor, s.model, s.resolution, s.decoder, s.support]),
+    "No sensors registered."
+  );
 
   const job = appState.job;
   jobStage.textContent = job.stage;
+  updateStepper(job.stage, job.running);
   if (job.running) {
     jobProgress.removeAttribute("value");
     jobPct.textContent = "…";
@@ -117,7 +288,16 @@ function render() {
   }
   const lastLog = job.log && job.log.length ? job.log[job.log.length - 1] : "Ready.";
   jobStatus.textContent = lastLog;
-  document.getElementById("run-sift-btn").disabled = job.running || !appState.has_cached_ir;
+
+  const buildBtn = document.getElementById("run-sift-btn");
+  const buildHint = document.getElementById("build-hint");
+  buildBtn.disabled = job.running || !appState.has_cached_ir;
+  if (!appState.has_cached_ir) {
+    buildHint.hidden = false;
+    buildHint.textContent = "Add a decoded flight strip first.";
+  } else {
+    buildHint.hidden = true;
+  }
   document.getElementById("run-test-btn").disabled = job.running;
 
   if (job.running && !pollTimer) {
@@ -125,19 +305,17 @@ function render() {
   } else if (!job.running && pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
+    lastPreviewKey = "";
   }
 }
 
-runSelect.addEventListener("change", render);
+runSelect.addEventListener("change", () => {
+  resetView();
+  render();
+});
 
 for (const btn of document.querySelectorAll("[data-view]")) {
-  btn.addEventListener("click", () => {
-    activeView = btn.dataset.view;
-    for (const b of document.querySelectorAll("[data-view]")) {
-      b.classList.toggle("active", b === btn);
-    }
-    render();
-  });
+  btn.addEventListener("click", () => switchView(btn.dataset.view));
 }
 
 async function startJob(kind) {

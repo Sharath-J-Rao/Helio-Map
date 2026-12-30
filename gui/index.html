@@ -1,10 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- Declare supported color schemes early to minimize FOUC -->
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark light">
   <title>Helio Map — Thermal Orthomosaic Studio</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -15,35 +14,45 @@
         <span class="brand-mark" aria-hidden="true">HM</span>
         <div>
           <h1>Helio Map</h1>
-          <p class="subtitle">Radiometric Thermal Orthomosaic Engine · v17.3</p>
+          <p class="subtitle">Radiometric Thermal Orthomosaic Studio · v17.3</p>
         </div>
       </div>
+
+      <ol class="stepper" id="stepper" aria-label="Pipeline stages">
+        <li data-step="ingest"><span>1</span> Ingest</li>
+        <li data-step="align"><span>2</span> Align</li>
+        <li data-step="cog"><span>3</span> COG</li>
+      </ol>
+
       <div class="topbar-actions">
-        <button type="button" class="btn btn-ghost" command="show-modal" commandfor="sensors-dialog">
-          Sensors (15)
+        <button type="button" id="theme-toggle" class="btn btn-ghost btn-small" aria-label="Toggle light or dark theme" title="Toggle theme">
+          Light
         </button>
-        <button type="button" class="btn btn-ghost" command="show-modal" commandfor="quarantine-dialog">
+        <button type="button" class="btn btn-ghost btn-small" command="show-modal" commandfor="sensors-dialog">
+          Sensors <span class="badge">15</span>
+        </button>
+        <button type="button" class="btn btn-ghost btn-small" command="show-modal" commandfor="quarantine-dialog">
           Quarantine <span id="quar-badge" class="badge">0</span>
         </button>
-        <button type="button" class="btn btn-primary" command="show-modal" commandfor="manifest-dialog">
-          Run Manifest
+        <button type="button" class="btn btn-primary btn-small" command="show-modal" commandfor="manifest-dialog">
+          Manifest
         </button>
       </div>
     </header>
 
-    <aside class="sidebar" aria-label="Workspace controls">
+    <aside class="sidebar" aria-label="Workflow controls">
       <section class="panel">
-        <h2>Runs</h2>
-        <label class="sr-only" for="run-select">Select orthomosaic run</label>
-        <select id="run-select" class="input"></select>
-        <div class="view-toggle" role="group" aria-label="Preview layer">
-          <button type="button" class="btn btn-small active" data-view="measured">Measured</button>
-          <button type="button" class="btn btn-small" data-view="zoom" id="zoom-btn">Before / After</button>
-        </div>
+        <h2><span class="step-num">1</span> Add Frames</h2>
+        <label class="dropzone" id="dropzone" for="file-input">
+          <span>Drop DJI / FLIR images or click to browse</span>
+          <small>Auto-saved inside <code>files/inputs/</code></small>
+        </label>
+        <input id="file-input" type="file" multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
+        <p id="inputs-summary" class="status-text">0 frames in files/inputs/</p>
       </section>
 
       <section class="panel">
-        <h2>Run Pipeline</h2>
+        <h2><span class="step-num">2</span> Configure &amp; Stitch</h2>
         <label class="field-label" for="gsd-select">Output GSD</label>
         <select id="gsd-select" class="input">
           <option value="0.10" selected>0.10 m/px (Fast overview)</option>
@@ -52,16 +61,17 @@
         </select>
         <div class="btn-stack">
           <button type="button" id="run-sift-btn" class="btn btn-primary">
-            Re-stitch SIFT + COG
+            Build Orthomosaic
           </button>
-          <button type="button" id="run-test-btn" class="btn btn-ghost">
-            Run Synthetic Self-Test
+          <p id="build-hint" class="status-text" hidden></p>
+          <button type="button" id="run-test-btn" class="btn btn-ghost btn-small">
+            Synthetic Self-Test
           </button>
         </div>
         <div class="progress-wrap">
           <div class="progress-head">
             <label for="job-progress" id="job-stage">Idle</label>
-            <span id="job-pct">0%</span>
+            <span id="job-pct" class="mono">0%</span>
           </div>
           <progress id="job-progress" max="100" value="0"></progress>
           <p id="job-status" class="status-text" role="status" aria-live="polite">Ready.</p>
@@ -69,70 +79,74 @@
       </section>
 
       <section class="panel">
-        <h2>Add Frames</h2>
-        <label class="dropzone" id="dropzone" for="file-input">
-          <span>Drop DJI / FLIR images here or click to browse</span>
-          <small>Saved automatically to <code>files/inputs/</code></small>
-        </label>
-        <input id="file-input" type="file" multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
-        <p id="inputs-summary" class="status-text">0 frames in files/inputs/</p>
+        <h2><span class="step-num">3</span> Inspect Runs</h2>
+        <label class="sr-only" for="run-select">Select orthomosaic run</label>
+        <select id="run-select" class="input"></select>
+        <div class="segmented" role="group" aria-label="Preview layer">
+          <button type="button" class="seg-btn active" data-view="measured" title="Shortcut: 1">
+            Measured
+          </button>
+          <button type="button" class="seg-btn" data-view="zoom" id="zoom-btn" title="Shortcut: 2">
+            Before / After
+          </button>
+        </div>
+        <p class="hint-keys">Keys: <kbd>1</kbd> Measured · <kbd>2</kbd> Compare · <kbd>F</kbd> Fit · Scroll Zoom</p>
       </section>
     </aside>
 
     <main class="workspace">
-      <section class="kpi-grid" aria-label="Active run metrics">
-        <article class="kpi-card">
-          <span class="kpi-label">Frames Ingested</span>
-          <strong class="kpi-value" id="kpi-ingested">—</strong>
-        </article>
-        <article class="kpi-card">
-          <span class="kpi-label">Quarantined</span>
-          <strong class="kpi-value" id="kpi-quarantined">—</strong>
-        </article>
-        <article class="kpi-card">
-          <span class="kpi-label">CRS / Grid</span>
-          <strong class="kpi-value" id="kpi-epsg">—</strong>
-        </article>
-        <article class="kpi-card">
-          <span class="kpi-label">Measured Pixels</span>
-          <strong class="kpi-value" id="kpi-valid">—</strong>
-        </article>
-        <article class="kpi-card">
-          <span class="kpi-label">Flagged Fill</span>
-          <strong class="kpi-value" id="kpi-filled">—</strong>
-        </article>
-        <article class="kpi-card">
-          <span class="kpi-label">Resampling</span>
-          <strong class="kpi-value" id="kpi-resampling">NEAREST</strong>
-        </article>
+      <section class="telemetry-bar" aria-label="Active run telemetry">
+        <div class="metric"><span>Frames</span><strong id="kpi-ingested">—</strong></div>
+        <div class="metric" id="metric-quar"><span>Quarantined</span><strong id="kpi-quarantined">—</strong></div>
+        <div class="metric"><span>CRS</span><strong id="kpi-epsg">—</strong></div>
+        <div class="metric"><span>Measured Px</span><strong id="kpi-valid">—</strong></div>
+        <div class="metric" id="metric-fill"><span>Flagged Fill</span><strong id="kpi-filled">—</strong></div>
+        <div class="metric"><span>Resampling</span><strong id="kpi-resampling">NEAREST</strong></div>
       </section>
 
       <section class="viewer-card">
         <div class="viewer-header">
           <h2 id="viewer-title">Orthomosaic Preview</h2>
-          <span class="pill" id="viewer-pill">Authoritative Measured Raster</span>
+          <span class="pill" id="viewer-pill">Measured · True NoData</span>
         </div>
-        <div class="viewer-stage">
-          <img id="preview-img" alt="Helio Map thermal orthomosaic preview">
-          <p id="preview-empty" class="empty-msg" hidden>No preview available for this run yet.</p>
+
+        <div class="canvas-viewport" id="canvas-viewport" tabindex="0" aria-label="Interactive thermal map viewport">
+          <div class="canvas-hud">
+            <button type="button" class="hud-btn" id="zoom-out-btn" title="Zoom out (-)">−</button>
+            <span id="zoom-readout" class="hud-readout mono">100%</span>
+            <button type="button" class="hud-btn" id="zoom-in-btn" title="Zoom in (+)">+</button>
+            <button type="button" class="hud-btn" id="fit-btn" title="Fit to screen (F)">Fit</button>
+            <button type="button" class="hud-btn" id="one-to-one-btn" title="Actual size">1:1</button>
+          </div>
+
+          <div class="cursor-hud mono" id="cursor-hud">x: — · y: —</div>
+
+          <div class="legend-hud" aria-label="Thermal legend">
+            <span class="legend-bar" aria-hidden="true"></span>
+            <span class="legend-labels"><span>Cool (p2)</span><span>Hot (p98)</span></span>
+            <span class="legend-nodata"><i aria-hidden="true"></i> NoData (-9999)</span>
+          </div>
+
+          <div class="canvas-inner" id="canvas-inner">
+            <img id="preview-img" alt="Helio Map thermal orthomosaic preview" draggable="false">
+          </div>
+          <p id="preview-empty" class="empty-msg" hidden>No preview generated yet. Run <strong>Build Orthomosaic</strong> or select a completed run.</p>
         </div>
-        <div class="file-chips" id="file-chips" aria-label="Generated files"></div>
+
+        <div class="file-chips" id="file-chips" aria-label="Downloadable output artifacts"></div>
       </section>
     </main>
   </div>
 
-  <!-- Native modal dialogs (no role="dialog" / aria-modal per modern-web-guidance) -->
   <dialog id="sensors-dialog" closedby="any" aria-labelledby="sensors-title">
     <div class="dialog-head">
       <h1 id="sensors-title">Supported DJI &amp; FLIR Drones</h1>
       <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
     </div>
-    <p class="dialog-note">Honest v17.3 support tiers: models remain Candidate until real sample parity is verified.</p>
+    <p class="dialog-note">Honest v17.3 support tiers: models stay Candidate until real sample parity is verified.</p>
     <div class="table-wrap">
       <table>
-        <thead>
-          <tr><th>Vendor</th><th>Model</th><th>Resolution</th><th>Decoder</th><th>Status</th></tr>
-        </thead>
+        <thead><tr><th>Vendor</th><th>Model</th><th>Resolution</th><th>Decoder</th><th>Status</th></tr></thead>
         <tbody id="sensors-tbody"></tbody>
       </table>
     </div>
@@ -143,7 +157,7 @@
       <h1 id="quar-title">Quarantined Frames</h1>
       <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
     </div>
-    <p class="dialog-note">Frames isolated into <code>files/quarantine/quarantined_frames.json</code> so oblique or corrupt captures never distort the orthomosaic.</p>
+    <p class="dialog-note">Oblique, transit, or unreadable frames isolated in <code>files/quarantine/quarantined_frames.json</code>.</p>
     <div class="table-wrap">
       <table>
         <thead><tr><th>File</th><th>Reason</th></tr></thead>
