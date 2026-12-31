@@ -49,9 +49,9 @@ from scipy.sparse import lil_matrix
 from scipy.spatial import cKDTree
 
 try:
-    from .diagnostics_report import generate_quality_report
+    from .diagnostics_report import generate_quality_report, refresh_debug_bundle
 except ImportError:  # direct Windows script execution
-    from diagnostics_report import generate_quality_report
+    from diagnostics_report import generate_quality_report, refresh_debug_bundle
 
 
 class _TeeStream:
@@ -1456,6 +1456,7 @@ def main() -> None:
     (out_dir / "diagnostics.json").write_text(
         json.dumps({**json.loads((out_dir / "diagnostics.json").read_text(encoding="utf-8")),
                     "manifest": manifest}, indent=2), encoding="utf-8")
+    refresh_debug_bundle(out_dir, out_dir / "pipeline.log")
 
     print(
         f"DONE in {timings['total_s']}s -> {out_dir} | cog_valid=True | "
