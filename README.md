@@ -44,6 +44,19 @@ Double-click **`launch_gui.bat`** (opens `http://127.0.0.1:8765/`):
 
 The default `sparse-3d` mode triangulates a deterministic cap of already accepted image ties using the existing solved camera poses. It builds a compact median-height grid and applies reconstructed heights only near observed cells; unsupported areas use the flat-ground fallback. It adds no image decoding, feature extraction, dense matching, GPU requirement, or new runtime dependency. Use `--surface-model flat` to disable it. The manifest records `surface3d_s` and triangulation support metrics.
 
+## Calibration, quality and developer diagnostics
+
+Every completed processing run automatically writes:
+- `quality_report.pdf` and `quality_report.html`: dataset completeness, camera/pose calibration, match graph, bundle-adjustment residuals, GPS corrections, sparse 3D coverage, radiometry caveats, raster coverage, COG validation, and stage timings.
+- `frame_diagnostics.csv` and `camera_poses.csv`: per-frame GPS/optimized pose, yaw correction, keypoint count, matched-pair degree, tie incidence, render inclusion, and decoded-content fingerprint.
+- `tie_network.csv`: per-frame-pair tie counts and residual distribution when BA residuals are available.
+- `diagnostics.json`: machine-readable run manifest, code SHA-256 fingerprints, Python/platform/dependency versions, log warnings/errors, quality gates, and runtime bottleneck hints.
+- `debug_bundle.zip`: compact LLM/developer evidence package. It includes logs, reports, CSV/JSON sidecars and previews, but deliberately excludes source thermal frames and full-size GeoTIFFs.
+
+Failed runs also retain `failure_diagnostics.json` and a `debug_bundle.zip` with the return code, environment, error lines, log tail, quarantine information and any partial metadata artifacts.
+
+The large-flight matcher uses a read-only memory-mapped raw-frame cache capped at 128 open frames. This avoids repeatedly reading the same decoded temperature raster for each matched frame pair without retaining the entire large flight in RAM. Cache hit/miss counts are recorded for later performance review. The report displays the existing calibration acceptance gates individually; it does not invent a composite accuracy score and clearly distinguishes tie consistency from absolute survey or temperature accuracy.
+
 ## Current honest limitations
 
 - Uses a **2D flat-plane `3-DOF + global scale`** solver — not yet full 6-DOF 3D SfM + dense DSM like Pix4D/Metashape, so tilted single-axis tracker rows can still show small edge steps/splits across opposite-direction strips.
