@@ -19,6 +19,7 @@ Single clear production path (Python + OpenCV + SciPy + GDAL):
 """
 
 import argparse
+import atexit
 import datetime
 import hashlib
 import json
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -45,6 +47,38 @@ from scipy.ndimage import distance_transform_edt
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
 from scipy.spatial import cKDTree
+
+try:
+    from .camera_profiles import normalize_model, PROFILES as CAMERA_PROFILES, nominal_fx_px
+except ImportError:  # direct Windows script execution
+    from camera_profiles import normalize_model, PROFILES as CAMERA_PROFILES, nominal_fx_px
+
+try:
+    from .diagnostics_report import generate_quality_report, refresh_debug_bundle
+except ImportError:  # direct Windows script execution
+    from diagnostics_report import generate_quality_report, refresh_debug_bundle
+
+
+class _TeeStream:
+    """Duplicate pipeline output to the console and its per-run persistent log."""
+    def __init__(self, *streams):
+        self.streams = streams
+    def write(self, value):
+        for stream in self.streams:
+            stream.write(value)
+        return len(value)
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+    def isatty(self):
+        return any(getattr(stream, "isatty", lambda: False)() for stream in self.streams)
+
+try:
+    from .geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
+                             sample_surface_height, triangulate_tie_points)
+except ImportError:  # direct Windows script execution
+    from geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
+                            sample_surface_height, triangulate_tie_points)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
@@ -121,7 +155,8 @@ def get_xmp_value(xmp: str, tag: str) -> str:
 
 def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
     try:
-        head = fp.read_bytes()[:262144]
+        with fp.open("rb") as stream:
+            head = stream.read(262144)
     except OSError as exc:
         return None, {"file_name": fp.name, "reason": f"read_error: {exc}"}
     m = re.search(rb"<x:xmpmeta.*?</x:xmpmeta>", head, re.DOTALL)
@@ -132,7 +167,9 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
         lat = float(get_xmp_value(xmp, "drone-dji:GpsLatitude"))
         lon = float(get_xmp_value(xmp, "drone-dji:GpsLongitude"))
         rel_alt = float(get_xmp_value(xmp, "drone-dji:RelativeAltitude"))
-        yaw = float(get_xmp_value(xmp, "drone-dji:GimbalYawDegree"))
+        gimbal_yaw = get_xmp_value(xmp, "drone-dji:GimbalYawDegree")
+        flight_yaw = get_xmp_value(xmp, "drone-dji:FlightYawDegree")
+        yaw = float(gimbal_yaw if gimbal_yaw else flight_yaw)
         pitch = float(get_xmp_value(xmp, "drone-dji:GimbalPitchDegree") or -90.0)
         roll = float(get_xmp_value(xmp, "drone-dji:GimbalRollDegree") or 0.0)
     except ValueError:
@@ -145,7 +182,19 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
         return None, {"file_name": fp.name, "reason": f"low_altitude={rel_alt:.2f}m"}
     if pitch > -85.0:
         return None, {"file_name": fp.name, "reason": f"oblique_pitch={pitch:.2f}deg, rel_alt={rel_alt:.2f}m"}
-    model = get_xmp_value(xmp, "tiff:Model") or get_xmp_value(xmp, "drone-dji:Model") or "M3T"
+    model_raw = (get_xmp_value(xmp, "tiff:Model") or get_xmp_value(xmp, "drone-dji:Model")
+                 or get_xmp_value(xmp, "exif:Model") or get_xmp_value(xmp, "Camera:Model"))
+    model = normalize_model(model_raw)
+    profile = CAMERA_PROFILES.get(model, {})
+    width_raw = (get_xmp_value(xmp, "tiff:ImageWidth") or get_xmp_value(xmp, "exif:PixelXDimension")
+                 or get_xmp_value(xmp, "drone-dji:ImageWidth"))
+    height_raw = (get_xmp_value(xmp, "tiff:ImageLength") or get_xmp_value(xmp, "exif:PixelYDimension")
+                  or get_xmp_value(xmp, "drone-dji:ImageHeight"))
+    try:
+        image_width = int(width_raw) if width_raw else int(profile.get("width") or 0)
+        image_height = int(height_raw) if height_raw else int(profile.get("height") or 0)
+    except (TypeError, ValueError):
+        image_width, image_height = int(profile.get("width") or 0), int(profile.get("height") or 0)
     return {
         "SourceFile": str(fp).replace("\\", "/"),
         "FileName": fp.name,
@@ -153,11 +202,13 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
         "GPSLongitude": lon,
         "RelativeAltitude": rel_alt,
         "GimbalYawDegree": yaw,
+        "FlightYawDegree": float(get_xmp_value(xmp, "drone-dji:FlightYawDegree") or yaw),
         "GimbalPitchDegree": pitch,
         "GimbalRollDegree": roll,
         "Model": model,
-        "ImageWidth": 1280 if "H30T" in model.upper() else 640,
-        "ImageHeight": 1024 if "H30T" in model.upper() else 512,
+        "ModelRaw": model_raw or "unknown",
+        "ImageWidth": image_width,
+        "ImageHeight": image_height,
     }, None
 
 
@@ -514,9 +565,20 @@ def main() -> None:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing run folder")
     parser.add_argument("--gsd", type=float, default=0.10)
+    parser.add_argument("--surface-model", choices=("sparse-3d", "flat"), default="sparse-3d",
+                        help="Triangulate a bounded sparse height field from accepted ties, or use flat ground.")
+    parser.add_argument("--surface-resolution-m", type=float, default=2.0)
+    parser.add_argument("--surface-support-radius-m", type=float, default=4.0)
+    parser.add_argument("--surface-min-ray-angle-deg", type=float, default=2.0)
+    parser.add_argument("--surface-max-ray-gap-m", type=float, default=0.75)
+    parser.add_argument("--surface-max-ties", type=int, default=12000)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--fx", type=float, default=758.33)
+    parser.add_argument("--fx", type=float, default=758.33, help="Manual fallback focal length in pixels at 640-pixel thermal width")
+    parser.add_argument("--fx-source", choices=("auto", "spec", "manual"), default="auto")
+    parser.add_argument("--camera-model", default="auto", help="Use auto to detect the thermal camera from XMP; otherwise explicit override")
+    parser.add_argument("--profiles-dir", default="files/calibration_profiles")
+    parser.add_argument("--use-calibration-memory", action="store_true")
     parser.add_argument("--k1", type=float, default=-0.20)
     parser.add_argument("--gps-gate-m", type=float, default=2.2)
     parser.add_argument("--emissivity", type=float, default=0.95)
@@ -532,6 +594,8 @@ def main() -> None:
     parser.add_argument("--debug-layers", action="store_true", help="Also emit continuous/mask/coverage/source_index layers")
     parser.add_argument("--cache-dir", default="", help="Optional shared decoded raw cache dir (content-hashed)")
     args = parser.parse_args()
+    if args.surface_resolution_m <= 0 or args.surface_support_radius_m <= 0 or args.surface_max_ties <= 0:
+        raise SystemExit("Surface resolution, support radius, and tie cap must be positive.")
 
     t_all = time.time()
     timings: dict[str, float] = {}
@@ -542,6 +606,14 @@ def main() -> None:
     files_dir = ROOT_DIR / "files"
     safe_run_id, out_dir = resolve_unique_run_dir(files_dir / "outputs", args.run_id, args.overwrite)
     quar_path = out_dir / "quarantined_frames.json"
+    log_handle = (out_dir / "pipeline.log").open("a", encoding="utf-8", buffering=1)
+    console_stdout, console_stderr = sys.stdout, sys.stderr
+    sys.stdout = _TeeStream(console_stdout, log_handle)
+    sys.stderr = _TeeStream(console_stderr, log_handle)
+    def _restore_run_log():
+        sys.stdout, sys.stderr = console_stdout, console_stderr
+        log_handle.close()
+    atexit.register(_restore_run_log)
     cache_dir = Path(args.cache_dir) if args.cache_dir else (files_dir / "cache" / "decoded_hashed")
     cache_dir.mkdir(parents=True, exist_ok=True)
     # Validate/clamp radiometry parameters to DJI Thermal SDK v1.7 supported bounds
@@ -611,10 +683,50 @@ def main() -> None:
     orig_e, orig_n = float(e_p.mean()), float(n_p.mean())
     le, ln = e_p - orig_e, n_p - orig_n
 
-    fw, fh = rows[0]["ImageWidth"], rows[0]["ImageHeight"]
+    frame_dimensions = {(int(r["ImageWidth"]), int(r["ImageHeight"])) for r in rows}
+    if len(frame_dimensions) != 1:
+        raise SystemExit(f"Mixed thermal resolutions in one flight are not supported safely: {sorted(frame_dimensions)}. Split the flight by sensor/resolution.")
+    fw, fh = next(iter(frame_dimensions))
+    detected_models = sorted({normalize_model(r.get("Model")) for r in rows})
+    detected_models = [m for m in detected_models if m != "UNKNOWN"]
+    camera_override = normalize_model(args.camera_model) if args.camera_model and args.camera_model.lower() != "auto" else "UNKNOWN"
+    if camera_override != "UNKNOWN":
+        camera_model = camera_override
+        camera_model_source = "explicit GUI/CLI override"
+    elif len(detected_models) == 1:
+        camera_model = detected_models[0]
+        camera_model_source = "XMP majority (all known frames agree)"
+    elif len(detected_models) > 1:
+        raise SystemExit(f"Mixed camera models detected in one flight: {detected_models}. Split by camera or select an explicit override.")
+    else:
+        camera_model = "UNKNOWN"
+        camera_model_source = "unknown; manual optics fallback required"
+    profiles_dir = Path(args.profiles_dir)
+    if not profiles_dir.is_absolute():
+        profiles_dir = (Path(__file__).resolve().parent.parent / profiles_dir).resolve()
+    learned_profile = None
+    if args.use_calibration_memory and camera_model != "UNKNOWN":
+        try:
+            from calibration_memory import load_profile
+            learned_profile = load_profile(camera_model, profiles_dir)
+        except Exception as exc:
+            print(f"      [warn] Learned camera profile unavailable: {type(exc).__name__}: {exc}", flush=True)
+    spec_fx, spec_fx_source = nominal_fx_px(camera_model, fw, fh)
+    if args.fx_source == "manual":
+        fx = float(args.fx) * (fw / 640.0)
+        fx_source = "manual fallback value scaled to decoded image width"
+    elif spec_fx is not None:
+        fx = float(spec_fx)
+        fx_source = spec_fx_source
+    else:
+        fx = float(args.fx) * (fw / 640.0)
+        fx_source = "manual fallback; no manufacturer thermal DFOV available for this model"
+        if args.fx_source == "spec":
+            print(f"      [warn] No documented thermal DFOV for {camera_model}; using configured manual fx fallback.", flush=True)
     cx, cy = fw * 0.5, fh * 0.5
-    fx = args.fx * (fw / 640.0)
-    k1 = args.k1
+    k1 = float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1)
+    print(f"      Camera: {camera_model} ({camera_model_source}); optics fx={fx:.3f}px ({fx_source}); k1={k1:.5f}" +
+          (f"; approved profile learned from {learned_profile.get('runs_learned', 0)} run(s)" if learned_profile else ""), flush=True)
 
     is_turnaround = np.zeros(n, dtype=bool)
     for i in range(n):
@@ -650,7 +762,9 @@ def main() -> None:
 
     def _extract_one(idx_r):
         idx_, r_ = idx_r
-        raw = np.fromfile(decoded_frame_path(r_, raw_paths), dtype=np.float32).reshape((fh, fw))
+        raw_path = decoded_frame_path(r_, raw_paths)
+        raw = (np.memmap(raw_path, dtype=np.float32, mode="r", shape=(fh, fw))
+               if n > 450 else np.fromfile(raw_path, dtype=np.float32).reshape((fh, fw)))
         p2, p98 = np.percentile(raw, [2, 98])
         lin_f32 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
         u8 = apply_wallis_filter(lin_f32, win=31, target_mean=127.0, target_std=50.0, c=0.85, b=0.75)
@@ -668,6 +782,20 @@ def main() -> None:
     descs = [None] * n
     raw_cache_mem: list[np.ndarray | None] = [None] * n if n <= 450 else []
     wallis_cache_mem: list[np.ndarray | None] = [None] * n if n <= 450 else []
+
+    @lru_cache(maxsize=128)
+    def _raw_memmap_for_frame(frame_index: int) -> np.ndarray:
+        """Keep at most 128 file-backed thermal rasters open during large runs."""
+        raw_path = decoded_frame_path(rows[int(frame_index)], raw_paths)
+        expected_bytes = fw * fh * np.dtype(np.float32).itemsize
+        if raw_path.stat().st_size != expected_bytes:
+            raise ValueError(f"Decoded frame has unexpected size: {raw_path}")
+        return np.memmap(raw_path, dtype=np.float32, mode="r", shape=(fh, fw))
+
+    def get_raw_frame(frame_index: int) -> np.ndarray:
+        if raw_cache_mem:
+            return raw_cache_mem[int(frame_index)]
+        return _raw_memmap_for_frame(int(frame_index))
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         for idx_, raw_opt, u8_opt, pts, kn, des in pool.map(_extract_one, enumerate(rows)):
             kps_px[idx_] = pts
@@ -737,8 +865,7 @@ def main() -> None:
         if periodic_risk or mad > 0.30 or math.hypot(de_m, dn_m) > args.gps_gate_m:
             return None
         # Compute inter-frame temperature differences at matched tie points (Section 2)
-        ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[i], raw_paths), dtype=np.float32).reshape((fh, fw))
-        rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[j], raw_paths), dtype=np.float32).reshape((fh, fw))
+        ri, rj = get_raw_frame(i), get_raw_frame(j)
         ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tdiffs = np.abs(ti_vals - tj_vals)
@@ -782,11 +909,11 @@ def main() -> None:
                 ui_e = wallis_cache_mem[i] if wallis_cache_mem else None
                 uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
                 if ui_e is None:
-                    r_tmp = np.fromfile(decoded_frame_path(rows[i], raw_paths), dtype=np.float32).reshape((fh, fw))
+                    r_tmp = get_raw_frame(i)
                     p2, p98 = np.percentile(r_tmp, [2, 98])
                     ui_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 if uj_e is None:
-                    r_tmp = np.fromfile(decoded_frame_path(rows[j], raw_paths), dtype=np.float32).reshape((fh, fw))
+                    r_tmp = get_raw_frame(j)
                     p2, p98 = np.percentile(r_tmp, [2, 98])
                     uj_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 mk0, mk1 = match_pair_eloftr(sess, ui_e, uj_e, max_matches=128)
@@ -814,8 +941,7 @@ def main() -> None:
                 mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
                 if detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n) or mad > 0.30:
                     continue
-                ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[i], raw_paths), dtype=np.float32).reshape((fh, fw))
-                rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[j], raw_paths), dtype=np.float32).reshape((fh, fw))
+                ri, rj = get_raw_frame(i), get_raw_frame(j)
                 ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
@@ -934,6 +1060,7 @@ def main() -> None:
     err0 = np.array([], dtype=np.float64)
     err1 = np.array([], dtype=np.float64)
     pruned_ties = 0
+    ba_tie_i, ba_tie_j = tie_i, tie_j
     if len(tie_i) >= 10:
         print("[4/6] Running 2-stage 3-DOF + global-scale Bundle Adjustment…", flush=True)
         c0, s0 = np.cos(x0[2 : 3 * n : 3]), np.sin(x0[2 : 3 * n : 3])
@@ -947,7 +1074,8 @@ def main() -> None:
         keep = e1 <= max(0.35, 3.5 * float(np.median(e1)))
         pruned_ties = int((~keep).sum())
         if int(keep.sum()) >= 10:
-            opt3, err1 = solve_ba(tie_i[keep], tie_j[keep], tie_pi[keep], tie_pj[keep], opt1)
+            ba_tie_i, ba_tie_j = tie_i[keep], tie_j[keep]
+            opt3, err1 = solve_ba(ba_tie_i, ba_tie_j, tie_pi[keep], tie_pj[keep], opt1)
         else:
             opt3, err1 = opt1, e1
     else:
@@ -957,6 +1085,78 @@ def main() -> None:
     yaws_opt = np.degrees(opt3[2 : 3 * n : 3])
     r_c2ws = [build_r_c2w(yaws_opt[i], pitch[i], roll[i]) for i in range(n)]
     gps_shift = np.hypot(centers[:, 0] - le, centers[:, 1] - ln)
+
+    # Capture row/frame diagnostics while all matching and calibration arrays are resident.
+    tie_incidence = np.bincount(np.concatenate([ba_tie_i, ba_tie_j]), minlength=n) if len(ba_tie_i) else np.zeros(n, dtype=np.int64)
+    report_frame_records = []
+    for frame_idx, row in enumerate(rows):
+        report_frame_records.append({
+            "frame_index": frame_idx, "file_name": row["FileName"],
+            "decoded_content_sha256_prefix": Path(raw_paths[row["SourceFile"]]).name.split("_", 1)[0],
+            "latitude": row.get("GPSLatitude"), "longitude": row.get("GPSLongitude"),
+            "relative_altitude_m": row.get("RelativeAltitude"),
+            "gps_easting_m": float(orig_e + le[frame_idx]),
+            "gps_northing_m": float(orig_n + ln[frame_idx]),
+            "optimized_easting_m": float(orig_e + centers[frame_idx, 0]),
+            "optimized_northing_m": float(orig_n + centers[frame_idx, 1]),
+            "optimized_altitude_m": float(centers[frame_idx, 2]),
+            "yaw_deg": float(yaw[frame_idx]), "optimized_yaw_deg": float(yaws_opt[frame_idx]),
+            "pitch_deg": float(pitch[frame_idx]), "roll_deg": float(roll[frame_idx]),
+            "gps_shift_m": float(gps_shift[frame_idx]),
+            "keypoint_count": int(len(kps_px[frame_idx])) if kps_px[frame_idx] is not None else 0,
+            "matched_pair_degree": int(deg[frame_idx]),
+            "accepted_tie_count": int(tie_incidence[frame_idx]),
+            "rendered": bool(not (bool((~near_turn).any()) and near_turn[frame_idx])),
+        })
+    residual_for_ties = err1 if len(err1) == len(ba_tie_i) else np.array([], dtype=np.float64)
+    report_tie_records = []
+    if len(ba_tie_i):
+        pair_keys = sorted(set(zip(ba_tie_i.tolist(), ba_tie_j.tolist())))
+        for frame_i, frame_j in pair_keys:
+            mask_pair = (ba_tie_i == frame_i) & (ba_tie_j == frame_j)
+            pair_residual = residual_for_ties[mask_pair] if len(residual_for_ties) == len(ba_tie_i) else np.array([])
+            report_tie_records.append({
+                "frame_i": int(frame_i), "file_i": rows[int(frame_i)]["FileName"],
+                "frame_j": int(frame_j), "file_j": rows[int(frame_j)]["FileName"],
+                "accepted_ties": int(mask_pair.sum()),
+                "residual_median_cm": round(float(np.median(pair_residual) * 100), 3) if len(pair_residual) else None,
+                "residual_p90_cm": round(float(np.percentile(pair_residual, 90) * 100), 3) if len(pair_residual) else None,
+                "residual_max_cm": round(float(np.max(pair_residual) * 100), 3) if len(pair_residual) else None,
+            })
+
+    # Reuse accepted ties/solved poses; no extra image decoding or feature matching.
+    t_surface = time.time()
+    sparse_surface = None
+    surface_diagnostics = {"requested": args.surface_model, "candidate_ties": int(len(tie_i)),
+                           "sampled_ties": 0, "accepted_points": 0, "observed_cells": 0, "supported_cells": 0}
+    if args.surface_model == "sparse-3d" and len(tie_i) >= 20:
+        xyz_sparse, tri_diag = triangulate_tie_points(
+            centers, r_c2ws, tie_i, tie_j, tie_pi, tie_pj,
+            min_ray_angle_deg=args.surface_min_ray_angle_deg,
+            max_ray_gap_m=args.surface_max_ray_gap_m, max_points=args.surface_max_ties,
+        )
+        surface_diagnostics.update(tri_diag)
+        sparse_surface = build_sparse_height_grid(
+            xyz_sparse, resolution_m=args.surface_resolution_m,
+            support_radius_m=args.surface_support_radius_m,
+        )
+        if sparse_surface is not None:
+            surface_diagnostics.update({"status": "active", "observed_cells": sparse_surface["observed_cells"],
+                                        "supported_cells": sparse_surface["supported_cells"]})
+            print(f"      Sparse 3D surface: {len(xyz_sparse)}/{surface_diagnostics['sampled_ties']} "
+                  f"triangulated ties, {sparse_surface['observed_cells']} observed cells "
+                  f"({time.time() - t_surface:.2f}s; no additional image matching)", flush=True)
+        else:
+            surface_diagnostics["status"] = "flat_fallback_insufficient_3d_support"
+            print("      Sparse 3D surface: insufficient support; using flat fallback.", flush=True)
+    else:
+        surface_diagnostics["status"] = "flat_fallback_disabled_or_insufficient_ties"
+    timings["surface3d_s"] = round(time.time() - t_surface, 2)
+    if sparse_surface is not None:
+        z_supported = sparse_surface["height_m"][sparse_surface["support"]]
+        surface_diagnostics["height_min_m"] = round(float(np.min(z_supported)), 3) if len(z_supported) else None
+        surface_diagnostics["height_median_m"] = round(float(np.median(z_supported)), 3) if len(z_supported) else None
+        surface_diagnostics["height_max_m"] = round(float(np.max(z_supported)), 3) if len(z_supported) else None
     timings["bundle_adjust_s"] = round(time.time() - t4, 2)
     if len(err1) > 0:
         print(
@@ -1013,7 +1213,7 @@ def main() -> None:
     boxes = []
     for i in range(n):
         dirs = np.column_stack([corners_norm, np.ones(4)]) @ r_c2ws[i].T
-        t = -centers[i, 2] / dirs[:, 2]
+        t = intersect_rays_with_surface(centers[i], dirs, sparse_surface)
         boxes.append(centers[i, :2] + dirs[:, :2] * t[:, None])
     min_e = min(boxes[i][:, 0].min() for i in render_indices)
     max_e = max(boxes[i][:, 0].max() for i in render_indices)
@@ -1030,7 +1230,7 @@ def main() -> None:
 
     for i in render_indices:
         r = rows[i]
-        raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(r, raw_paths), dtype=np.float32).reshape((fh, fw))
+        raw = get_raw_frame(i)
         b = boxes[i]
         x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
         x1_ = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
@@ -1043,7 +1243,8 @@ def main() -> None:
         wn = max_n - (gy + 0.5) * gsd
         ci = centers[i]
         rw2c = r_c2ws[i].T
-        de, dn, dz = we - float(ci[0]), wn - float(ci[1]), -float(ci[2])
+        surface_z = sample_surface_height(sparse_surface, we, wn)
+        de, dn, dz = we - float(ci[0]), wn - float(ci[1]), surface_z - float(ci[2])
         pcx = rw2c[0, 0] * de + rw2c[0, 1] * dn + rw2c[0, 2] * dz
         pcy = rw2c[1, 0] * de + rw2c[1, 1] * dn + rw2c[1, 2] * dz
         pcz = rw2c[2, 0] * de + rw2c[2, 1] * dn + rw2c[2, 2] * dz
@@ -1101,7 +1302,8 @@ def main() -> None:
             wn = max_n - (yk + 0.5) * gsd
             ci = centers[fi_int]
             rw2c = r_c2ws[fi_int].T
-            de, dn, dz = we - ci[0], wn - ci[1], -ci[2]
+            surface_z = sample_surface_height(sparse_surface, we, wn)
+            de, dn, dz = we - ci[0], wn - ci[1], surface_z - ci[2]
             pcx = rw2c[0, 0] * de + rw2c[0, 1] * dn + rw2c[0, 2] * dz
             pcy = rw2c[1, 0] * de + rw2c[1, 1] * dn + rw2c[1, 2] * dz
             pcz = rw2c[2, 0] * de + rw2c[2, 1] * dn + rw2c[2, 2] * dz
@@ -1111,7 +1313,7 @@ def main() -> None:
             iv = np.floor(cy + yu * f * fx).astype(np.int32)
             ok_b = (iu >= 0) & (iv >= 0) & (iu < fw) & (iv < fh)
             if ok_b.any():
-                raw = raw_cache_mem[fi_int] if raw_cache_mem else np.fromfile(raw_paths[rows[fi_int]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+                raw = get_raw_frame(fi_int)
                 errs = np.abs(meas[yk[ok_b], xk[ok_b]] - raw[iv[ok_b], iu[ok_b]])
                 indep_max_err = max(indep_max_err, float(errs.max()))
                 indep_checked += int(ok_b.sum())
@@ -1146,7 +1348,8 @@ def main() -> None:
             wn = (max_n - (gy + 0.5) * gsd).astype(np.float32)
             ci = centers[i]
             rw2c = r_c2ws[i].T
-            de, dn, dz = we - float(ci[0]), wn - float(ci[1]), -float(ci[2])
+            surface_z = sample_surface_height(sparse_surface, we, wn)
+            de, dn, dz = we - float(ci[0]), wn - float(ci[1]), surface_z - float(ci[2])
             pcx = rw2c[0, 0] * de + rw2c[0, 1] * dn + rw2c[0, 2] * dz
             pcy = rw2c[1, 0] * de + rw2c[1, 1] * dn + rw2c[1, 2] * dz
             pcz = rw2c[2, 0] * de + rw2c[2, 1] * dn + rw2c[2, 2] * dz
@@ -1236,8 +1439,35 @@ def main() -> None:
             "tie_temp_diff_post_offset_p90_c": tie_temp_post_p90,
         },
         "epsg": epsg,
-        "vertical_datum": "RelativeAltitudeAGL (flat plane)",
+        "vertical_datum": "RelativeAltitudeAGL with sparse reconstructed surface" if sparse_surface is not None else "RelativeAltitudeAGL (flat-plane fallback)",
+        "surface_3d": surface_diagnostics,
         "frames_ingested": n,
+        "sensor_models": sorted({str(row.get("Model", "unknown")) for row in rows}),
+        "camera_model_selected": camera_model,
+        "camera_model_source": camera_model_source,
+        "camera_optics_source": fx_source,
+        "learned_camera_profile": learned_profile,
+        "image_width": int(fw), "image_height": int(fh),
+        "camera_intrinsics": {"fx_px": float(fx), "cx_px": float(cx), "cy_px": float(cy), "k1": float(k1)},
+        "source_code_sha256": {
+            name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in {
+                "heliomap_pipeline.py": Path(__file__),
+                "geometry3d.py": Path(__file__).with_name("geometry3d.py"),
+                "diagnostics_report.py": Path(__file__).with_name("diagnostics_report.py"),
+            }.items() if path.exists()
+        },
+        "run_input_context": {"input_dir": str(input_dir), "cache_dir": str(cache_dir),
+                              "run_id_requested": args.run_id, "run_id_actual": safe_run_id},
+        "processing_settings": {"workers": int(args.workers), "max_features": int(args.max_features),
+                                "ties_per_pair": int(args.ties_per_pair), "gps_gate_m": float(args.gps_gate_m),
+                                "matcher": args.matcher, "gsd_m": float(gsd),
+                                "surface_model": args.surface_model, "surface_max_ties": int(args.surface_max_ties),
+                                "surface_resolution_m": float(args.surface_resolution_m),
+                                "surface_support_radius_m": float(args.surface_support_radius_m),
+                                "debug_layers": bool(args.debug_layers)},
+        "frame_diagnostics_rows": len(report_frame_records),
+        "tie_network_edges": len(report_tie_records),
         "frames_quarantined": len(quar_entries),
         "connected_components": num_comps,
         "tie_observations": int(len(tie_i)),
@@ -1248,6 +1478,8 @@ def main() -> None:
         "residual_after_p90_cm": round(float(np.percentile(err1, 90) * 100), 2) if len(err1) > 0 else None,
         "residual_after_p99_cm": round(float(np.percentile(err1, 99) * 100), 2) if len(err1) > 0 else None,
         "gps_shift_median_m": round(float(np.median(gps_shift)), 3),
+        "gps_shift_p90_m": round(float(np.percentile(gps_shift, 90)), 3),
+        "gps_shift_p99_m": round(float(np.percentile(gps_shift, 99)), 3),
         "gps_shift_max_m": round(float(gps_shift.max()), 3),
         "cog_validated_externally": False,
         "sample_transfer": {
@@ -1255,7 +1487,7 @@ def main() -> None:
             "continuous_filled_pixels": filled_px,
             "reproj_consistency_checked_px": indep_checked,
             "reproj_consistency_max_err_c": round(indep_max_err, 6),
-            "note": "Reprojection consistency uses the same poses; does NOT measure alignment or temperature accuracy.",
+            "note": "Reprojection consistency uses the same poses and surface; does NOT independently measure absolute alignment or temperature accuracy.",
         },
         "timings_s": timings,
     }
@@ -1277,10 +1509,35 @@ def main() -> None:
     save_preview(blend, out_dir / "preview_blend.png", f"Helio Map v1.0 — {safe_run_id} (viewable ortho, ±{collar_px}px seam blend)")
 
     timings["cog_package_s"] = round(time.time() - t6, 2)
-    timings["total_s"] = round(time.time() - t_all, 2)
+    memmap_stats = _raw_memmap_for_frame.cache_info()
     manifest = json.loads(man_path.read_text(encoding="utf-8"))
+    manifest["raw_memmap_cache"] = {
+        "hits": int(memmap_stats.hits), "misses": int(memmap_stats.misses),
+        "max_open_frames": int(memmap_stats.maxsize or 0),
+        "currently_cached_frames": int(memmap_stats.currsize),
+    }
     manifest["timings_s"] = timings
     man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    t_report = time.time()
+    report_artifacts = generate_quality_report(
+        out_dir, manifest, frame_records=report_frame_records,
+        tie_records=report_tie_records, log_path=out_dir / "pipeline.log",
+    )
+    timings["report_generation_s"] = round(time.time() - t_report, 2)
+    timings["total_s"] = round(time.time() - t_all, 2)
+    manifest["timings_s"] = timings
+    manifest["report_artifacts"] = report_artifacts
+    manifest["raw_memmap_cache"] = {
+        "hits": int(memmap_stats.hits), "misses": int(memmap_stats.misses),
+        "max_open_frames": int(memmap_stats.maxsize or 0),
+        "currently_cached_frames": int(memmap_stats.currsize),
+    }
+    man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (out_dir / "diagnostics.json").write_text(
+        json.dumps({**json.loads((out_dir / "diagnostics.json").read_text(encoding="utf-8")),
+                    "manifest": manifest}, indent=2), encoding="utf-8")
+    refresh_debug_bundle(out_dir, out_dir / "pipeline.log")
 
     print(
         f"DONE in {timings['total_s']}s -> {out_dir} | cog_valid=True | "

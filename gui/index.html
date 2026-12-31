@@ -43,18 +43,37 @@
       </div>
     </header>
 
-    <aside class="sidebar" aria-label="Workflow controls">
-      <section class="panel">
-        <h2><span class="step-num">1</span> Add Frames</h2>
-        <label class="dropzone" id="dropzone" for="file-input">
-          <span>Drop DJI / FLIR images or click to browse</span>
-          <small>Auto-saved inside <code>files/inputs/</code></small>
+    <nav class="app-tabs" role="tablist" aria-label="Workspace sections">
+      <button type="button" class="app-tab-btn" id="tab-upload" role="tab" aria-selected="false" aria-controls="upload-panel">Upload</button>
+      <button type="button" class="app-tab-btn active" id="tab-runs" role="tab" aria-selected="true" aria-controls="run-workspace">Runs</button>
+    </nav>
+
+    <aside class="sidebar" aria-label="Workspace controls">
+      <section class="panel" id="upload-panel" role="tabpanel" aria-labelledby="tab-upload">
+        <h2><span class="step-num">1</span> Upload Flight Folder</h2>
+        <div class="upload-actions">
+          <button type="button" id="browse-files-btn" class="btn btn-primary btn-small">Browse Files</button>
+          <button type="button" id="browse-folder-btn" class="btn btn-ghost btn-small">Browse Folders</button>
+        </div>
+        <label class="dropzone" id="dropzone">
+          <span>Drop a folder or DJI R-JPEG / JPEG images here</span>
+          <small>Folder paths are preserved. Large uploads are streamed one file at a time.</small>
         </label>
-        <input id="file-input" type="file" multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
+        <input id="file-input" type="file" multiple accept=".jpg,.jpeg" class="sr-only">
+        <input id="folder-input" type="file" webkitdirectory directory multiple accept=".jpg,.jpeg" class="sr-only">
+        <div class="upload-progress" id="upload-progress" hidden>
+          <div class="progress-head"><label id="upload-progress-label">Preparing upload</label><span id="upload-progress-count" class="mono">0 / 0</span></div>
+          <progress id="upload-progress-bar" max="100" value="0"></progress>
+          <p id="upload-status" class="status-text" role="status" aria-live="polite"></p>
+        </div>
         <p id="inputs-summary" class="status-text">0 frames in files/inputs/</p>
+        <section class="camera-detection" id="camera-detection" aria-live="polite">
+          <strong>Camera detection</strong>
+          <p id="camera-detection-summary" class="status-text">Select files or a folder to identify the camera model, thermal resolution and available flight-position metadata.</p>
+        </section>
       </section>
 
-      <section class="panel">
+      <section class="panel" id="run-controls-panel">
         <h2><span class="step-num">2</span> Configure &amp; Stitch</h2>
         <label class="field-label" for="dataset-select">Dataset</label>
         <select id="dataset-select" class="input"></select>
@@ -91,7 +110,7 @@
         </div>
       </section>
 
-      <section class="panel">
+      <section class="panel" id="run-inspect-panel">
         <h2><span class="step-num">3</span> Inspect Runs</h2>
         <label class="sr-only" for="run-select">Select orthomosaic run</label>
         <select id="run-select" class="input"></select>
@@ -110,7 +129,7 @@
       </section>
     </aside>
 
-    <main class="workspace">
+    <main class="workspace" id="run-workspace" role="tabpanel" aria-labelledby="tab-runs">
       <section class="telemetry-bar" aria-label="Active run telemetry">
         <div class="metric"><span>Frames</span><strong id="kpi-ingested">—</strong></div>
         <div class="metric" id="metric-quar"><span>Quarantined</span><strong id="kpi-quarantined">—</strong></div>
@@ -149,6 +168,15 @@
           <p id="preview-empty" class="empty-msg" hidden>No preview generated yet. Run <strong>Build Orthomosaic</strong> or select a completed run.</p>
         </div>
 
+        <div class="tool-row artifact-actions" id="artifact-actions" hidden aria-label="Run report and debugging downloads">
+          <a id="quality-report-pdf" class="btn btn-primary btn-small" download="quality_report.pdf" hidden>Quality Report PDF</a>
+          <a id="quality-report-html" class="btn btn-ghost btn-small" download="quality_report.html" hidden>HTML Report</a>
+          <a id="debug-bundle" class="btn btn-ghost btn-small" download="debug_bundle.zip" hidden>LLM Debug Bundle</a>
+          <a id="diagnostics-json" class="btn btn-ghost btn-small" download="diagnostics.json" hidden>Diagnostics JSON</a>
+          <button id="copy-llm-handoff" type="button" class="btn btn-ghost btn-small" hidden>Copy LLM Handoff</button>
+          <button id="copy-worst-runs" type="button" class="btn btn-ghost btn-small" hidden>Copy Worst Runs</button>
+          <span id="copy-diagnostics-status" class="status-text" role="status" aria-live="polite"></span>
+        </div>
         <div class="file-chips" id="file-chips" aria-label="Downloadable output artifacts"></div>
       </section>
     </main>
@@ -235,13 +263,35 @@
               <option value="eloftr">eLoFTR ONNX</option>
             </select>
           </label>
-          <label>Geometry Backend
-            <select id="set-geo-backend" class="input">
-              <option value="internal">Internal 3-DOF + boresight BA</option>
-              <option value="colmap">COLMAP 6-DOF SfM</option>
+          <label>Surface Projection
+            <select id="set-surface-model" class="input">
+              <option value="sparse-3d">Sparse 3D height field (supported areas)</option>
+              <option value="flat">Flat-ground fallback</option>
             </select>
           </label>
-          <label>Camera Model Key<input id="set-camera-model" class="input mono" type="text" placeholder="M3T"></label>
+          <label>Surface Grid (m)<input id="set-surface-resolution" class="input" type="number" min="0.5" max="20" step="0.5"></label>
+          <label>Surface Support Radius (m)<input id="set-surface-support" class="input" type="number" min="0.5" max="20" step="0.5"></label>
+          <label>Camera Model Override
+          <select id="set-camera-model" class="input">
+            <option value="auto">Auto-detect from XMP (recommended)</option>
+            <option value="M3T">DJI Mavic 3T</option>
+            <option value="M3T ADVANCED">DJI Mavic 3T Advanced</option>
+            <option value="M30T">DJI Matrice 30T</option>
+            <option value="H20T">DJI Zenmuse H20T</option>
+            <option value="H20N">DJI Zenmuse H20N</option>
+            <option value="H30T">DJI Zenmuse H30T</option>
+            <option value="M4T">DJI Matrice 4T</option>
+            <option value="M4TD">DJI Matrice 4TD</option>
+            <option value="M2EA">DJI Mavic 2 Enterprise Advanced</option>
+          </select>
+        </label>
+        <label>Focal Length Source
+          <select id="set-fx-source" class="input">
+            <option value="auto">Auto: learned, then camera specification, then manual</option>
+            <option value="spec">Camera specification estimate</option>
+            <option value="manual">Manual focal pixels</option>
+          </select>
+        </label>
         </div>
         <label class="check-row" style="margin-block-start:0.45rem;">
           <input id="set-debug-layers" type="checkbox">
@@ -280,6 +330,9 @@
         <label class="field-label">Sensor Parity Samples Folder</label>
         <div class="token-row"><input id="set-dir-parity" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-open-dir="parity_samples_dir">Open</button></div>
       </div>
+    </div>
+
+      <p class="dialog-note">Camera model is read from thermal image XMP. The focal-length source is selected from an approved learned profile, manufacturer field-of-view estimate, or the explicit manual value. Position and attitude are read per frame; mixed camera models in one run are flagged.</p>
     </div>
 
     <div class="settings-pane" id="stab-calibration" hidden>

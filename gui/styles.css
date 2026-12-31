@@ -59,9 +59,10 @@ body { margin: 0; background: var(--bg); color: var(--text); min-block-size: 100
 .app-shell {
   display: grid;
   grid-template-columns: minmax(260px, 295px) minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   grid-template-areas:
     "topbar  topbar"
+    "tabs    tabs"
     "sidebar workspace";
   min-block-size: 100dvb;
 }
@@ -69,8 +70,8 @@ body { margin: 0; background: var(--bg); color: var(--text); min-block-size: 100
 @media (max-width: 920px) {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto minmax(0, 1fr);
-    grid-template-areas: "topbar" "sidebar" "workspace";
+    grid-template-rows: auto auto auto minmax(0, 1fr);
+    grid-template-areas: "topbar" "tabs" "sidebar" "workspace";
   }
 }
 
@@ -140,6 +141,52 @@ body { margin: 0; background: var(--bg); color: var(--text); min-block-size: 100
 }
 
 .topbar-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-inline-start: auto; }
+
+
+.app-tabs {
+  grid-area: tabs;
+  display: flex;
+  gap: 0.45rem;
+  padding: 0.55rem 1rem 0.45rem;
+  background: var(--surface);
+  border-block-end: 1px solid var(--border);
+}
+.app-tab-btn {
+  min-inline-size: 112px;
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  color: var(--muted);
+  background: var(--surface-2);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.app-tab-btn.active { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+.app-tab-btn[aria-selected="true"] { box-shadow: inset 0 -2px var(--accent); }
+
+body[data-app-tab="upload"] .app-shell {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-areas: "topbar" "tabs" "sidebar";
+}
+body[data-app-tab="upload"] .sidebar {
+  display: grid;
+  grid-template-columns: minmax(0, 980px);
+  justify-content: center;
+  align-content: start;
+  border-inline-end: 0;
+}
+body[data-app-tab="upload"] #run-controls-panel,
+body[data-app-tab="upload"] #run-inspect-panel,
+body[data-app-tab="upload"] #run-workspace { display: none !important; }
+body[data-app-tab="runs"] #upload-panel { display: none !important; }
+.upload-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-block-end: 0.55rem; }
+.upload-progress { margin-block-start: 0.75rem; padding: 0.7rem; border: 1px solid var(--border); border-radius: 0.55rem; background: var(--surface-2); }
+.camera-detection { margin-block-start: 0.8rem; padding: 0.75rem; border: 1px solid var(--border); border-radius: 0.55rem; background: var(--bg); }
+.camera-detection strong { font-size: 0.82rem; }
+.camera-detection p { white-space: pre-wrap; }
 
 .sidebar {
   grid-area: sidebar;

@@ -4,6 +4,7 @@ const withToken = (url) => (API_TOKEN ? `${url}${url.includes("?") ? "&" : "?"}t
 
 let appState = null;
 let activeView = "measured";
+let activeAppTab = "runs";
 let pollTimer = null;
 let lastPreviewKey = "";
 
@@ -33,6 +34,21 @@ const canvasInner = document.getElementById("canvas-inner");
 const zoomReadout = document.getElementById("zoom-readout");
 const cursorHud = document.getElementById("cursor-hud");
 const themeToggle = document.getElementById("theme-toggle");
+
+function setAppTab(tab) {
+  activeAppTab = tab === "upload" ? "upload" : "runs";
+  document.body.dataset.appTab = activeAppTab;
+  const uploadTab = document.getElementById("tab-upload");
+  const runsTab = document.getElementById("tab-runs");
+  uploadTab.classList.toggle("active", activeAppTab === "upload");
+  runsTab.classList.toggle("active", activeAppTab === "runs");
+  uploadTab.setAttribute("aria-selected", String(activeAppTab === "upload"));
+  runsTab.setAttribute("aria-selected", String(activeAppTab === "runs"));
+}
+
+document.getElementById("tab-upload").addEventListener("click", () => setAppTab("upload"));
+document.getElementById("tab-runs").addEventListener("click", () => setAppTab("runs"));
+setAppTab("runs");
 
 // Light-dismiss fallback for browsers without native <dialog closedby="any">
 if (!("closedBy" in HTMLDialogElement.prototype)) {
@@ -276,6 +292,31 @@ function render() {
       lastPreviewKey = "";
     }
 
+    const reportArtifactMap = [
+      ["quality-report-pdf", "quality_report.pdf"],
+      ["quality-report-html", "quality_report.html"],
+      ["debug-bundle", "debug_bundle.zip"],
+      ["diagnostics-json", "diagnostics.json"],
+    ];
+    let visibleReportActions = 0;
+    for (const [elementId, filename] of reportArtifactMap) {
+      const link = document.getElementById(elementId);
+      const available = (run.files || []).includes(filename);
+      link.hidden = !available;
+      if (available) {
+        link.href = withToken(`/api/v1/heliorise/runs/${encodeURIComponent(run.id)}/artifacts/${encodeURIComponent(filename)}`);
+        visibleReportActions += 1;
+      }
+    }
+    const copyHandoffButton = document.getElementById("copy-llm-handoff");
+    const copyWorstButton = document.getElementById("copy-worst-runs");
+    copyHandoffButton.hidden = !(run.files || []).includes("llm_handoff.txt");
+    copyWorstButton.hidden = !(run.files || []).includes("worst_runs_copy.txt");
+    copyHandoffButton.disabled = copyHandoffButton.hidden;
+    copyWorstButton.disabled = copyWorstButton.hidden;
+    visibleReportActions += Number(!copyHandoffButton.hidden) + Number(!copyWorstButton.hidden);
+    document.getElementById("artifact-actions").hidden = visibleReportActions === 0;
+
     fileChips.innerHTML = "";
     for (const fn of run.files) {
       const a = document.createElement("a");
@@ -345,6 +386,51 @@ function render() {
   }
 }
 
+async function copyRunArtifact(filename, button) {
+  const runId = runSelect.value || "";
+  const status = document.getElementById("copy-diagnostics-status");
+  if (!runId) {
+    status.textContent = "Select a completed run first.";
+    return;
+  }
+  const original = button.textContent;
+  button.disabled = true;
+  status.textContent = "Reading diagnostic text...";
+  try {
+    const url = withToken(`/api/v1/heliorise/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(filename)}`);
+    const response = await fetch(url, { headers: authHeaders(), cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const content = await response.text();
+    if (!content.trim()) throw new Error("Diagnostic text is empty.");
+    try {
+      await navigator.clipboard.writeText(content);
+    } catch (clipboardError) {
+      const textarea = document.createElement("textarea");
+      textarea.value = content;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand("copy");
+      textarea.remove();
+      if (!copied) throw clipboardError;
+    }
+    button.textContent = "Copied";
+    status.textContent = `${filename} copied to clipboard. Paste it into the next LLM chat; no ZIP upload is needed.`;
+  } catch (error) {
+    status.textContent = `Copy failed: ${error.message}. Use the ${filename} text file in the run output folder.`;
+  } finally {
+    button.disabled = false;
+    window.setTimeout(() => { button.textContent = original; }, 2200);
+  }
+}
+
+document.getElementById("copy-llm-handoff").addEventListener("click", (event) =>
+  copyRunArtifact("llm_handoff.txt", event.currentTarget));
+document.getElementById("copy-worst-runs").addEventListener("click", (event) =>
+  copyRunArtifact("worst_runs_copy.txt", event.currentTarget));
+
 runSelect.addEventListener("change", () => {
   resetView();
   render();
@@ -381,25 +467,206 @@ document.getElementById("cancel-job-btn").addEventListener("click", async () => 
 
 const dropzone = document.getElementById("dropzone");
 const fileInput = document.getElementById("file-input");
+const folderInput = document.getElementById("folder-input");
+const uploadProgress = document.getElementById("upload-progress");
+const uploadProgressBar = document.getElementById("upload-progress-bar");
+const uploadProgressLabel = document.getElementById("upload-progress-label");
+const uploadProgressCount = document.getElementById("upload-progress-count");
+const uploadStatus = document.getElementById("upload-status");
+
+document.getElementById("browse-files-btn").addEventListener("click", () => fileInput.click());
+document.getElementById("browse-folder-btn").addEventListener("click", () => folderInput.click());
+
+function postJson(url, body) {
+  return fetch(withToken(url), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  }).then(async (response) => {
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    return data;
+  });
+}
+
+function uploadOneFile(file, relativePath, uploadId, onProgress) {
+  return new Promise((resolve, reject) => {
+    const url = withToken(`/api/upload/file?upload_id=${encodeURIComponent(uploadId)}&path=${encodeURIComponent(relativePath)}`);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url, true);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    if (API_TOKEN) xhr.setRequestHeader("X-HelioMap-Token", API_TOKEN);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(event.loaded);
+    };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else reject(new Error(data.error || `HTTP ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("Network connection interrupted."));
+    xhr.onabort = () => reject(new Error("Upload cancelled."));
+    xhr.send(file);
+  });
+}
+
+async function detectUploadedCamera(datasetId) {
+  const summary = document.getElementById("camera-detection-summary");
+  summary.textContent = "Inspecting thermal XMP metadata...";
+  try {
+    const result = await postJson("/api/cameras/detect", { dataset_id: datasetId });
+    const models = Object.entries(result.model_counts || {})
+      .map(([model, count]) => `${model}: ${count}`).join(", ");
+    const resolutions = Object.entries(result.dimensions || {})
+      .map(([size, count]) => `${size}: ${count}`).join(", ");
+    summary.textContent = [
+      result.mixed_camera_models ? "MIXED CAMERA MODELS - split this flight by camera before processing." : `Detected camera: ${result.recommendation}`,
+      `Sampled ${result.sampled_files} JPEG(s). Models: ${models || "not present in XMP"}.`,
+      `Thermal dimensions: ${resolutions || "not identified"}.`,
+      `GPS tags: ${result.gps_tagged_files || 0}; gimbal attitude tags: ${result.attitude_tagged_files || 0}.`,
+      result.unknown_model_count ? `${result.unknown_model_count} sampled frame(s) have unknown model metadata; use the camera override only when you know the sensor.` : "",
+      "Position and attitude are read per frame during calibration; camera intrinsics remain a documented/learned estimate unless independently calibrated.",
+    ].filter(Boolean).join("\n");
+    if (result.recommendation && result.recommendation !== "UNKNOWN" && !result.mixed_camera_models) {
+      const cameraSelect = document.getElementById("set-camera-model");
+      if (cameraSelect && cameraSelect.value === "auto") cameraSelect.dataset.detectedModel = result.recommendation;
+    }
+  } catch (error) {
+    summary.textContent = `Camera detection could not be completed: ${error.message}. The processing pipeline will still validate metadata during ingestion.`;
+  }
+}
+
+function fileRelativePath(file) {
+  const relative = String(file.webkitRelativePath || file.name || "");
+  const parts = relative.split("/").filter((part) => part && part !== "." && part !== "..");
+  return parts.join("/");
+}
 
 async function uploadFiles(fileList) {
-  if (!fileList || !fileList.length) return;
-  const fd = new FormData();
-  for (const f of fileList) fd.append("files", f);
-  jobStatus.textContent = `Uploading ${fileList.length} file(s)…`;
-  const res = await fetch("/api/upload", { method: "POST", headers: authHeaders(), body: fd });
-  const data = await res.json();
-  jobStatus.textContent = `Saved ${data.count} file(s) to files/inputs/.`;
-  await fetchState();
+  const chosen = Array.from(fileList || []);
+  if (!chosen.length) return;
+  const allowed = chosen.filter((file) => /\.jpe?g$/i.test(file.name));
+  const ignored = chosen.length - allowed.length;
+  if (!allowed.length) {
+    uploadStatus.textContent = "No supported images selected. Choose DJI R-JPEG/JPEG thermal files.";
+    uploadProgress.hidden = false;
+    return;
+  }
+
+  const countsByPath = new Map();
+  const files = allowed.map((file) => {
+    let path = fileRelativePath(file);
+    const duplicateIndex = countsByPath.get(path) || 0;
+    countsByPath.set(path, duplicateIndex + 1);
+    if (duplicateIndex) {
+      const dot = path.lastIndexOf(".");
+      path = dot > 0 ? `${path.slice(0, dot)} (${duplicateIndex + 1})${path.slice(dot)}`
+        : `${path} (${duplicateIndex + 1})`;
+    }
+    return { file, path, size: file.size };
+  });
+  const rootName = files[0].path.includes("/") ? files[0].path.split("/")[0] : "selected_files";
+  uploadProgress.hidden = false;
+  uploadProgressBar.value = 0;
+  uploadProgressLabel.textContent = "Creating upload session";
+  uploadProgressCount.textContent = `0 / ${files.length}`;
+  uploadStatus.textContent = `Preparing ${files.length.toLocaleString()} image(s)${ignored ? `; skipping ${ignored} unsupported file(s)` : ""}.`;
+  document.getElementById("browse-files-btn").disabled = true;
+  document.getElementById("browse-folder-btn").disabled = true;
+
+  try {
+    const session = await postJson("/api/upload/start", {
+      folder_name: rootName,
+      file_count: files.length,
+    });
+    const uploadId = session.upload_id;
+    const progressBytes = new Map();
+    const completed = new Set();
+    const failures = [];
+    const totalBytes = files.reduce((sum, item) => sum + item.size, 0);
+    let activeCount = 0;
+    const updateProgress = () => {
+      let sent = 0;
+      for (const value of progressBytes.values()) sent += value;
+      const pct = totalBytes ? Math.min(100, 100 * sent / totalBytes) : 0;
+      uploadProgressBar.value = pct;
+      uploadProgressLabel.textContent = `Uploading ${Math.min(files.length, completed.size)} of ${files.length} files`;
+      uploadProgressCount.textContent = `${completed.size} / ${files.length}`;
+      uploadStatus.textContent = `${pct.toFixed(1)}% · ${(sent / 1048576).toFixed(1)} / ${(totalBytes / 1048576).toFixed(1)} MiB · ${activeCount} active upload(s)`;
+    };
+
+    let nextIndex = 0;
+    async function worker() {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= files.length) return;
+        const item = files[index];
+        let lastError = null;
+        activeCount += 1;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          progressBytes.set(index, 0);
+          try {
+            await uploadOneFile(item.file, item.path, uploadId, (loaded) => {
+              progressBytes.set(index, loaded);
+              updateProgress();
+            });
+            progressBytes.set(index, item.size);
+            completed.add(index);
+            lastError = null;
+            break;
+          } catch (error) {
+            lastError = error;
+            progressBytes.set(index, 0);
+            updateProgress();
+            if (attempt < 3) {
+              uploadStatus.textContent = `Retry ${attempt}/2: ${item.path} · ${error.message}`;
+              await new Promise((resolve) => window.setTimeout(resolve, 400 * attempt));
+            }
+          }
+        }
+        if (lastError) failures.push({ path: item.path, error: lastError.message });
+        activeCount -= 1;
+        updateProgress();
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(3, files.length) }, () => worker()));
+    const finished = await postJson("/api/upload/finish", { upload_id: uploadId });
+    await fetchState();
+    if (finished.count > 0) {
+      await detectUploadedCamera(`upload_${finished.folder_name}`);
+    }
+    uploadProgressBar.value = 100;
+    uploadProgressLabel.textContent = failures.length ? "Upload completed with errors" : "Upload complete";
+    uploadStatus.textContent = `Saved ${finished.count} image(s) · ${(finished.bytes / 1048576).toFixed(1)} MiB${failures.length ? ` · ${failures.length} failed after retries` : ""}.`;
+    if (failures.length) {
+      const message = failures.slice(0, 30).map((item) => `${item.path}: ${item.error}`).join("\n");
+      uploadStatus.textContent += ` Failed files: ${message}`;
+    }
+  } catch (error) {
+    uploadProgressLabel.textContent = "Upload failed";
+    uploadStatus.textContent = error.message;
+  } finally {
+    document.getElementById("browse-files-btn").disabled = false;
+    document.getElementById("browse-folder-btn").disabled = false;
+    fileInput.value = "";
+    folderInput.value = "";
+  }
 }
 
 fileInput.addEventListener("change", () => uploadFiles(fileInput.files));
-dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
+folderInput.addEventListener("change", () => uploadFiles(folderInput.files));
+dropzone.addEventListener("dragover", (event) => {
+  event.preventDefault();
+  dropzone.classList.add("dragover");
+});
 dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-dropzone.addEventListener("drop", (e) => {
-  e.preventDefault();
+dropzone.addEventListener("drop", (event) => {
+  event.preventDefault();
   dropzone.classList.remove("dragover");
-  uploadFiles(e.dataTransfer.files);
+  uploadFiles(event.dataTransfer.files);
 });
 
 // --- Plug-and-Play Settings & API Catalog ---
@@ -439,8 +706,11 @@ async function loadSettingsAndApis() {
     document.getElementById("set-max-features").value = s.max_features ?? 450;
     document.getElementById("set-ties-per-pair").value = s.ties_per_pair ?? 8;
     document.getElementById("set-matcher").value = s.matcher || "sift";
-    document.getElementById("set-geo-backend").value = s.geometry_backend || "internal";
-    document.getElementById("set-camera-model").value = s.camera_model || "M3T";
+    document.getElementById("set-camera-model").value = s.camera_model || "auto";
+    document.getElementById("set-fx-source").value = s.fx_source || "auto";
+    document.getElementById("set-surface-model").value = s.surface_model || "sparse-3d";
+    document.getElementById("set-surface-resolution").value = s.surface_resolution_m ?? 2.0;
+    document.getElementById("set-surface-support").value = s.surface_support_radius_m ?? 4.0;
     document.getElementById("set-debug-layers").checked = !!s.debug_layers;
     document.getElementById("set-use-cal-mem").checked = s.use_calibration_memory !== false;
     document.getElementById("set-auto-tune").checked = s.auto_tune_enabled !== false;
@@ -585,8 +855,11 @@ document.getElementById("save-settings-btn").addEventListener("click", async () 
     max_features: parseInt(document.getElementById("set-max-features").value, 10),
     ties_per_pair: parseInt(document.getElementById("set-ties-per-pair").value, 10),
     matcher: document.getElementById("set-matcher").value,
-    geometry_backend: document.getElementById("set-geo-backend").value,
-    camera_model: document.getElementById("set-camera-model").value.trim() || "M3T",
+    camera_model: document.getElementById("set-camera-model").value || "auto",
+    fx_source: document.getElementById("set-fx-source").value || "auto",
+    surface_model: document.getElementById("set-surface-model").value || "sparse-3d",
+    surface_resolution_m: parseFloat(document.getElementById("set-surface-resolution").value),
+    surface_support_radius_m: parseFloat(document.getElementById("set-surface-support").value),
     debug_layers: document.getElementById("set-debug-layers").checked,
     use_calibration_memory: document.getElementById("set-use-cal-mem").checked,
     auto_tune_enabled: document.getElementById("set-auto-tune").checked,
