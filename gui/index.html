@@ -246,11 +246,13 @@
         <datalist id="known-camera-models">
           <option value="auto"><option value="M3T"><option value="M3T ADVANCED"><option value="M30T"><option value="H20T"><option value="H20N"><option value="H30T"><option value="M4T"><option value="M4TD"><option value="M2EA">
         </datalist>
-        <label>Focal Length Source<select id="set-fx-source" class="input"><option value="auto">Auto: learned, specification, manual fallback</option><option value="spec">Camera specification estimate</option><option value="manual">Manual focal pixels</option></select></label>
+        <label>Focal Length Source<select id="set-fx-source" class="input"><option value="auto">Auto: published thermal DFOV, then manual fallback</option><option value="spec">Camera specification estimate</option><option value="manual">Manual focal pixels</option></select></label>
+        <p class="dialog-note">Approved camera profiles currently warm-start distortion (k1) and pose corrections; focal length uses a published thermal field-of-view value where available, otherwise the editable manual value.</p>
         <label>Sensor Vendor<select id="set-sensor-vendor" class="input"><option value="auto">Auto-detect</option><option value="dji">DJI</option><option value="flir">FLIR</option><option value="tiff">TIFF measurement raster</option></select></label>
         <label>TIFF Temperature Units<select id="set-tiff-unit" class="input"><option value="auto">Auto from TIFF tags</option><option value="celsius">Celsius</option><option value="kelvin">Kelvin</option><option value="raw">Raw counts with calibration</option></select></label>
         <label>TIFF Scale<input id="set-tiff-scale" class="input" type="number" step="any"></label>
         <label>TIFF Offset<input id="set-tiff-offset" class="input" type="number" step="any"></label>
+        <p class="dialog-note">TIFF ingestion expects a single radiometric measurement band. Use Auto/Celsius/Kelvin for tagged temperatures, or Raw with an explicitly calibrated scale and offset.</p>
         <label>Fallback Flight Altitude AGL (m)<input id="set-altitude-fallback" class="input" type="number" step="0.1"></label>
         <label>Fallback Gimbal Yaw (°)<input id="set-fallback-yaw" class="input" type="number" step="0.1"></label>
         <label>Fallback Gimbal Pitch (°)<input id="set-fallback-pitch" class="input" type="number" step="0.1"></label>
