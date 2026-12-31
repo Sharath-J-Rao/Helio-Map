@@ -588,23 +588,48 @@ def refresh_debug_bundle(run_dir: Path, log_path: Path | None = None) -> None:
     if diagnostics_path.exists() and manifest_path.exists():
         try:
             diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
-            diagnostics["manifest"] = json.loads(manifest_path.read_text(encoding="utf-8"))
+            final_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            diagnostics["manifest"] = final_manifest
+            findings = diagnostics.get("findings") or []
+            gate_details = diagnostics.get("quality_gate_details") or {}
+            handoff = _write_llm_handoff(
+                run_dir, final_manifest, diagnostics, findings, gate_details,
+                log_path=log_path or (run_dir / "pipeline.log"), status="completed", return_code=0,
+            )
+            (run_dir / "llm_handoff.txt").write_text(handoff, encoding="utf-8")
+            triage_score = _triage_score(findings, gate_details, failed=False)
+            diagnostics["triage_score"] = triage_score
+            worst_path = _update_worst_runs_index(run_dir, {
+                "run_id": str(final_manifest.get("run_id", run_dir.name)),
+                "status": "completed", "triage_score": triage_score,
+                "created_utc": diagnostics.get("report_created_utc"),
+                "commit_sha": final_manifest.get("commit_sha"),
+                "frames_ingested": final_manifest.get("frames_ingested"),
+                "connected_components": final_manifest.get("connected_components"),
+                "residual_after_p90_cm": final_manifest.get("residual_after_p90_cm"),
+                "top_findings": [f"{item.get('level')}: {item.get('title')}" for item in findings[:5]],
+                "error_lines": (diagnostics.get("runtime_log_signals") or [])[-5:],
+            })
+            (run_dir / "worst_runs_copy.txt").write_text(worst_path.read_text(encoding="utf-8"), encoding="utf-8")
+            diagnostics["llm_handoff_file"] = "llm_handoff.txt"
+            diagnostics["worst_runs_copy_file"] = "worst_runs_copy.txt"
             diagnostics["artifacts"] = [
                 {"name": item.name, "bytes": item.stat().st_size}
                 for item in sorted(run_dir.iterdir()) if item.is_file() and item.name != "debug_bundle.zip"
             ]
-            diagnostics_path.write_text(json.dumps(diagnostics, indent=2), encoding="utf-8")
+            diagnostics_path.write_text(json.dumps(diagnostics, indent=2, default=_json_default), encoding="utf-8")
         except (OSError, json.JSONDecodeError):
             pass
     include = [
         "diagnostics.json", "run_manifest.json", "grid_georef.json",
         "frame_diagnostics.csv", "camera_poses.csv", "tie_network.csv",
         "quality_report.html", "quality_report.pdf", "pipeline.log",
+        "llm_handoff.txt", "worst_runs_copy.txt",
         "quarantined_frames.json", "preview_measured.png", "preview_blend.png",
     ]
     bundle = run_dir / "debug_bundle.zip"
     include.extend(path.name for path in run_dir.iterdir()
-                   if path.is_file() and path.suffix.lower() in (".json", ".csv", ".log", ".png", ".html", ".pdf"))
+                   if path.is_file() and path.suffix.lower() in (".json", ".csv", ".log", ".png", ".html", ".pdf", ".txt"))
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
         for name in sorted(set(include)):
             src = run_dir / name
@@ -626,24 +651,60 @@ def write_failure_bundle(run_dir: Path, run_id: str, return_code: int, log_path:
         except OSError:
             log_text = ""
     tail = [line.strip() for line in log_text.splitlines() if line.strip()]
+    source_paths = {
+        "heliomap_pipeline.py": Path(__file__).with_name("heliomap_pipeline.py"),
+        "geometry3d.py": Path(__file__).with_name("geometry3d.py"),
+        "diagnostics_report.py": Path(__file__),
+    }
+    code_hashes = {}
+    import hashlib
+    for name, source in source_paths.items():
+        if source.exists():
+            try:
+                code_hashes[name] = hashlib.sha256(source.read_bytes()).hexdigest()
+            except OSError:
+                code_hashes[name] = "read-error"
+    error_lines = [line for line in tail if any(token in line.lower() for token in ("error", "exception", "traceback", "failed"))][-100:]
+    triage_score = _triage_score([{"level": "critical", "title": "Run failed"}], {}, failed=True)
     failure = {
         "run_id": run_id, "status": "failed", "return_code": return_code,
         "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "environment": {"python": sys.version, "platform": platform.platform(), "packages": _package_versions()},
+        "source_code_sha256": code_hashes,
         "log_file": str(log_path) if log_path else None,
-        "error_lines": [line for line in tail if any(token in line.lower() for token in ("error", "exception", "traceback", "failed"))][-100:],
-        "log_tail": tail[-100:],
+        "error_lines": error_lines, "log_tail": tail[-100:], "triage_score": triage_score,
     }
-    (run_dir / "failure_diagnostics.json").write_text(json.dumps(failure, indent=2), encoding="utf-8")
+    failure_path = run_dir / "failure_diagnostics.json"
+    failure_path.write_text(json.dumps(failure, indent=2), encoding="utf-8")
+    handoff_lines = [
+        "HELIO MAP - COPY/PASTE LLM FAILURE HANDOFF",
+        "Read docs/LLM_HANDOFF_PLAYBOOK.pdf and docs/FAILURE_TRIAGE_AND_EVIDENCE.pdf first.",
+        "Diagnose only from supplied evidence. Do not invent missing values or request source ZIPs by default.",
+        f"RUN_ID: {run_id}", f"STATUS: FAILED", f"RETURN_CODE: {return_code}",
+        f"CREATED_UTC: {failure['created_utc']}", f"PLATFORM: {failure['environment']['platform']}",
+        f"PYTHON: {sys.version}", f"DEPENDENCIES: {json.dumps(failure['environment']['packages'], sort_keys=True)}",
+        f"SOURCE_CODE_SHA256: {json.dumps(code_hashes, sort_keys=True)}",
+        f"ERROR_LINES: {json.dumps(error_lines[-60:])}", "",
+        "LAST PIPELINE LOG LINES:", *tail[-80:], "",
+        "PARTIAL ARTIFACTS:", *[p.name for p in sorted(run_dir.iterdir()) if p.is_file()], "",
+        "NEXT ACTION: identify the failed stage and likely cause from exact log evidence; propose one targeted fix and only required runtime/regression checks.",
+        "Do not claim dataset, geospatial, or radiometric accuracy from a failed run.",
+    ]
+    (run_dir / "llm_handoff.txt").write_text("\\n".join(handoff_lines) + "\\n", encoding="utf-8")
+    diag_root = _update_worst_runs_index(run_dir, {
+        "run_id": run_id, "status": "failed", "triage_score": triage_score,
+        "created_utc": failure["created_utc"], "commit_sha": None,
+        "frames_ingested": None, "connected_components": None, "residual_after_p90_cm": None,
+        "top_findings": ["critical: run failed before successful completion"],
+        "error_lines": error_lines[-5:],
+    })
+    (run_dir / "worst_runs_copy.txt").write_text(diag_root.read_text(encoding="utf-8"), encoding="utf-8")
     with zipfile.ZipFile(run_dir / "debug_bundle.zip", "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
-        archive.write(run_dir / "failure_diagnostics.json", "failure_diagnostics.json")
-        if log_path and Path(log_path).exists():
-            archive.write(log_path, "pipeline.log")
-        for name in ("run_manifest.json", "grid_georef.json", "quarantined_frames.json",
+        for name in ("failure_diagnostics.json", "llm_handoff.txt", "worst_runs_copy.txt",
+                     "run_manifest.json", "grid_georef.json", "quarantined_frames.json",
                      "preview_measured.png", "preview_blend.png", "frame_diagnostics.csv", "tie_network.csv"):
             evidence = run_dir / name
             if evidence.exists() and evidence.is_file():
                 archive.write(evidence, name)
-        quarantine = run_dir / "quarantined_frames.json"
-        if quarantine.exists():
-            archive.write(quarantine, "quarantined_frames.json")
+        if log_path and Path(log_path).exists():
+            archive.write(log_path, "pipeline.log")
