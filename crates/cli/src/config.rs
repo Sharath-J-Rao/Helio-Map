@@ -7,10 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// CLI arguments for the Helio Map v17.3 vertical slice.
 #[derive(Debug, Parser)]
-#[command(
-    name = "heliomap",
-    about = "Helio Map v1.0 Thermal Orthomosaic Engine"
-)]
+#[command(name = "heliomap", about = "Helio Map v1.0 Thermal Orthomosaic Engine")]
 pub struct CliArgs {
     /// Workspace root containing the automatic `files/` folder.
     #[arg(long, default_value = ".")]

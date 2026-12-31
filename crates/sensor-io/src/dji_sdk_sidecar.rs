@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Default DJI Thermal SDK v1.7 CLI binary path verified in Phase 0A.
-pub const DEFAULT_DJI_IRP_PATH: &str = r"D:\Python_Projects\DJI_sdk\dji_thermal_sdk_v1.7_20241205\utility\bin\windows\release_x64\dji_irp.exe";
+/// Environment variable overriding the DJI Thermal SDK `dji_irp` binary location.
+pub const DJI_IRP_ENV_VAR: &str = "DJI_IRP_EXE";
 
 /// Decoded radiometric thermal frame in `Float32` degrees Celsius.
 #[derive(Debug, Clone)]
@@ -16,17 +16,29 @@ pub struct DecodedThermalFrame {
     pub raw_cache_path: PathBuf,
 }
 
-/// Resolves `dji_irp.exe` from explicit arg, `DJI_IRP_EXE` env var, or verified default path.
+/// Resolves `dji_irp` from explicit arg, `DJI_IRP_EXE` env var, or `PATH`.
 pub fn resolve_dji_irp_path(sdk_exe: Option<&Path>) -> PathBuf {
     if let Some(p) = sdk_exe {
         return PathBuf::from(p);
     }
-    if let Ok(env_p) = std::env::var("DJI_IRP_EXE") {
+    if let Ok(env_p) = std::env::var(DJI_IRP_ENV_VAR) {
         if !env_p.trim().is_empty() {
             return PathBuf::from(env_p);
         }
     }
-    PathBuf::from(DEFAULT_DJI_IRP_PATH)
+    #[cfg(windows)]
+    let name = "dji_irp.exe";
+    #[cfg(not(windows))]
+    let name = "dji_irp";
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(name);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(name)
 }
 
 /// Decodes a DJI R-JPEG frame using the isolated DJI Thermal SDK oracle (`dji_irp.exe`).

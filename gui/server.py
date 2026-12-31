@@ -5,9 +5,11 @@ on large COGs), dataset discovery (`files/inputs/`, `Data/M17/PTCYNp9nn1`, `Data
 and full wiring to the unified v17.3 pipeline (`sidecars/heliomap_pipeline.py`).
 """
 
+import datetime
 import json
 import mimetypes
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -27,6 +29,10 @@ QUAR_FILE = FILES_DIR / "quarantine" / "quarantined_frames.json"
 CACHE_DIR = FILES_DIR / "cache"
 HELIOMAP_EXE = ROOT / "target" / "release" / "heliomap.exe"
 PIPELINE_PY = ROOT / "sidecars" / "heliomap_pipeline.py"
+
+ALLOWED_HOSTS = {"127.0.0.1:8765", "localhost:8765"}
+ALLOWED_ORIGINS = {"http://127.0.0.1:8765", "http://localhost:8765"}
+API_TOKEN = secrets.token_urlsafe(24)
 
 STATE_LOCK = threading.Lock()
 ACTIVE_PROC: subprocess.Popen | None = None
@@ -306,22 +312,33 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         return
 
-    def _cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+    def _check_local_host_and_origin(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host and host not in ALLOWED_HOSTS:
+            self.send_error(HTTPStatus.FORBIDDEN, "Invalid Host header")
+            return False
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in ALLOWED_ORIGINS:
+            self.send_error(HTTPStatus.FORBIDDEN, "Cross-origin requests are not allowed")
+            return False
+        return True
 
-    def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        self._cors_headers()
-        self.end_headers()
+    def _check_token(self, parsed: urllib.parse.ParseResult) -> bool:
+        hdr = (self.headers.get("X-HelioMap-Token") or "").strip()
+        qs = urllib.parse.parse_qs(parsed.query)
+        qtok = (qs.get("token") or [""])[0].strip()
+        provided = hdr or qtok
+        if not provided or not secrets.compare_digest(provided, API_TOKEN):
+            self.send_error(HTTPStatus.UNAUTHORIZED, "Missing or invalid session token")
+            return False
+        return True
 
     def _send_json(self, payload: object, code: int = 200) -> None:
         body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self._cors_headers()
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -334,10 +351,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", mime or "application/octet-stream")
         self.send_header("Content-Length", str(size))
-        self._cors_headers()
         self.end_headers()
         with open(path, "rb") as f:
             shutil.copyfileobj(f, self.wfile, length=1024 * 1024)
+
+    def do_OPTIONS(self) -> None:
+        self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
 
     def _connector_runs_payload(self) -> list[dict]:
         runs = []
@@ -368,8 +387,28 @@ class Handler(BaseHTTPRequestHandler):
         return runs
 
     def do_GET(self) -> None:
+        if not self._check_local_host_and_origin():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path == "/" or path == "/index.html":
+            html = (GUI_DIR / "index.html").read_text(encoding="utf-8")
+            meta = f'<meta name="heliomap-token" content="{API_TOKEN}">'
+            body = html.replace("</head>", f"  {meta}\n</head>", 1).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path in ("/styles.css", "/app.js"):
+            return self._send_file(GUI_DIR / path.lstrip("/"))
+
+        # All API actions, previews, and artifact downloads require the session token
+        if not self._check_token(parsed):
+            return
 
         if path == "/api/v1/heliorise/health":
             with STATE_LOCK:
@@ -453,15 +492,15 @@ class Handler(BaseHTTPRequestHandler):
                 img = _render_preview_if_missing(run_dir, layer="measured")
                 return self._send_file(img) if img else self.send_error(HTTPStatus.NOT_FOUND)
 
-        if path == "/" or path == "/index.html":
-            return self._send_file(GUI_DIR / "index.html")
-        if path in ("/styles.css", "/app.js"):
-            return self._send_file(GUI_DIR / path.lstrip("/"))
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if not self._check_local_host_and_origin():
+            return
         global CANCEL_REQUESTED
         parsed = urllib.parse.urlparse(self.path)
+        if not self._check_token(parsed):
+            return
         if parsed.path in ("/api/cancel", "/api/v1/heliorise/jobs/cancel"):
             with STATE_LOCK:
                 CANCEL_REQUESTED = True
@@ -491,7 +530,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"started": True, "kind": kind, "gsd": gsd, "dataset": dataset_id, "limit": limit})
 
         if parsed.path == "/api/upload":
-            INPUTS_DIR.mkdir(parents=True, exist_ok=True)
+            flight_dir = INPUTS_DIR / f"flight_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            flight_dir.mkdir(parents=True, exist_ok=True)
             length = int(self.headers.get("Content-Length", "0"))
             max_upload = 512 * 1024 * 1024
             if length <= 0 or length > max_upload:
@@ -499,9 +539,9 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             saved = []
             for safe_name, content in _parse_multipart_files(self.headers.get("Content-Type", ""), body):
-                (INPUTS_DIR / safe_name).write_bytes(content)
+                (flight_dir / safe_name).write_bytes(content)
                 saved.append(safe_name)
-            return self._send_json({"saved": saved, "count": len(saved)})
+            return self._send_json({"saved": saved, "count": len(saved), "flight_folder": flight_dir.name})
 
         self.send_error(HTTPStatus.NOT_FOUND)
 

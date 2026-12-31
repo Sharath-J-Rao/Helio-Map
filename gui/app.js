@@ -1,3 +1,7 @@
+const API_TOKEN = (document.querySelector('meta[name="heliomap-token"]') || {}).content || "";
+const authHeaders = () => (API_TOKEN ? { "X-HelioMap-Token": API_TOKEN } : {});
+const withToken = (url) => (API_TOKEN ? `${url}${url.includes("?") ? "&" : "?"}token=${encodeURIComponent(API_TOKEN)}` : url);
+
 let appState = null;
 let activeView = "measured";
 let pollTimer = null;
@@ -161,7 +165,8 @@ function updateStepper(stage, running) {
 }
 
 async function fetchState() {
-  const res = await fetch("/api/state");
+  const res = await fetch("/api/state", { headers: authHeaders() });
+  if (!res.ok) return;
   appState = await res.json();
   render();
 }
@@ -253,7 +258,7 @@ function render() {
       // Only reload image when run or layer changes (kills 1.5s polling flicker)
       if (key !== lastPreviewKey) {
         lastPreviewKey = key;
-        previewImg.src = `/api/preview/${encodeURIComponent(run.id)}/${activeView}`;
+        previewImg.src = withToken(`/api/preview/${encodeURIComponent(run.id)}/${activeView}`);
       }
       if (activeView === "zoom") {
         viewerTitle.textContent = `${run.id} — Alignment Comparison`;
@@ -275,7 +280,7 @@ function render() {
     for (const fn of run.files) {
       const a = document.createElement("a");
       a.className = "chip";
-      a.href = `/api/v1/heliorise/runs/${encodeURIComponent(run.id)}/artifacts/${encodeURIComponent(fn)}`;
+      a.href = withToken(`/api/v1/heliorise/runs/${encodeURIComponent(run.id)}/artifacts/${encodeURIComponent(fn)}`);
       a.download = fn;
       const ext = fn.includes(".") ? fn.split(".").pop() : "file";
       const label = document.createElement("span");
@@ -356,7 +361,7 @@ async function startJob(kind) {
   const use_dsm = document.getElementById("use-dsm-check").checked;
   const res = await fetch("/api/run", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders() },
     body: JSON.stringify({ kind, gsd, dataset, limit, use_dsm }),
   });
   if (!res.ok) {
@@ -371,7 +376,7 @@ datasetSelect.addEventListener("change", () => render());
 document.getElementById("run-sift-btn").addEventListener("click", () => startJob("stitch"));
 document.getElementById("run-test-btn").addEventListener("click", () => startJob("test"));
 document.getElementById("cancel-job-btn").addEventListener("click", async () => {
-  await fetch("/api/cancel", { method: "POST" });
+  await fetch("/api/cancel", { method: "POST", headers: authHeaders() });
   await fetchState();
 });
 
@@ -383,7 +388,7 @@ async function uploadFiles(fileList) {
   const fd = new FormData();
   for (const f of fileList) fd.append("files", f);
   jobStatus.textContent = `Uploading ${fileList.length} file(s)…`;
-  const res = await fetch("/api/upload", { method: "POST", body: fd });
+  const res = await fetch("/api/upload", { method: "POST", headers: authHeaders(), body: fd });
   const data = await res.json();
   jobStatus.textContent = `Saved ${data.count} file(s) to files/inputs/.`;
   await fetchState();

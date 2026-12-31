@@ -1,4 +1,5 @@
 /target/
+/files/inputs/
 /files/cache/
 /files/outputs/
 /files/logs/

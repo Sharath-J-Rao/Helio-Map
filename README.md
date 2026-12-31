@@ -1,56 +1,52 @@
-# Helio Map — Radiometric Thermal Orthomosaic Engine (v17.3)
+# Helio Map v1.0
 
-**Helio Map** (`heliomap`) is a lightweight, CPU-first, radiometrically defensible thermal orthomosaic engine built in **Rust** (`ortho-core`, `sensor-io`, `cli`) with isolated sidecars for vendor SDK decoding, COG validation, camera self-calibration, and a local modern web GUI.
+![Helio Map M17 thermal orthomosaic preview](files/outputs/m17_wallis_300/preview_measured.png)
 
-- **Release binary:** `target/release/heliomap.exe` (**~3.8 MB**)
-- **Automatic end-user layout:** Everything lives inside `files/` (`inputs/`, `outputs/`, `cache/`, `quarantine/`, `logs/`, `runtime/`, `models/`) so users never accidentally delete working artifacts.
-- **Verified real-flight benchmark:** 371 real DJI M3T aerial frames (`354` nadir stitched, `17` oblique quarantined) → **`EPSG:32610`** Cloud-Optimized GeoTIFF validated by both **GDAL 3.9.1** and **`rio-cogeo validate`**.
+**Helio Map** turns drone thermal images (DJI R-JPEG via DJI Thermal SDK) into:
+1. A temperature GeoTIFF (**`orthomosaic_measured_cog.tif`**, `Float32 °C`, `NEAREST` sampling, `NoData = -9999.0`).
+2. A viewable orthomosaic (**`orthomosaic_visual_blend_cog.tif`**, display-only narrow seam-collar blend).
 
-## Alignment Progression (Measured on 354 Real M3T Frames)
+## Quick Start (3 steps)
 
-| Stage | Median Residual | P90 Residual | Notes |
-| :--- | :--- | :--- | :--- |
-| Telemetry-Only | `57.30 cm` | — | Raw GPS + nominal `fx = 758.33 px` |
-| SIFT + RANSAC Translation | `5.10 cm` | `18.10 cm` | `818` inliers, `3.91 m` global drift |
-| 4-DOF Similarity BA (`k1 = 0.0`) | `4.36 cm` | `11.10 cm` | Self-calibrated `fx = 819.25 px`, `0.48 m` GPS lock |
-| 4-DOF BA + Radial Undistort (`k1 = -0.20`) | **`3.62 cm`** | **`10.34 cm`** | `13,275` tie-points, `350 / 354` frames |
-| 8-DOF Planar Homography + `k1 = -0.20` | `6.47 cm` | **`16.99 cm`** (from `35.53 cm`) | `23,628` tie-points, `669` edges |
+1. Install Python dependencies and ensure `gdal_translate` / `gdalinfo` are on `PATH`:
+   ```powershell
+   pip install -r requirements.txt
+   ```
+2. Set `DJI_IRP_EXE` to your DJI Thermal SDK `dji_irp.exe` (or put it on `PATH`).
+3. Run the production pipeline (or launch the local GUI with `launch_gui.bat`):
+   ```powershell
+   python sidecars\heliomap_pipeline.py --input-dir <folder_of_T_JPGs> --run-id demo_flight --gsd 0.10
+   ```
 
-## Key Architectural Guarantees (v17.3)
+## How the pipeline works
 
-- **Pure-Rust `ortho-core`:** Zero `ort`, `gdal`, `proj`, vendor SDK, or UI dependencies.
-- **Defensible dual-raster outputs:**
-  - `orthomosaic_measured_cog.tif` — authoritative scientific `Float32 °C` raster (`NEAREST` source-sample preserving, true `NoData = -9999.0`).
-  - `orthomosaic_continuous_cog.tif` — AOI-complete mosaic always paired with `estimated_fill_mask_u8.tif`.
-  - Provenance sidecars: `coverage_u16.tif`, `source_index_u32.tif`, `qc_status_u8.tif`, `selection_reason_u8.tif`, `run_manifest.json`, `quarantined_frames.json`.
-- **Honest semantics:** `RelativeDepth` cannot implement `ElevationSource`; no unconditional max-hold compositing; undirected connected components; strict `Production` vs. `Test` modes with zero silent mock fallbacks.
-- **Supported sensor registry (`sensor-io`):** 9 DJI thermal models (`M3T` verified on real flight; `M3TD`, `M30T`, `M4T`, `H20T`, `H20N`, `H30T`, `M2EA`, `XTS` registered as candidates awaiting parity) + 6 FLIR models (`Vue Pro R`, `Duo Pro R`, `Hadron 640R`, `TZ20-R`, `XT2`, `XT`) with strict Planck calibration validation.
+- **Single production path:** `sidecars/heliomap_pipeline.py` (plus optional Rust vertical-slice core under `crates/`).
+- **Content + settings hashed decode cache:** cached `.raw` frames are keyed by SHA-256 of image bytes **plus** emissivity, reflected temperature, humidity, and distance.
+- **Matching across identical solar rows:** thermal frames go through a classic **Wallis adaptive filter** (`win=31`, strictly for feature detection/matching — never altering temperatures), followed by 8-thread SIFT + `cKDTree` spatial neighbor search + **GPS/IMU telemetry-gated 4-DOF similarity matching** to block periodic row aliasing.
+- **Alignment solver:** two-stage sparse **3-DOF per frame (`e, n, yaw`) + 1 shared global scale** bundle adjustment (`scipy.optimize.least_squares`, `soft_l1`) with smooth per-strip yaw consistency and outlier tie pruning.
+- **Unique run folders & strict COG validation:** each run creates a fresh output folder unless `--overwrite` is passed, and exits non-zero if `gdal_translate -of COG` or `rio-cogeo validate` fails.
+- **Optional `--debug-layers`:** emits `orthomosaic_continuous_raw_f32.tif`, `estimated_fill_mask_u8.tif`, `coverage_u16.tif`, and `source_index_u32.tif`.
 
-## Quick Start
+## Local GUI & security
 
-### Launch the GUI
-Double-click **`launch_gui.bat`** (opens **http://127.0.0.1:8765/**):
-- Drag-and-drop DJI/FLIR frames into `files/inputs/`
-- Pan/zoom interactive thermal canvas (`Fit`, `1:1`, cursor pixel readout, thermal colorbar + `NoData` legend)
-- One-click **Build Orthomosaic**, **Cancel Running Job**, and downloadable COG/mask chips
-- Dark-first theme with Light/Dark toggle, live pipeline stepper, and native `<dialog>` inspectors
+Double-click **`launch_gui.bat`** (opens `http://127.0.0.1:8765/`):
+- Strict `Host` and `Origin` checks (no wildcard CORS) and a per-session token required on API actions, previews, and downloads.
+- Each upload batch saves into its own `files/inputs/flight_YYYYMMDD_HHMMSS/` folder.
+- Pass `--emissivity`, `--reflected-temp`, `--humidity`, and `--distance` via CLI to record explicit radiometry settings in `run_manifest.json`.
 
-### Run from CLI
-```powershell
-.\run_heliomap.bat --mode test
-.\target\release\heliomap.exe --workspace-root . --mode production --run-id my_flight --metadata-csv files\cache\ir_poses_k1.csv --gsd 0.10 --fx 819.25 --k1=-0.20
-```
+## Measured benchmark (`M17` 300-frame subset, CPU-only, 8 cores / 15.9 GB RAM)
 
-### HelioRise Connector API (`v1.0`)
-See [docs/heliorise_connector.md](docs/heliorise_connector.md) for CORS-enabled endpoints under `/api/v1/heliorise/*`.
+- **Clean ties:** `17,913` observations across `1,010` pairs (`491` outliers pruned).
+- **Alignment residuals:** median `7.72 cm`, p90 `19.89 cm`, p99 `32.45 cm` (down from `89.09 cm` telemetry-only).
+- **Runtime (cached decode):** `72.3 s` (`matching: 25.0 s`).
 
-## Verification Gates
-```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --release --bin heliomap
-```
+## Current honest limitations
+
+- Uses a **2D flat-plane `3-DOF + global scale`** solver — not yet full 6-DOF 3D SfM + dense DSM like Pix4D/Metashape, so tilted single-axis tracker rows can still show small edge steps/splits across opposite-direction strips.
+- Temperature accuracy has **not** yet been checked against calibrated ground reference targets (`temperature_accuracy_verified_vs_reference_targets: false` in `run_manifest.json`).
+- Only DJI M3T R-JPEGs have been run on real flight data; other DJI/FLIR profiles in `crates/sensor-io/src/sensor_registry.rs` await sample parity tests.
+- Experimental scripts are archived under `sidecars/archive/`.
 
 ## License
+
 Dual-licensed under MIT OR Apache-2.0.

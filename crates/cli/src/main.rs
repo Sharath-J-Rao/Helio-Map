@@ -91,6 +91,9 @@ fn main() -> Result<()> {
             .arg(&args.run_id)
             .arg("--gsd")
             .arg(args.gsd.to_string())
+            .arg("--fx")
+            .arg(args.fx.to_string())
+            .arg(format!("--k1={}", args.k1))
             .status()?;
         if !status.success() {
             bail!(
