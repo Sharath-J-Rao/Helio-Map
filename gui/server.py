@@ -892,11 +892,19 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b"{}")
             run_id = str(body.get("run_id", "")).strip()
             s = _load_settings()
-            cam = str(body.get("camera_model") or s.get("camera_model", "M3T")).strip()
             mp = (OUTPUTS_DIR / run_id / "run_manifest.json").resolve()
             if OUTPUTS_DIR.resolve() not in mp.parents or not mp.exists():
                 return self._send_json({"ok": False, "error": f"Manifest not found for run '{run_id}'"}, 404)
             man = json.loads(mp.read_text(encoding="utf-8"))
+            requested_camera = str(body.get("camera_model") or s.get("camera_model") or "auto").strip()
+            cam = requested_camera
+            if not cam or cam.lower() == "auto" or cam.upper() in ("UNKNOWN", "FLIR UNKNOWN"):
+                cam = str(man.get("camera_model_selected") or "").strip()
+            if not cam or cam.lower() == "auto" or cam.upper() in ("UNKNOWN", "FLIR UNKNOWN"):
+                return self._send_json({
+                    "ok": False,
+                    "error": "This run has no identified camera model. Select the actual camera model in Settings before approving a learned profile; Helio Map will not assume M3T.",
+                }, 400)
             pdir = Path(s["profiles_dir"]) if Path(s["profiles_dir"]).is_absolute() else (ROOT / s["profiles_dir"])
             ok, msg, prof = calibration_memory.update_profile_from_manifest(
                 cam, man, approved=True, k1=man.get("k1", s.get("k1")), profiles_dir=pdir
@@ -1122,8 +1130,11 @@ class Handler(BaseHTTPRequestHandler):
             if length > available_bytes:
                 return self._send_json({"error": f"Not enough free disk space for this file ({length:,} bytes requested; {available_bytes:,} bytes available)"}, 413)
             flight_dir = (INPUTS_DIR / upload_id).resolve()
+            if (INPUTS_DIR.resolve() not in flight_dir.parents or not flight_dir.is_dir()
+                    or not (flight_dir / ".upload_session.json").is_file()):
+                return self._send_json({"error": "Upload session is missing, expired, or already finished"}, 404)
             target = (flight_dir.joinpath(*rel.parts)).resolve()
-            if INPUTS_DIR.resolve() not in flight_dir.parents or flight_dir not in target.parents:
+            if flight_dir not in target.parents:
                 return self._send_json({"error": "Upload path escapes the selected flight folder"}, 400)
             target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_name(target.name + ".uploading")
@@ -1156,13 +1167,12 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"flight_\d{8}_\d{6}_[a-f0-9]{12}", upload_id):
                 return self._send_json({"error": "Invalid upload session ID"}, 400)
             flight_dir = (INPUTS_DIR / upload_id).resolve()
-            if INPUTS_DIR.resolve() not in flight_dir.parents or not flight_dir.is_dir():
-                return self._send_json({"error": "Upload folder not found"}, 404)
+            session_meta = flight_dir / ".upload_session.json"
+            if INPUTS_DIR.resolve() not in flight_dir.parents or not flight_dir.is_dir() or not session_meta.is_file():
+                return self._send_json({"error": "Upload session not found or already finished"}, 404)
             valid_files = [p for p in flight_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")]
             total_bytes = sum(p.stat().st_size for p in valid_files)
-            session_meta = flight_dir / ".upload_session.json"
-            if session_meta.exists():
-                os.replace(session_meta, flight_dir / ".upload_meta.json")
+            os.replace(session_meta, flight_dir / ".upload_meta.json")
             return self._send_json({"upload_id": upload_id, "folder_name": upload_id,
                                     "count": len(valid_files), "bytes": total_bytes})
 
