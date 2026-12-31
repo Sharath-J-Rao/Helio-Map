@@ -252,3 +252,106 @@ fn brown_conrady_roundtrip_and_3d_triangulation() {
     )
     .is_none());
 }
+
+#[test]
+fn geoid_grid_roundtrip_and_sap_gsp_solver() {
+    use ortho_core::{
+        solve_sap_gsp_3dof, EllipsoidalM, GeoidGrid, OrthometricM, Pose3Dof, TieConstraint,
+    };
+
+    let grid = GeoidGrid::new(
+        "TEST_EGM96",
+        10.0,
+        12.0,
+        76.0,
+        78.0,
+        2,
+        2,
+        vec![-80.0, -82.0, -84.0, -86.0],
+    )
+    .ok();
+    assert!(grid.is_some());
+    let g = match grid {
+        Some(v) => v,
+        None => return,
+    };
+    assert!(g.sample_undulation_m(5.0, 77.0).is_none()); // out of bounds
+    let n_mid = g.sample_undulation_m(11.0, 77.0);
+    assert!(n_mid.map(|v| (v - (-83.0)).abs() < 1e-6).unwrap_or(false));
+    let h_ortho = g.ellipsoidal_to_orthometric(11.0, 77.0, EllipsoidalM(100.0));
+    assert_eq!(h_ortho, Some(OrthometricM(183.0)));
+    let h_back = g.orthometric_to_ellipsoidal(11.0, 77.0, OrthometricM(183.0));
+    assert_eq!(h_back, Some(EllipsoidalM(100.0)));
+
+    // Synthetic 3-frame flight with known ground point at (10.0, 0.0, 0.0)
+    let truth = [
+        Pose3Dof {
+            e: 0.0,
+            n: 0.0,
+            yaw_rad: 0.0,
+            alt_m: 20.0,
+        },
+        Pose3Dof {
+            e: 5.0,
+            n: 0.0,
+            yaw_rad: 0.0,
+            alt_m: 20.0,
+        },
+        Pose3Dof {
+            e: 10.0,
+            n: 0.0,
+            yaw_rad: 0.0,
+            alt_m: 20.0,
+        },
+    ];
+    let noisy = [
+        Pose3Dof {
+            e: 0.0,
+            n: 0.0,
+            yaw_rad: 0.0,
+            alt_m: 20.0,
+        },
+        Pose3Dof {
+            e: 5.6,
+            n: -0.4,
+            yaw_rad: 0.02,
+            alt_m: 20.0,
+        },
+        Pose3Dof {
+            e: 10.8,
+            n: 0.5,
+            yaw_rad: -0.02,
+            alt_m: 20.0,
+        },
+    ];
+    let ties = [
+        TieConstraint {
+            image_a: ImageId(0),
+            image_b: ImageId(1),
+            norm_a: (0.25, 0.0),
+            norm_b: (0.0, 0.0),
+        },
+        TieConstraint {
+            image_a: ImageId(1),
+            image_b: ImageId(2),
+            norm_a: (0.25, 0.0),
+            norm_b: (0.0, 0.0),
+        },
+        TieConstraint {
+            image_a: ImageId(0),
+            image_b: ImageId(2),
+            norm_a: (0.50, 0.0),
+            norm_b: (0.0, 0.0),
+        },
+    ];
+    let res = solve_sap_gsp_3dof(&noisy, &ties, 0.05, 0.1, 0.25, 80);
+    assert!(res.median_residual_m < 0.05);
+    assert!(
+        ((res.poses[1].e - res.poses[0].e) - (truth[1].e - truth[0].e) * res.global_scale).abs()
+            < 0.15
+    );
+    assert!(
+        ((res.poses[2].e - res.poses[0].e) - (truth[2].e - truth[0].e) * res.global_scale).abs()
+            < 0.15
+    );
+}
