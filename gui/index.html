@@ -63,7 +63,7 @@
         <input id="folder-input" type="file" webkitdirectory directory multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
         <div class="upload-progress" id="upload-progress" hidden>
           <div class="progress-head"><label id="upload-progress-label">Preparing upload</label><span id="upload-progress-count" class="mono">0 / 0</span></div>
-          <progress id="upload-progress-bar" max="100" value="0"></progress>
+          <progress id="upload-progress-bar" value="0"></progress>
           <p id="upload-status" class="status-text" role="status" aria-live="polite"></p>
         </div>
         <p id="inputs-summary" class="status-text">0 frames in files/inputs/</p>
@@ -78,16 +78,9 @@
         <label class="field-label" for="dataset-select">Dataset</label>
         <select id="dataset-select" class="input"></select>
         <label class="field-label" for="limit-select" style="margin-block-start:0.45rem;">Frame Limit</label>
-        <select id="limit-select" class="input">
-          <option value="300" selected>First 300 frames (Fast test)</option>
-          <option value="0">All frames (Full flight)</option>
-        </select>
+        <input id="limit-select" class="input" type="number" step="1" value="300" placeholder="0 = all frames">
         <label class="field-label" for="gsd-select" style="margin-block-start:0.45rem;">Output GSD</label>
-        <select id="gsd-select" class="input">
-          <option value="0.10" selected>0.10 m/px (Fast overview)</option>
-          <option value="0.05">0.05 m/px (High detail)</option>
-          <option value="0.03">0.03 m/px (Native M3T)</option>
-        </select>
+        <input id="gsd-select" class="input" type="number" step="any" value="0.10" placeholder="Output pixel size in metres">
         <div class="btn-stack">
           <button type="button" id="run-sift-btn" class="btn btn-primary">
             Build Orthomosaic
@@ -105,7 +98,7 @@
             <label for="job-progress" id="job-stage">Idle</label>
             <span id="job-pct" class="mono">0%</span>
           </div>
-          <progress id="job-progress" max="100" value="0"></progress>
+          <progress id="job-progress" value="0"></progress>
           <p id="job-status" class="status-text" role="status" aria-live="polite">Ready.</p>
         </div>
       </section>
@@ -266,9 +259,9 @@
       <div id="dev-controls-section" hidden style="margin-block-start:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border, #2a3142);">
         <p class="dialog-note" style="margin-bottom:0.5rem;"><strong>Developer Mode Controls</strong> — full pipeline &amp; solver access</p>
         <div class="settings-grid">
-          <label>Cross-Strip Gate (m)<input id="set-cross-gate" class="input" type="number" step="0.1" min="0.5" max="10"></label>
-          <label>Max Features / Frame<input id="set-max-features" class="input" type="number" step="50" min="150" max="2000"></label>
-          <label>Ties / Pair<input id="set-ties-per-pair" class="input" type="number" step="1" min="3" max="32"></label>
+          <label>Cross-Strip Gate (m)<input id="set-cross-gate" class="input" type="number" step="0.1"></label>
+          <label>Max Features / Frame<input id="set-max-features" class="input" type="number" step="50"></label>
+          <label>Ties / Pair<input id="set-ties-per-pair" class="input" type="number" step="1"></label>
           <label>Matcher
             <select id="set-matcher" class="input">
               <option value="sift">Wallis-SIFT (fast default)</option>
@@ -282,8 +275,8 @@
               <option value="flat">Flat-ground fallback</option>
             </select>
           </label>
-          <label>Surface Grid (m)<input id="set-surface-resolution" class="input" type="number" min="0.5" max="20" step="0.5"></label>
-          <label>Surface Support Radius (m)<input id="set-surface-support" class="input" type="number" min="0.5" max="20" step="0.5"></label>
+          <label>Surface Grid (m)<input id="set-surface-resolution" class="input" type="number" step="0.5"></label>
+          <label>Surface Support Radius (m)<input id="set-surface-support" class="input" type="number" step="0.5"></label>
         </div>
         <label class="check-row" style="margin-block-start:0.45rem;">
           <input id="set-debug-layers" type="checkbox">
