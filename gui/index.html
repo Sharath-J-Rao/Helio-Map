@@ -52,14 +52,14 @@
       <section class="panel" id="upload-panel" role="tabpanel" aria-labelledby="tab-upload">
         <h2><span class="step-num">1</span> Upload Flight Folder</h2>
         <div class="upload-actions">
-          <button type="button" id="browse-files-btn" class="btn btn-primary btn-small">Choose Images</button>
-          <button type="button" id="browse-folder-btn" class="btn btn-ghost btn-small">Choose Folder</button>
+          <button type="button" id="browse-files-btn" class="btn btn-primary btn-small">Browse Files</button>
+          <button type="button" id="browse-folder-btn" class="btn btn-ghost btn-small">Browse Folders</button>
         </div>
         <label class="dropzone" id="dropzone">
-          <span>Drop a folder or DJI / FLIR thermal images here</span>
+          <span>Drop a folder or DJI R-JPEG / JPEG images here</span>
           <small>Folder paths are preserved. Large uploads are streamed one file at a time.</small>
         </label>
-        <input id="file-input" type="file" multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
+        <input id="file-input" type="file" multiple accept=".jpg,.jpeg" class="sr-only">
         <input id="folder-input" type="file" webkitdirectory directory multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
         <div class="upload-progress" id="upload-progress" hidden>
           <div class="progress-head"><label id="upload-progress-label">Preparing upload</label><span id="upload-progress-count" class="mono">0 / 0</span></div>
@@ -69,7 +69,7 @@
         <p id="inputs-summary" class="status-text">0 frames in files/inputs/</p>
         <section class="camera-detection" id="camera-detection" aria-live="polite">
           <strong>Camera detection</strong>
-          <p id="camera-detection-summary" class="status-text">Upload a folder to identify the camera model, thermal resolution and available flight-position metadata.</p>
+          <p id="camera-detection-summary" class="status-text">Select files or a folder to identify the camera model, thermal resolution and available flight-position metadata.</p>
         </section>
       </section>
 
