@@ -5,190 +5,887 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>Helio Map — Thermal Orthomosaic Studio</title>
+  <meta name="description" content="Radiometric thermal orthomosaic studio web interface for inspecting runs, calibrating cameras, uploading DJI R-JPEG flights, and reviewing quality gates.">
+  <meta property="og:title" content="Helio Map — Thermal Orthomosaic Studio">
+  <meta property="og:description" content="Radiometric thermal orthomosaic studio web interface for inspecting runs, calibrating cameras, uploading DJI R-JPEG flights, and reviewing quality gates.">
+  <link rel="icon" type="image/svg+xml" href="/logo.svg?v=3">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css">
 </head>
-<body>
+<body data-app-tab="runs">
   <div class="app-shell">
+    <!-- Top bar: 3 clean zones (wordmark + logo / 5 single-line nav links / theme + settings) -->
     <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">HM</span>
-        <div>
-          <h1>Helio Map</h1>
-          <p class="subtitle">Radiometric Thermal Orthomosaic Studio · v1.0</p>
-        </div>
-      </div>
+      <a href="#runs" class="brand" id="brand-link" aria-label="Helio Map home">
+        <svg class="brand-logo" viewBox="6 11 52 42" width="32" height="26" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="hm-nav-solar" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" style="stop-color: var(--logo-core-a)"/>
+              <stop offset="100%" style="stop-color: var(--logo-core-b)"/>
+            </linearGradient>
+            <mask id="hm-nav-aperture">
+              <rect x="6" y="11" width="52" height="42" fill="#ffffff"/>
+              <circle cx="32" cy="32" r="5" fill="#000000"/>
+            </mask>
+          </defs>
+          <path d="M8 20L20 13V44L8 51Z" style="fill: var(--logo-wing-l)"/>
+          <path d="M56 20L44 13V44L56 51Z" style="fill: var(--logo-wing-r)"/>
+          <path d="M32 19.6L41.2 25V39L32 44.4L22.8 39V25Z" fill="url(#hm-nav-solar)" mask="url(#hm-nav-aperture)"/>
+          <circle cx="32" cy="32" r="2.1" style="fill: var(--logo-dot)"/>
+        </svg>
+        <span class="brand-wordmark">Helio Map</span>
+      </a>
 
-      <ol class="stepper" id="stepper" aria-label="Pipeline stages">
-        <li data-step="ingest"><span>1</span> Ingest</li>
-        <li data-step="align"><span>2</span> Align</li>
-        <li data-step="cog"><span>3</span> COG</li>
-      </ol>
+      <nav class="top-nav" role="tablist" aria-label="Workspace sections">
+        <button type="button" class="nav-tab active" id="tab-overview" role="tab" aria-selected="true" aria-controls="view-overview" data-tab="overview">Overview</button>
+        <button type="button" class="nav-tab" id="tab-runs" role="tab" aria-selected="false" aria-controls="view-runs" data-tab="runs">Runs</button>
+        <button type="button" class="nav-tab" id="tab-upload" role="tab" aria-selected="false" aria-controls="view-upload" data-tab="upload">Upload</button>
+        <button type="button" class="nav-tab" id="tab-calibration" role="tab" aria-selected="false" aria-controls="view-calibration" data-tab="calibration">Calibration</button>
+        <button type="button" class="nav-tab" id="tab-tools" role="tab" aria-selected="false" aria-controls="view-tools" data-tab="tools">Tools</button>
+        <button type="button" class="nav-tab" id="tab-sensors" role="tab" aria-selected="false" aria-controls="view-sensors" data-tab="sensors">Sensors</button>
+      </nav>
 
       <div class="topbar-actions">
-        <button type="button" id="theme-toggle" class="btn btn-ghost btn-small" aria-label="Toggle light or dark theme" title="Toggle theme">
-          Light
+        <button type="button" id="open-cmdk-btn" class="cmdk-pill" aria-label="Open quick command palette (Ctrl+K or Command+K)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <span>Jump</span>
+          <kbd class="mono">⌘K</kbd>
         </button>
-        <button type="button" class="btn btn-ghost btn-small" command="show-modal" commandfor="sensors-dialog">
-          Sensors <span class="badge">15</span>
-        </button>
-        <button type="button" class="btn btn-ghost btn-small" command="show-modal" commandfor="quarantine-dialog">
-          Quarantine <span id="quar-badge" class="badge">0</span>
-        </button>
-        <button type="button" id="open-settings-btn" class="btn btn-ghost btn-small" command="show-modal" commandfor="settings-dialog">
-          Settings &amp; APIs
-        </button>
-        <button type="button" class="btn btn-primary btn-small" command="show-modal" commandfor="manifest-dialog">
-          Manifest
-        </button>
+        <button type="button" id="theme-toggle" class="btn btn-ghost btn-small" aria-label="Toggle light or dark theme" title="Toggle theme">Light</button>
+        <button type="button" id="open-settings-btn" class="btn btn-primary btn-small" command="show-modal" commandfor="settings-dialog">Settings</button>
       </div>
     </header>
 
-    <nav class="app-tabs" role="tablist" aria-label="Workspace sections">
-      <button type="button" class="app-tab-btn" id="tab-upload" role="tab" aria-selected="false" aria-controls="upload-panel">Upload</button>
-      <button type="button" class="app-tab-btn active" id="tab-runs" role="tab" aria-selected="true" aria-controls="run-workspace">Runs</button>
-    </nav>
+    <!-- VIEW 0: SHOWCASE OVERVIEW -->
+    <section class="tab-view view-page view-overview" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <div class="hero-band">
+        <div class="hero-grid-bg" aria-hidden="true"></div>
+        <div class="showcase-container hero-inner">
+          <div class="hero-grid">
+            <div class="hero-copy">
+              <div class="hero-pill-row">
+                <span class="pill pill-accent mono">RADIOMETRIC ENGINE</span>
+                <span class="pill pill-neutral mono">v17.3 ARCHITECTURE</span>
+              </div>
+              <h1 class="hero-title">Thermal mapping engineered for <span class="title-accent">radiometric truth.</span></h1>
+              <p class="hero-lead">Helio Map turns DJI R-JPEG solar inspection flights into calibrated <code>Float32 °C</code> GeoTIFFs using Wallis-filtered hybrid matching, sparse 3-DOF bundle adjustment, and strict <code>NEAREST</code> sampling with true <code>NoData</code>.</p>
+              <div class="hero-actions">
+                <button type="button" class="btn btn-primary btn-bold" id="hero-open-runs">Inspect Live Orthomosaic <span aria-hidden="true">→</span></button>
+                <button type="button" class="btn btn-ghost btn-bold" id="hero-open-glare">Solar Glare Simulator</button>
+                <button type="button" class="text-link hero-text-cta" id="hero-open-cal">Quality Gates</button>
+              </div>
+              <div class="hero-stack" aria-label="Core technology stack">
+                <span class="pill pill-tech mono">Rust ortho-core</span>
+                <span class="pill pill-tech mono">Wallis-SIFT</span>
+                <span class="pill pill-tech mono">3-DOF BA</span>
+                <span class="pill pill-tech mono">DJI Thermal SDK</span>
+                <span class="pill pill-tech mono">COG / GDAL</span>
+              </div>
+            </div>
 
-    <aside class="sidebar" aria-label="Workspace controls">
-      <section class="panel" id="upload-panel" role="tabpanel" aria-labelledby="tab-upload">
-        <h2><span class="step-num">1</span> Upload Flight Folder</h2>
-        <div class="upload-actions">
-          <button type="button" id="browse-files-btn" class="btn btn-primary btn-small">Browse Files</button>
-          <button type="button" id="browse-folder-btn" class="btn btn-ghost btn-small">Browse Folders</button>
+            <figure class="hero-plate" aria-label="Interactive M17 thermal orthomosaic comparison">
+              <div class="hero-plate-head">
+                <span class="mono hero-plate-title">M17 Solar Field · 2,950 Frames</span>
+                <div class="pill-group hero-layer-toggle" role="group" aria-label="Hero preview comparison mode">
+                  <button type="button" class="pill-btn active" data-hero-layer="split">Split</button>
+                  <button type="button" class="pill-btn" data-hero-layer="blend">Blend</button>
+                  <button type="button" class="pill-btn" data-hero-layer="measured">Measured</button>
+                </div>
+              </div>
+
+              <div class="split-stage" id="hero-split-stage" style="--split: 52%;">
+                <img id="hero-img-measured" class="split-img split-base" alt="M17 thermal orthomosaic measured NEAREST layer" decoding="async" referrerpolicy="no-referrer">
+                <img id="hero-img-blend" class="split-img split-overlay" alt="M17 thermal orthomosaic display-only blend layer" decoding="async" referrerpolicy="no-referrer">
+
+                <span class="stage-tag stage-tag-left mono" id="stage-tag-left">BLEND · SEAM COLLAR</span>
+                <span class="stage-tag stage-tag-right mono" id="stage-tag-right">MEASURED · NEAREST</span>
+
+                <div class="split-handle" id="hero-split-handle" role="slider" tabindex="0" aria-label="Drag to compare Blend and Measured thermal layers" aria-valuemin="0" aria-valuemax="100" aria-valuenow="52">
+                  <span class="split-knob" aria-hidden="true">⇄</span>
+                </div>
+
+                <button type="button" class="hero-open-hint mono" id="hero-plate-open" title="Open interactive pan and zoom viewer">Pan &amp; Zoom ↗</button>
+              </div>
+
+              <figcaption class="hero-plate-foot mono" id="hero-plate-foot">
+                <span>EPSG:32613</span>
+                <span>16.53M measured px</span>
+                <span>Float32 °C · NoData −9999</span>
+              </figcaption>
+            </figure>
+          </div>
         </div>
+      </div>
+
+      <div class="showcase-container showcase-body">
+        <!-- Benchmark Proof Ribbon (hydrated from real m17_full_2950_v2 manifest) -->
+        <section class="proof-strip" aria-label="Production run benchmark metrics">
+          <div class="proof-cell">
+            <span class="metric-label">Thermal Frames</span>
+            <strong class="proof-val mono" id="sc-frames">2,950</strong>
+            <span class="metric-sub mono" id="sc-frames-sub">0 quarantined · 1 component</span>
+          </div>
+          <div class="proof-cell">
+            <span class="metric-label">Median Residual</span>
+            <strong class="proof-val mono" id="sc-residual">8.86 <small>cm</small></strong>
+            <span class="metric-sub mono" id="sc-residual-sub">↓ 87.2% from 69.08 cm telemetry</span>
+          </div>
+          <div class="proof-cell">
+            <span class="metric-label">Tie Observations</span>
+            <strong class="proof-val mono" id="sc-ties">86,266</strong>
+            <span class="metric-sub mono" id="sc-ties-sub">10,497 outliers pruned</span>
+          </div>
+          <div class="proof-cell">
+            <span class="metric-label">Measured Pixels</span>
+            <strong class="proof-val mono" id="sc-pixels">16.53M</strong>
+            <span class="metric-sub mono" id="sc-pixels-sub">NEAREST · 0 estimated fill</span>
+          </div>
+        </section>
+
+        <!-- Residual Reduction Comparison -->
+        <section class="showcase-section" aria-labelledby="sc-res-heading">
+          <div class="section-head">
+            <div>
+              <h2 id="sc-res-heading">Alignment Residual Proof</h2>
+              <p class="meta-text">Telemetry-only baseline versus sparse 3-DOF bundle adjustment (e, n, yaw + shared global scale) across committed flights.</p>
+            </div>
+            <div class="pill-group" role="group" aria-label="Residual quantile view">
+              <button type="button" class="pill-btn active" data-res-mode="all">All Quantiles</button>
+              <button type="button" class="pill-btn" data-res-mode="median">Median</button>
+              <button type="button" class="pill-btn" data-res-mode="tail">P90 / P99</button>
+            </div>
+          </div>
+          <div id="sc-residual-chart" class="residual-chart"></div>
+          <div class="residual-legend mono">
+            <span><i class="leg-before" aria-hidden="true"></i> Telemetry baseline</span>
+            <span><i class="leg-after" aria-hidden="true"></i> Post-BA median</span>
+            <span><i class="leg-p90" aria-hidden="true"></i> P90</span>
+            <span><i class="leg-p99" aria-hidden="true"></i> P99</span>
+          </div>
+        </section>
+
+        <!-- 5-Stage Pipeline Flow -->
+        <section class="showcase-section" aria-labelledby="sc-pipe-heading">
+          <div class="section-head">
+            <div>
+              <h2 id="sc-pipe-heading">Production Pipeline Architecture</h2>
+              <p class="meta-text">Measured wall-clock stage breakdown on the 2,950-frame M17 production run (<span class="mono" id="sc-total-time">495.02 s</span> total, CPU-only).</p>
+            </div>
+            <button type="button" class="text-link" id="sc-open-tools">Explore Diagnostics &amp; API →</button>
+          </div>
+          <div class="stage-bar-track" id="sc-stage-bar" aria-hidden="true"></div>
+          <div class="pipeline-grid" id="sc-pipeline-grid">
+            <article class="pipe-step">
+              <span class="pipe-num mono">01 · INGEST</span>
+              <h3>Ingest &amp; Decode</h3>
+              <p>DJI Thermal SDK with SHA-256 content and radiometry-settings keyed cache.</p>
+              <span class="pipe-time mono" data-stage-time="ingest">15.39 s</span>
+            </article>
+            <article class="pipe-step">
+              <span class="pipe-num mono">02 · MATCH</span>
+              <h3>Wallis-SIFT Match</h3>
+              <p>Adaptive contrast strictly for matching; telemetry-gated hybrid matching blocks row aliasing.</p>
+              <span class="pipe-time mono" data-stage-time="match">238.16 s</span>
+            </article>
+            <article class="pipe-step">
+              <span class="pipe-num mono">03 · SOLVE</span>
+              <h3>3-DOF Bundle Adjust</h3>
+              <p>Two-stage sparse <code>soft_l1</code> solver optimizing frame pose and shared global scale.</p>
+              <span class="pipe-time mono" data-stage-time="ba">110.37 s</span>
+            </article>
+            <article class="pipe-step">
+              <span class="pipe-num mono">04 · RENDER</span>
+              <h3>Radiometric Render</h3>
+              <p><code>NEAREST</code> measured temperatures with true <code>NoData</code>; separate display-only seam blend.</p>
+              <span class="pipe-time mono" data-stage-time="render">90.91 s</span>
+            </article>
+            <article class="pipe-step">
+              <span class="pipe-num mono">05 · EXPORT</span>
+              <h3>Strict COG Validate</h3>
+              <p>Packaged via <code>gdal_translate</code> and verified externally with <code>rio-cogeo</code>.</p>
+              <span class="pipe-time mono" data-stage-time="cog">39.37 s</span>
+            </article>
+          </div>
+        </section>
+
+        <!-- Bottom Split: Featured Flights + Filterable Engineering Guardrails -->
+        <div class="two-col-grid showcase-bottom">
+          <section class="panel showcase-panel" aria-labelledby="sc-runs-heading">
+            <div class="panel-head">
+              <h2 id="sc-runs-heading">Committed Flight Runs</h2>
+              <span class="pill pill-neutral mono" id="sc-runs-count">2 runs</span>
+            </div>
+            <div id="sc-featured-runs" class="featured-runs-list"></div>
+          </section>
+
+          <section class="panel showcase-panel" aria-labelledby="sc-arch-heading">
+            <div class="panel-head">
+              <h2 id="sc-arch-heading">Engineering Guardrails</h2>
+              <span class="pill pill-neutral mono">v17.3 Contracts</span>
+            </div>
+            <div class="pill-group guard-filters" role="group" aria-label="Filter engineering guardrails">
+              <button type="button" class="pill-btn active" data-guard-filter="all">All</button>
+              <button type="button" class="pill-btn" data-guard-filter="rust">Rust Core</button>
+              <button type="button" class="pill-btn" data-guard-filter="radiometry">Radiometry</button>
+              <button type="button" class="pill-btn" data-guard-filter="verification">Verification</button>
+              <button type="button" class="pill-btn" data-guard-filter="scope">Trade-offs</button>
+            </div>
+            <dl class="guardrails-list" id="guardrails-list">
+              <div data-guard-cat="rust">
+                <dt>Pure Rust Geometry Core <span class="pill pill-tech mono">ortho-core</span></dt>
+                <dd><code>crates/ortho-core</code> uses flat <code>Vec</code> arenas with typed <code>u32</code> IDs and zero vendor SDK, GDAL, or UI dependencies.</dd>
+              </div>
+              <div data-guard-cat="radiometry">
+                <dt>No Temperature Distortion <span class="pill pill-tech mono">NEAREST</span></dt>
+                <dd>No unconditional max-hold compositing, no temperature ranking before exclusion, and Wallis-filtered frames never touch <code>°C</code> outputs.</dd>
+              </div>
+              <div data-guard-cat="verification">
+                <dt>Honest Verification Scope <span class="pill pill-warn mono">PENDING TARGETS</span></dt>
+                <dd><code>0.00 °C</code> asserts sample-transfer consistency only—not absolute accuracy. Ground reference target checks remain flagged pending.</dd>
+              </div>
+              <div data-guard-cat="scope">
+                <dt>Known Field Trade-offs <span class="pill pill-neutral mono">3-DOF FLAT</span></dt>
+                <dd>Flat-plane <code>3-DOF + scale</code> solver (not yet full 6-DOF DSM); only DJI M3T R-JPEGs are verified on real flights while other sensors stay <code>Candidate</code>.</dd>
+              </div>
+            </dl>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 1: RUNS (Asymmetric Split Scientific Console) -->
+    <section class="tab-view view-runs" id="view-runs" role="tabpanel" aria-labelledby="tab-runs" hidden>
+      <aside class="sidebar" aria-label="Run selection and stitching controls">
+        <div class="rail-section">
+          <div class="rail-head">
+            <h2>Runs</h2>
+            <span class="meta-text mono" id="runs-count-label">0 runs</span>
+          </div>
+          <label class="sr-only" for="run-search">Filter runs</label>
+          <input id="run-search" class="input input-compact" type="search" placeholder="Filter runs…" autocomplete="off">
+          <label class="sr-only" for="run-select">Select orthomosaic run</label>
+          <select id="run-select" class="sr-only"></select>
+          <div class="run-list" id="run-list" role="listbox" aria-label="Available orthomosaic runs"></div>
+        </div>
+
+        <div class="rail-section">
+          <div class="rail-head">
+            <h2>Stitch Flight</h2>
+            <span class="meta-text mono" id="inputs-summary">0 frames</span>
+          </div>
+          <label class="field-label" for="dataset-select">Dataset</label>
+          <select id="dataset-select" class="input"></select>
+
+          <label class="field-label">Processing profile</label>
+          <div class="pill-group rail-profile-pills" id="processing-profile-pills" role="group" aria-label="Processing profile presets">
+            <button type="button" class="pill-btn" data-profile="thermal_fast" data-gsd="0.15" data-limit="300">Fast</button>
+            <button type="button" class="pill-btn is-active" data-profile="thermal_balanced" data-gsd="0.10" data-limit="300">Balanced</button>
+            <button type="button" class="pill-btn" data-profile="thermal_detailed" data-gsd="0.05" data-limit="0">Detailed</button>
+            <button type="button" class="pill-btn" data-profile="thermal_precision" data-gsd="0.03" data-limit="0">Precision</button>
+          </div>
+
+          <div class="field-row">
+            <div>
+              <label class="field-label" for="limit-select">Frame limit</label>
+              <select id="limit-select" class="input">
+                <option value="300" selected>300 frames</option>
+                <option value="0">All frames</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="gsd-select">Output GSD</label>
+              <select id="gsd-select" class="input">
+                <option value="0.15">0.15 m/px</option>
+                <option value="0.10" selected>0.10 m/px</option>
+                <option value="0.05">0.05 m/px</option>
+                <option value="0.03">0.03 m/px</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="rail-boundary-box" id="rail-boundary-box">
+            <div class="rail-boundary-row">
+              <span class="field-label" style="margin:0;">Boundary (KML / GeoJSON)</span>
+              <span class="pill pill-neutral mono" id="rail-boundary-pill">None</span>
+            </div>
+            <div class="rail-boundary-row" style="margin-block-start:0.35rem;">
+              <span class="field-label" style="margin:0;">Frames queued</span>
+              <span class="pill pill-neutral mono" id="rail-frames-pill">All frames</span>
+            </div>
+            <div class="rail-boundary-row" style="margin-block-start:0.35rem;">
+              <span class="field-label" style="margin:0;">GCP / MTP</span>
+              <span class="pill pill-neutral mono" id="rail-cp-pill">0 / 0</span>
+            </div>
+            <div class="rail-boundary-actions">
+              <button type="button" id="rail-load-boundary-btn" class="btn btn-ghost btn-small">Load KML/GeoJSON</button>
+              <button type="button" id="rail-review-frames-btn" class="btn btn-ghost btn-small">Select Frames →</button>
+            </div>
+          </div>
+
+          <div class="btn-stack">
+            <button type="button" id="run-sift-btn" class="btn btn-primary">Build Orthomosaic</button>
+            <button type="button" id="cancel-job-btn" class="btn btn-danger btn-small" hidden>Cancel Job</button>
+            <button type="button" id="run-test-btn" class="btn btn-ghost btn-small">Run Contract Self-Test</button>
+          </div>
+          <p id="build-hint" class="status-text" hidden></p>
+
+          <div class="progress-wrap">
+            <div class="progress-head">
+              <label for="job-progress" id="job-stage">Idle</label>
+              <span id="job-pct" class="mono">0%</span>
+            </div>
+            <progress id="job-progress" max="100" value="0"></progress>
+            <p id="job-status" class="status-text" role="status" aria-live="polite">Ready.</p>
+          </div>
+        </div>
+
+        <div class="rail-section rail-compact">
+          <div class="rail-head">
+            <h2>Quick Inspect</h2>
+            <button type="button" class="text-link" id="open-quarantine-btn" command="show-modal" commandfor="quarantine-dialog">Quarantine (<span id="quar-badge" class="mono">0</span>)</button>
+          </div>
+          <div class="stepper" id="stepper" aria-label="Pipeline stages">
+            <span data-step="ingest">1. Ingest</span>
+            <span class="sep" aria-hidden="true">/</span>
+            <span data-step="align">2. Align</span>
+            <span class="sep" aria-hidden="true">/</span>
+            <span data-step="cog">3. COG</span>
+          </div>
+          <div class="rail-actions">
+            <button type="button" class="btn btn-ghost btn-small" id="open-manifest-btn" command="show-modal" commandfor="manifest-dialog">View Manifest JSON</button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="workspace" id="run-workspace">
+        <!-- Precision Telemetry Ribbon (flat hairline cells, value + unit hierarchy) -->
+        <section class="telemetry-strip" aria-label="Active run telemetry">
+          <div class="metric-cell">
+            <span class="metric-label">Frames</span>
+            <strong class="metric-val mono" id="kpi-ingested">—</strong>
+            <span class="metric-sub mono" id="kpi-quarantined-sub">0 quar.</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Residual Med</span>
+            <strong class="metric-val mono" id="kpi-res-med">—</strong>
+            <span class="metric-unit">cm</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Residual P90</span>
+            <strong class="metric-val mono" id="kpi-res-p90">—</strong>
+            <span class="metric-unit">cm</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Global Scale</span>
+            <strong class="metric-val mono" id="kpi-scale">—</strong>
+            <span class="metric-sub mono" id="kpi-epsg">—</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Tie ΔT Med</span>
+            <strong class="metric-val mono" id="kpi-tie-temp">—</strong>
+            <span class="metric-unit">°C</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Measured Px</span>
+            <strong class="metric-val mono" id="kpi-valid">—</strong>
+            <span class="metric-sub mono" id="kpi-resampling">NEAREST</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Runtime</span>
+            <strong class="metric-val mono" id="kpi-total-time">—</strong>
+            <span class="metric-unit">s</span>
+          </div>
+        </section>
+
+        <!-- Dominant Focal Anchor: Thermal Orthomosaic Viewport -->
+        <section class="viewer-card">
+          <div class="viewer-header">
+            <div class="viewer-title-group">
+              <h1 id="viewer-title">Orthomosaic Preview</h1>
+              <span class="meta-text" id="viewer-meta">Measured · True NoData (-9999)</span>
+            </div>
+
+            <div class="viewer-controls">
+              <div class="segmented" role="group" aria-label="Preview layer">
+                <button type="button" class="seg-btn active" data-view="measured" title="Shortcut: 1">Measured</button>
+                <button type="button" class="seg-btn" data-view="blend" id="blend-btn" title="Shortcut: 2">Blend</button>
+                <button type="button" class="seg-btn" data-view="zoom" id="zoom-btn" title="Shortcut: 3">Compare</button>
+              </div>
+              <span class="hint-keys mono">1/2/3 · F Fit · +/−</span>
+            </div>
+          </div>
+
+          <div class="canvas-viewport" id="canvas-viewport" tabindex="0" aria-label="Interactive thermal map viewport">
+            <div class="canvas-hud">
+              <button type="button" class="hud-btn" id="zoom-out-btn" title="Zoom out (-)" aria-label="Zoom out">−</button>
+              <span id="zoom-readout" class="hud-readout mono">100%</span>
+              <button type="button" class="hud-btn" id="zoom-in-btn" title="Zoom in (+)" aria-label="Zoom in">+</button>
+              <button type="button" class="hud-btn" id="fit-btn" title="Fit to screen (F)">Fit</button>
+              <button type="button" class="hud-btn" id="one-to-one-btn" title="Zoom 200%">2×</button>
+            </div>
+
+            <div class="cursor-hud mono" id="cursor-hud">px: —</div>
+
+            <div class="legend-hud" aria-label="Thermal legend">
+              <span class="legend-bar" aria-hidden="true"></span>
+              <span class="legend-labels mono"><span>Cool (p2)</span><span>Hot (p98)</span></span>
+              <span class="legend-nodata mono"><i aria-hidden="true"></i> NoData (-9999)</span>
+            </div>
+
+            <div class="canvas-inner" id="canvas-inner">
+              <img id="preview-img" alt="Helio Map thermal orthomosaic preview" draggable="false" referrerpolicy="no-referrer">
+            </div>
+
+            <div id="preview-empty" class="empty-state" hidden>
+              <svg width="36" height="36" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+                <rect x="8" y="8" width="22" height="22" rx="3" stroke="currentColor" stroke-width="2.5"/>
+                <rect x="34" y="8" width="22" height="22" rx="3" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.5"/>
+                <rect x="8" y="34" width="22" height="22" rx="3" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.5"/>
+                <rect x="34" y="34" width="22" height="22" rx="3" stroke="currentColor" stroke-width="2.5"/>
+              </svg>
+              <p>No preview image available for this layer.</p>
+              <span class="meta-text">Select another layer or run on desktop with the DJI Thermal SDK.</span>
+            </div>
+          </div>
+
+          <div class="artifact-bar" id="artifact-bar">
+            <div class="artifact-actions" id="artifact-actions" hidden>
+              <a id="quality-report-pdf" class="btn btn-primary btn-small" download="quality_report.pdf" hidden>Quality PDF</a>
+              <a id="quality-report-html" class="btn btn-ghost btn-small" download="quality_report.html" hidden>HTML Report</a>
+              <a id="debug-bundle" class="btn btn-ghost btn-small" download="debug_bundle.zip" hidden>Debug ZIP</a>
+              <a id="diagnostics-json" class="btn btn-ghost btn-small" download="diagnostics.json" hidden>Diagnostics JSON</a>
+              <button id="copy-llm-handoff" type="button" class="btn btn-ghost btn-small" hidden>Copy Handoff</button>
+              <button id="copy-worst-runs" type="button" class="btn btn-ghost btn-small" hidden>Copy Worst Runs</button>
+              <span id="copy-diagnostics-status" class="status-text" role="status" aria-live="polite"></span>
+            </div>
+            <div class="file-links" id="file-chips" aria-label="Downloadable output artifacts"></div>
+          </div>
+        </section>
+
+        <!-- Bottom Analytical Tray: Real stage timings SVG chart + Quality gates snapshot -->
+        <section class="analytics-grid" aria-label="Run diagnostics">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Pipeline Stage Timings</h2>
+              <span class="meta-text mono" id="timings-total-label">—</span>
+            </div>
+            <div id="timings-chart" class="timings-chart"></div>
+            <p class="caveat-text" id="run-caveat">Reprojection consistency (0.00°C) checks sample transfer only, not absolute temperature accuracy.</p>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Quality Gates</h2>
+              <span class="meta-text mono" id="gates-summary-label">—</span>
+            </div>
+            <div class="table-wrap compact-table">
+              <table>
+                <thead><tr><th>Gate</th><th>Actual</th><th>Threshold</th><th>State</th></tr></thead>
+                <tbody id="run-gates-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </section>
+
+    <!-- VIEW 2: UPLOAD & XMP INSPECTION -->
+    <section class="tab-view view-page" id="view-upload" role="tabpanel" aria-labelledby="tab-upload" hidden>
+      <div class="page-container">
+        <div class="page-header">
+          <div>
+            <h1>Upload Flight Folder</h1>
+            <p class="meta-text">Stream DJI R-JPEG or thermal JPEG frames into isolated folders under <code>files/inputs/</code> and inspect camera XMP metadata.</p>
+          </div>
+          <div class="upload-actions">
+            <button type="button" id="browse-files-btn" class="btn btn-primary">Browse Files</button>
+            <button type="button" id="browse-folder-btn" class="btn btn-ghost">Browse Folder</button>
+          </div>
+        </div>
+
         <label class="dropzone" id="dropzone">
-          <span>Drop DJI / FLIR radiometric JPEG and TIFF images or folders here</span>
-          <small>JPG/JPEG/TIF/TIFF accepted. Folder paths are preserved; files stream individually with retry.</small>
+          <span>Drop a flight folder or DJI R-JPEG / JPEG images here</span>
+          <small>Relative folder structure is preserved. Files stream individually with automatic retries.</small>
         </label>
-        <input id="file-input" type="file" multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
-        <input id="folder-input" type="file" webkitdirectory directory multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
+        <input id="file-input" type="file" multiple accept=".jpg,.jpeg" class="sr-only">
+        <input id="folder-input" type="file" webkitdirectory directory multiple accept=".jpg,.jpeg" class="sr-only">
+
         <div class="upload-progress" id="upload-progress" hidden>
-          <div class="progress-head"><label id="upload-progress-label">Preparing upload</label><span id="upload-progress-count" class="mono">0 / 0</span></div>
-          <progress id="upload-progress-bar" value="0"></progress>
+          <div class="progress-head">
+            <label id="upload-progress-label">Preparing upload</label>
+            <span id="upload-progress-count" class="mono">0 / 0</span>
+          </div>
+          <progress id="upload-progress-bar" max="100" value="0"></progress>
           <p id="upload-status" class="status-text" role="status" aria-live="polite"></p>
         </div>
-        <p id="inputs-summary" class="status-text">0 frames in files/inputs/</p>
-        <section class="camera-detection" id="camera-detection" aria-live="polite">
-          <strong>Camera detection</strong>
-          <p id="camera-detection-summary" class="status-text">Select files or a folder to identify the camera model, thermal resolution and available flight-position metadata.</p>
+
+        <div class="two-col-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Uploaded Datasets</h2>
+              <span class="meta-text mono" id="datasets-total-label">0 datasets</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Dataset</th><th>Frames</th><th>Size</th><th>Actions</th></tr></thead>
+                <tbody id="datasets-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel" id="camera-detection" aria-live="polite">
+            <div class="panel-head">
+              <h2>Auto-Extracted Flight Metadata</h2>
+              <span class="pill pill-neutral mono" id="camera-detection-model">—</span>
+            </div>
+            <p id="camera-detection-summary" class="status-text pre-line">Select files, drop a folder, or click Inspect XMP on an uploaded dataset. Camera model, resolution, GPS, altitude, gimbal attitude, and UTC timestamp are extracted automatically and reused across tools.</p>
+            <div class="auto-meta-pills" id="camera-auto-pills" hidden></div>
+            <div class="tool-row" id="camera-auto-actions" hidden style="margin-block-start:0.5rem;">
+              <button type="button" id="camera-open-glare-btn" class="btn btn-primary btn-small">Open Solar Glare with this Flight →</button>
+            </div>
+            <div class="table-wrap compact-table" id="camera-frames-wrap" hidden style="margin-block-start:0.75rem;">
+              <table>
+                <thead><tr><th>Frame</th><th>Model</th><th>Size</th><th>GPS</th><th>UTC Time</th><th>Gimbal Y/P</th></tr></thead>
+                <tbody id="camera-frames-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- PROCESSING BOUNDARY (KML / GEOJSON) & FRAME SELECTOR -->
+        <section class="panel boundary-panel" id="boundary-frames-panel" aria-label="Processing boundary and image selection">
+          <div class="panel-head boundary-panel-head">
+            <div>
+              <h2>Processing Boundary &amp; Frame Selection</h2>
+              <p class="meta-text">Load a KML or GeoJSON polygon to flag frames inside/outside the area of interest, tick or untick individual images, and verify every exact image path.</p>
+            </div>
+            <div class="boundary-head-actions">
+              <input id="boundary-file-input" type="file" accept=".kml,.geojson,.json" class="sr-only">
+              <button type="button" id="boundary-upload-btn" class="btn btn-primary btn-small">Load KML / GeoJSON</button>
+              <button type="button" id="boundary-browse-btn" class="btn btn-ghost btn-small">Browse Workspace…</button>
+              <button type="button" id="boundary-clear-btn" class="btn btn-danger btn-small" hidden>Clear Boundary</button>
+            </div>
+          </div>
+
+          <div class="auto-meta-pills" id="boundary-pills" hidden></div>
+          <p class="status-text" id="boundary-status" role="status" aria-live="polite">No boundary loaded. All images in the selected dataset are eligible for processing unless unticked below.</p>
+
+          <!-- Real-time photogrammetry flight summary strip (Pix4D / Metashape-style) -->
+          <div class="photogram-strip" id="photogram-strip" hidden>
+            <div class="pg-cell"><span class="pg-label">Est. GSD</span><strong class="pg-val mono" id="pg-gsd">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">Median Alt</span><strong class="pg-val mono" id="pg-alt">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">Ground Span</span><strong class="pg-val mono" id="pg-span">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">Cam Spacing</span><strong class="pg-val mono" id="pg-spacing">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">Est. Overlap</span><strong class="pg-val mono" id="pg-overlap">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">Blurry (&lt;0.50)</span><strong class="pg-val mono" id="pg-blurry">—</strong></div>
+          </div>
+
+          <div class="boundary-split-grid">
+            <div class="boundary-map-wrap">
+              <div class="boundary-map-head">
+                <div class="pill-group" id="map-color-pills" role="group" aria-label="Map coloring mode">
+                  <button type="button" class="pill-btn is-active" data-map-mode="boundary">Boundary</button>
+                  <button type="button" class="pill-btn" data-map-mode="altitude">Altitude</button>
+                  <button type="button" class="pill-btn" data-map-mode="quality">Quality</button>
+                </div>
+                <div class="map-head-controls">
+                  <button type="button" class="pill-btn is-active" id="map-tracks-toggle" aria-pressed="true" title="Toggle flight tracklines">Track</button>
+                  <button type="button" class="btn btn-ghost btn-small" id="map-fit-btn" title="Fit boundary and cameras to view">Fit</button>
+                </div>
+              </div>
+              <div class="boundary-canvas-frame">
+                <canvas id="boundary-map-canvas" width="640" height="360" aria-label="Boundary polygon and geotagged frame map. Click a frame dot to toggle inclusion, scroll to zoom, drag to pan."></canvas>
+                <div class="boundary-map-empty" id="boundary-map-empty">
+                  <span>Load a flight dataset or KML/GeoJSON boundary to preview flight track &amp; frame locations</span>
+                </div>
+                <div class="boundary-map-tooltip mono" id="boundary-map-tooltip" hidden></div>
+              </div>
+              <div class="map-legend-bar">
+                <span class="meta-text mono" id="boundary-map-caption">Click dot to toggle · Scroll to zoom · Drag to pan</span>
+                <div class="map-legend" id="map-legend">
+                  <span class="legend-dot-item"><i class="ldot ldot-in"></i>Ticked</span>
+                  <span class="legend-dot-item"><i class="ldot ldot-out"></i>Outside</span>
+                  <span class="legend-dot-item"><i class="ldot ldot-off"></i>Unticked</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="boundary-list-wrap">
+              <div class="frames-toolbar">
+                <select id="frames-dataset-select" class="input input-compact" aria-label="Dataset for frame selection"></select>
+                <input id="frames-search-input" class="input input-compact" type="search" placeholder="Filter by filename or path…" autocomplete="off">
+                <button type="button" id="frames-quality-btn" class="btn btn-ghost btn-small" title="Score frame sharpness (Laplacian variance) on tiny 96px thumbnails" disabled>Estimate Quality</button>
+                <button type="button" id="frames-save-btn" class="btn btn-primary btn-small" disabled>Save Selection</button>
+              </div>
+
+              <div class="frames-filter-bar">
+                <div class="pill-group" id="frames-filter-pills" role="group" aria-label="Filter frames">
+                  <button type="button" class="pill-btn is-active" data-frame-filter="all">All</button>
+                  <button type="button" class="pill-btn" data-frame-filter="ticked">Ticked</button>
+                  <button type="button" class="pill-btn" data-frame-filter="unticked">Unticked</button>
+                  <button type="button" class="pill-btn" data-frame-filter="inside">Inside</button>
+                  <button type="button" class="pill-btn" data-frame-filter="outside">Outside</button>
+                  <button type="button" class="pill-btn" data-frame-filter="blurry">Blurry</button>
+                  <button type="button" class="pill-btn" data-frame-filter="nogps">No GPS</button>
+                </div>
+                <div class="frames-bulk-actions">
+                  <button type="button" id="frames-tick-all-btn" class="btn btn-ghost btn-small">Tick Visible</button>
+                  <button type="button" id="frames-untick-all-btn" class="btn btn-ghost btn-small">Untick Visible</button>
+                  <button type="button" id="frames-tick-inside-btn" class="btn btn-ghost btn-small" disabled>Tick Inside Only</button>
+                  <button type="button" id="frames-untick-blurry-btn" class="btn btn-ghost btn-small" disabled>Untick Blurry</button>
+                  <button type="button" id="frames-invert-btn" class="btn btn-ghost btn-small">Invert</button>
+                </div>
+              </div>
+
+              <div class="auto-meta-pills" id="frames-summary-pills"></div>
+
+              <div class="table-wrap frames-table-wrap">
+                <table class="frames-table">
+                  <thead>
+                    <tr>
+                      <th class="col-check"><input type="checkbox" id="frames-master-check" aria-label="Toggle all visible frames"></th>
+                      <th class="col-thumb">Prev.</th>
+                      <th>Image Path</th>
+                      <th>Boundary</th>
+                      <th>Quality</th>
+                      <th>GPS (lat, lon)</th>
+                      <th>Size / UTC</th>
+                    </tr>
+                  </thead>
+                  <tbody id="frames-selection-tbody">
+                    <tr><td colspan="7" class="empty-cell">Select or upload a flight dataset to inspect, tick/untick, and verify exact image paths.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="frames-pager" id="frames-pager" hidden>
+                <span class="meta-text mono" id="frames-pager-info">—</span>
+                <div class="frames-pager-btns">
+                  <button type="button" class="btn btn-ghost btn-small" id="frames-prev-page">← Prev</button>
+                  <button type="button" class="btn btn-ghost btn-small" id="frames-next-page">Next →</button>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
-      </section>
 
-      <section class="panel" id="run-controls-panel">
-        <h2><span class="step-num">2</span> Configure &amp; Stitch</h2>
-        <label class="field-label" for="dataset-select">Dataset</label>
-        <select id="dataset-select" class="input"></select>
-        <label class="field-label" for="limit-select" style="margin-block-start:0.45rem;">Frame Limit</label>
-        <input id="limit-select" class="input" type="number" step="1" value="300" placeholder="0 = all frames">
-        <label class="field-label" for="gsd-select" style="margin-block-start:0.45rem;">Output GSD</label>
-        <input id="gsd-select" class="input" type="number" step="any" value="0.10" placeholder="Output pixel size in metres">
-        <div class="btn-stack">
-          <button type="button" id="run-sift-btn" class="btn btn-primary">
-            Build Orthomosaic
-          </button>
-          <button type="button" id="cancel-job-btn" class="btn btn-danger btn-small" hidden>
-            Cancel Running Job
-          </button>
-          <p id="build-hint" class="status-text" hidden></p>
-          <button type="button" id="run-test-btn" class="btn btn-ghost btn-small">
-            Synthetic Self-Test
-          </button>
-        </div>
-        <div class="progress-wrap">
-          <div class="progress-head">
-            <label for="job-progress" id="job-stage">Idle</label>
-            <span id="job-pct" class="mono">0%</span>
-          </div>
-          <progress id="job-progress" value="0"></progress>
-          <p id="job-status" class="status-text" role="status" aria-live="polite">Ready.</p>
-        </div>
-      </section>
-
-      <section class="panel" id="run-inspect-panel">
-        <h2><span class="step-num">3</span> Inspect Runs</h2>
-        <label class="sr-only" for="run-select">Select orthomosaic run</label>
-        <select id="run-select" class="input"></select>
-        <div class="segmented segmented-3" role="group" aria-label="Preview layer">
-          <button type="button" class="seg-btn active" data-view="measured" title="Shortcut: 1">
-            Measured
-          </button>
-          <button type="button" class="seg-btn" data-view="blend" id="blend-btn" title="Shortcut: 2">
-            Blend
-          </button>
-          <button type="button" class="seg-btn" data-view="zoom" id="zoom-btn" title="Shortcut: 3">
-            Compare
-          </button>
-        </div>
-        <p class="hint-keys">Keys: <kbd>1</kbd> Measured · <kbd>2</kbd> Blend · <kbd>3</kbd> Compare · <kbd>F</kbd> Fit</p>
-      </section>
-    </aside>
-
-    <main class="workspace" id="run-workspace" role="tabpanel" aria-labelledby="tab-runs">
-      <section class="telemetry-bar" aria-label="Active run telemetry">
-        <div class="metric"><span>Frames</span><strong id="kpi-ingested">—</strong></div>
-        <div class="metric" id="metric-quar"><span>Quarantined</span><strong id="kpi-quarantined">—</strong></div>
-        <div class="metric"><span>CRS</span><strong id="kpi-epsg">—</strong></div>
-        <div class="metric"><span>Measured Px</span><strong id="kpi-valid">—</strong></div>
-        <div class="metric" id="metric-fill"><span>Flagged Fill</span><strong id="kpi-filled">—</strong></div>
-        <div class="metric"><span>Resampling</span><strong id="kpi-resampling">NEAREST</strong></div>
-      </section>
-
-      <section class="viewer-card">
-        <div class="viewer-header">
-          <h2 id="viewer-title">Orthomosaic Preview</h2>
-          <span class="pill" id="viewer-pill">Measured · True NoData</span>
-        </div>
-
-        <div class="canvas-viewport" id="canvas-viewport" tabindex="0" aria-label="Interactive thermal map viewport">
-          <div class="canvas-hud">
-            <button type="button" class="hud-btn" id="zoom-out-btn" title="Zoom out (-)">−</button>
-            <span id="zoom-readout" class="hud-readout mono">100%</span>
-            <button type="button" class="hud-btn" id="zoom-in-btn" title="Zoom in (+)">+</button>
-            <button type="button" class="hud-btn" id="fit-btn" title="Fit to screen (F)">Fit</button>
-            <button type="button" class="hud-btn" id="one-to-one-btn" title="Actual size">1:1</button>
+        <!-- CONTROL POINTS: GCP (Ground Control / Check Points) & MTP (Manual Tie Points) -->
+        <section class="panel boundary-panel" id="control-points-panel" aria-label="Ground control points and manual tie points">
+          <div class="panel-head boundary-panel-head">
+            <div>
+              <h2>Control Points (GCP &amp; MTP)</h2>
+              <p class="meta-text">Add surveyed <strong>GCPs</strong> (control or independent check points) with explicit vertical datum, or <strong>MTPs</strong> (2D image tie marks) to strengthen block alignment. Import/export Pix4D-style CSV.</p>
+            </div>
+            <div class="boundary-head-actions">
+              <input id="cp-csv-input" type="file" accept=".csv,.txt" class="sr-only">
+              <button type="button" id="cp-add-gcp-btn" class="btn btn-primary btn-small">+ Add GCP</button>
+              <button type="button" id="cp-add-mtp-btn" class="btn btn-ghost btn-small">+ Add MTP</button>
+              <button type="button" id="cp-import-csv-btn" class="btn btn-ghost btn-small">Import CSV</button>
+              <button type="button" id="cp-export-csv-btn" class="btn btn-ghost btn-small" disabled>Export CSV</button>
+              <button type="button" id="cp-save-btn" class="btn btn-primary btn-small" disabled>Save Points</button>
+            </div>
           </div>
 
-          <div class="cursor-hud mono" id="cursor-hud">x: — · y: —</div>
+          <div class="auto-meta-pills" id="cp-summary-pills"></div>
+          <p class="status-text" id="cp-status" role="status" aria-live="polite">No control points added yet. Keep Ellipsoidal (WGS84) and Orthometric (EGM96) elevations strictly distinct.</p>
 
-          <div class="legend-hud" aria-label="Thermal legend">
-            <span class="legend-bar" aria-hidden="true"></span>
-            <span class="legend-labels"><span>Cool (p2)</span><span>Hot (p98)</span></span>
-            <span class="legend-nodata"><i aria-hidden="true"></i> NoData (-9999)</span>
+          <div class="table-wrap frames-table-wrap" style="margin-block-start:0.65rem;">
+            <table class="cp-table">
+              <thead>
+                <tr>
+                  <th>Label</th>
+                  <th>Type</th>
+                  <th>Role</th>
+                  <th>Latitude</th>
+                  <th>Longitude</th>
+                  <th>Elevation (m)</th>
+                  <th>Vertical Datum</th>
+                  <th>Marks</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="cp-tbody">
+                <tr><td colspan="9" class="empty-cell">No GCPs or MTPs yet. Click "+ Add GCP", "+ Add MTP", or "Import CSV".</td></tr>
+              </tbody>
+            </table>
           </div>
+        </section>
+      </div>
+    </section>
 
-          <div class="canvas-inner" id="canvas-inner">
-            <img id="preview-img" alt="Helio Map thermal orthomosaic preview" draggable="false">
+    <!-- VIEW 3: CALIBRATION & AUTO-TUNE -->
+    <section class="tab-view view-page" id="view-calibration" role="tabpanel" aria-labelledby="tab-calibration" hidden>
+      <div class="page-container">
+        <div class="page-header">
+          <div>
+            <h1>Calibration &amp; Auto-Tune</h1>
+            <p class="meta-text">Closed-loop quality gate checks and EMA camera profiles. Only explicitly approved passing runs update a camera profile.</p>
           </div>
-          <p id="preview-empty" class="empty-msg" hidden>No preview generated yet. Run <strong>Build Orthomosaic</strong> or select a completed run.</p>
+          <div class="tool-row" style="margin:0;">
+            <select id="cal-run-select" class="input input-inline" aria-label="Run to evaluate"></select>
+            <button type="button" id="cal-suggest-btn" class="btn btn-ghost btn-small">Evaluate</button>
+            <button type="button" id="cal-apply-btn" class="btn btn-primary btn-small">Apply Suggestions</button>
+            <button type="button" id="cal-approve-btn" class="btn btn-ghost btn-small">Approve &amp; Learn</button>
+          </div>
         </div>
 
-        <div class="tool-row artifact-actions" id="artifact-actions" hidden aria-label="Run report and debugging downloads">
-          <a id="quality-report-pdf" class="btn btn-primary btn-small" download="quality_report.pdf" hidden>Quality Report PDF</a>
-          <a id="quality-report-html" class="btn btn-ghost btn-small" download="quality_report.html" hidden>HTML Report</a>
-          <a id="debug-bundle" class="btn btn-ghost btn-small" download="debug_bundle.zip" hidden>LLM Debug Bundle</a>
-          <a id="diagnostics-json" class="btn btn-ghost btn-small" download="diagnostics.json" hidden>Diagnostics JSON</a>
-          <button id="copy-llm-handoff" type="button" class="btn btn-ghost btn-small" hidden>Copy LLM Handoff</button>
-          <button id="copy-worst-runs" type="button" class="btn btn-ghost btn-small" hidden>Copy Worst Runs</button>
-          <span id="copy-diagnostics-status" class="status-text" role="status" aria-live="polite"></span>
+        <div class="two-col-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Quality Gate Evaluation</h2>
+              <span class="meta-text mono" id="cal-status-label">—</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Gate</th><th>Actual</th><th>Threshold</th><th>State</th></tr></thead>
+                <tbody id="cal-gates-tbody"></tbody>
+              </table>
+            </div>
+            <div class="reasons-box" id="cal-reasons"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Learned Camera Profiles</h2>
+              <span class="meta-text mono" id="cal-profiles-count">0 profiles</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Camera</th><th>Runs</th><th>Scale</th><th>k1</th><th>Last Run</th></tr></thead>
+                <tbody id="cal-profiles-tbody"></tbody>
+              </table>
+            </div>
+            <pre id="cal-output" class="code-box compact-code" style="margin-block-start:0.75rem;">Evaluate a run to view suggested bounded parameter updates.</pre>
+          </div>
         </div>
-        <div class="file-chips" id="file-chips" aria-label="Downloadable output artifacts"></div>
-      </section>
-    </main>
+      </div>
+    </section>
+
+    <!-- VIEW 4: TOOLS & SOLAR GLARE -->
+    <section class="tab-view view-page" id="view-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
+      <div class="page-container">
+        <div class="page-header">
+          <div>
+            <h1>Geometry Tools &amp; API</h1>
+            <p class="meta-text">Interactive specular solar-glare geometry check, runtime diagnostics, and the session-authenticated REST API catalog.</p>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Solar Glare Calculator</h2>
+              <span class="pill pill-neutral mono" id="glare-class-label">—</span>
+            </div>
+
+            <div class="auto-meta-bar">
+              <div class="auto-meta-head">
+                <span class="pill pill-neutral mono" id="glare-source-pill">WAITING FOR IMAGES</span>
+                <div class="auto-meta-controls">
+                  <select id="glare-dataset-select" class="input input-compact mono" aria-label="Source dataset for automatic GPS and time" hidden></select>
+                  <button type="button" id="glare-override-toggle" class="pill-btn" aria-expanded="false">Manual override</button>
+                </div>
+              </div>
+              <div class="auto-meta-pills" id="glare-extracted-pills"></div>
+              <p class="status-text" id="glare-source-note" style="margin:0;">Latitude, longitude, day of year, and UTC time are extracted automatically from uploaded image XMP/EXIF headers — you only need to set the ground solar array tilt and azimuth.</p>
+            </div>
+
+            <form id="glare-form" class="glare-form-wrap">
+              <div class="form-grid-2">
+                <label>Panel Tilt (°)<input id="glare-tilt" class="input mono" type="number" step="1" min="0" max="90" value="15"></label>
+                <label>Panel Azimuth (°)<input id="glare-az" class="input mono" type="number" step="1" min="0" max="360" value="180"></label>
+              </div>
+              <div class="glare-manual-fields" id="glare-manual-fields" hidden>
+                <p class="meta-text" style="margin:0 0 0.45rem;">Manual override (only needed when images lack GPS/timestamp headers or testing hypothetical dates):</p>
+                <div class="form-grid-2">
+                  <label>Latitude (°)<input id="glare-lat" class="input mono" type="number" step="0.0001" min="-90" max="90" value="21.22"></label>
+                  <label>Longitude (°)<input id="glare-lon" class="input mono" type="number" step="0.0001" min="-180" max="180" value="-102.06"></label>
+                  <label>Day of Year<input id="glare-doy" class="input mono" type="number" step="1" min="1" max="366" value="172"></label>
+                  <label>UTC Hour<input id="glare-hour" class="input mono" type="number" step="0.01" min="0" max="24" value="18.0"></label>
+                </div>
+              </div>
+            </form>
+            <div class="tool-row" style="margin-block-start:0.5rem;">
+              <button type="button" id="tool-reflect-btn" class="btn btn-primary btn-small">Recompute Glare</button>
+              <button type="button" id="glare-upload-cta" class="btn btn-ghost btn-small">Upload Flight Images</button>
+            </div>
+            <div class="glare-result-row">
+              <div id="glare-diagram" class="glare-diagram" aria-label="Sun elevation and panel reflection geometry diagram"></div>
+              <div id="glare-metrics" class="glare-metrics mono"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Runtime Diagnostics</h2>
+              <span class="meta-text mono">Node.js Runtime</span>
+            </div>
+            <p class="status-text" style="margin-top:0;">Native Rust, Python/OpenCV, GDAL, and DJI Thermal SDK binaries are only available on desktop builds. Determinism check runs in-process on a 512×512 Float32 buffer.</p>
+            <div class="tool-row" style="margin-block:0.75rem;">
+              <button type="button" id="tool-bench-btn" class="btn btn-ghost btn-small">Run Determinism Check</button>
+              <button type="button" id="tool-parity-btn" class="btn btn-ghost btn-small">Check Sensor Parity</button>
+            </div>
+            <pre id="tool-output" class="code-box compact-code">Click a diagnostic tool above to inspect live JSON output.</pre>
+
+            <div class="panel-head" style="margin-block-start:1rem;">
+              <h2>Capabilities</h2>
+            </div>
+            <div class="cap-list mono" id="cap-list"></div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-block-start:1rem;">
+          <div class="panel-head">
+            <h2>REST API Catalog</h2>
+            <span class="meta-text mono">Header: X-HelioMap-Token</span>
+          </div>
+          <div class="token-row" style="margin-block-end:0.75rem;">
+            <label class="sr-only" for="set-token">Active session API token</label>
+            <input id="set-token" class="input mono" type="text" readonly>
+            <button type="button" id="copy-token-btn" class="btn btn-ghost btn-small">Copy Token</button>
+            <span id="token-copy-msg" class="status-text" style="margin:0;"></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Method</th><th>Endpoint</th><th>Description</th></tr></thead>
+              <tbody id="apis-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 5: SENSORS REGISTRY -->
+    <section class="tab-view view-page" id="view-sensors" role="tabpanel" aria-labelledby="tab-sensors" hidden>
+      <div class="page-container">
+        <div class="page-header">
+          <div>
+            <h1>Supported DJI &amp; FLIR Sensors</h1>
+            <p class="meta-text">Models remain Candidate until real sample parity against vendor reference decoders is verified.</p>
+          </div>
+          <div class="segmented" role="group" aria-label="Filter sensors">
+            <button type="button" class="seg-btn active" data-sensor-filter="all">All</button>
+            <button type="button" class="seg-btn" data-sensor-filter="DJI">DJI</button>
+            <button type="button" class="seg-btn" data-sensor-filter="FLIR">FLIR</button>
+            <button type="button" class="seg-btn" data-sensor-filter="verified">Verified</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Vendor</th><th>Model</th><th>Resolution</th><th>Decoder</th><th>Status</th></tr></thead>
+              <tbody id="sensors-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
-  <dialog id="sensors-dialog" closedby="any" aria-labelledby="sensors-title">
-    <div class="dialog-head">
-      <h1 id="sensors-title">Supported DJI &amp; FLIR Drones</h1>
-      <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
-    </div>
-    <p class="dialog-note">Honest v17.3 support tiers: models stay Candidate until real sample parity is verified.</p>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Vendor</th><th>Model</th><th>Resolution</th><th>Decoder</th><th>Status</th></tr></thead>
-        <tbody id="sensors-tbody"></tbody>
-      </table>
-    </div>
-  </dialog>
-
+  <!-- MODALS -->
   <dialog id="quarantine-dialog" closedby="any" aria-labelledby="quar-title">
     <div class="dialog-head">
       <h1 id="quar-title">Quarantined Frames</h1>
@@ -205,65 +902,53 @@
 
   <dialog id="manifest-dialog" closedby="any" aria-labelledby="manifest-title">
     <div class="dialog-head">
-      <h1 id="manifest-title">Run Manifest</h1>
-      <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
+      <h1 id="manifest-title">Run Manifest JSON</h1>
+      <div style="display:flex;gap:0.4rem;">
+        <button type="button" id="copy-manifest-btn" class="btn btn-ghost btn-small">Copy JSON</button>
+        <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
+      </div>
     </div>
     <pre id="manifest-pre" class="code-box">{}</pre>
   </dialog>
 
   <dialog id="settings-dialog" class="dialog-wide" closedby="any" aria-labelledby="settings-title">
     <div class="dialog-head">
-      <h1 id="settings-title">Settings, Folders &amp; Plug-and-Play APIs</h1>
+      <h1 id="settings-title">Settings</h1>
       <div style="display:flex;align-items:center;gap:0.75rem;">
-        <label class="check-row" style="margin:0;font-size:0.82rem;">
+        <label class="check-row" style="margin:0;">
           <input id="set-dev-mode" type="checkbox">
           <span>Developer Mode</span>
         </label>
         <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
       </div>
     </div>
+
     <div class="settings-tabs" role="tablist" aria-label="Settings sections">
       <button type="button" class="tab-btn active" data-stab="pipeline">Pipeline &amp; Radiometry</button>
-      <button type="button" class="tab-btn" data-stab="folders">Folders &amp; Paths</button>
-      <button type="button" class="tab-btn" data-stab="calibration">Auto-Tune &amp; Calibration</button>
+      <button type="button" class="tab-btn" data-stab="folders">Folders</button>
       <button type="button" class="tab-btn" data-stab="integrations">Integrations &amp; CORS</button>
-      <button type="button" class="tab-btn" data-stab="apis">APIs &amp; Tools</button>
     </div>
 
     <div class="settings-pane" id="stab-pipeline">
       <div class="settings-grid">
-        <label>Emissivity<input id="set-emissivity" class="input" type="number" step="0.01"></label>
-        <label>Reflected Temp (°C)<input id="set-reflected" class="input" type="number" step="0.5"></label>
-        <label>Humidity (%)<input id="set-humidity" class="input" type="number" step="1"></label>
-        <label>Object Distance (m)<input id="set-distance" class="input" type="number" step="0.5"></label>
-        <label>Manual Focal Length fx (px)<input id="set-fx" class="input" type="number" step="0.01"></label>
-        <label>Radial k1<input id="set-k1" class="input" type="number" step="0.01"></label>
-        <label>GPS Match Gate (m)<input id="set-gps-gate" class="input" type="number" step="0.1"></label>
-        <label>Workers<input id="set-workers" class="input" type="number" step="1"></label>
-        <label>Seam Blend Collar (px)<input id="set-seam-px" class="input" type="number" step="1"></label>
-        <label>Default GSD (m/px)<input id="set-gsd" class="input" type="number" step="0.01"></label>
-        <label>Camera Model Override<input id="set-camera-model" class="input" type="text" list="known-camera-models" placeholder="auto (or type a model)"></label>
-        <datalist id="known-camera-models">
-          <option value="auto"><option value="M3T"><option value="M3T ADVANCED"><option value="M30T"><option value="H20T"><option value="H20N"><option value="H30T"><option value="M4T"><option value="M4TD"><option value="M2EA">
-        </datalist>
-        <label>Focal Length Source<select id="set-fx-source" class="input"><option value="auto">Auto: published thermal DFOV, then manual fallback</option><option value="spec">Camera specification estimate</option><option value="manual">Manual focal pixels</option></select></label>
-        <p class="dialog-note">Approved camera profiles currently warm-start distortion (k1) and pose corrections; focal length uses a published thermal field-of-view value where available, otherwise the editable manual value.</p>
-        <label>Sensor Vendor<select id="set-sensor-vendor" class="input"><option value="auto">Auto-detect</option><option value="dji">DJI</option><option value="flir">FLIR</option><option value="tiff">TIFF measurement raster</option></select></label>
-        <label>TIFF Temperature Units<select id="set-tiff-unit" class="input"><option value="auto">Auto from TIFF tags</option><option value="celsius">Celsius</option><option value="kelvin">Kelvin</option><option value="raw">Raw counts with calibration</option></select></label>
-        <label>TIFF Scale<input id="set-tiff-scale" class="input" type="number" step="any"></label>
-        <label>TIFF Offset<input id="set-tiff-offset" class="input" type="number" step="any"></label>
-        <p class="dialog-note">TIFF ingestion expects a single radiometric measurement band. Use Auto/Celsius/Kelvin for tagged temperatures, or Raw with an explicitly calibrated scale and offset.</p>
-        <label>Fallback Flight Altitude AGL (m)<input id="set-altitude-fallback" class="input" type="number" step="0.1"></label>
-        <label>Fallback Gimbal Yaw (°)<input id="set-fallback-yaw" class="input" type="number" step="0.1"></label>
-        <label>Fallback Gimbal Pitch (°)<input id="set-fallback-pitch" class="input" type="number" step="0.1"></label>
-        <label>Fallback Gimbal Roll (°)<input id="set-fallback-roll" class="input" type="number" step="0.1"></label>
+        <label>Emissivity (0.10–1.00)<input id="set-emissivity" class="input mono" type="number" step="0.01" min="0.1" max="1"></label>
+        <label>Reflected Temp (°C)<input id="set-reflected" class="input mono" type="number" step="0.5" min="-40" max="500"></label>
+        <label>Humidity (%)<input id="set-humidity" class="input mono" type="number" step="1" min="20" max="100"></label>
+        <label>Distance (1–25 m)<input id="set-distance" class="input mono" type="number" step="0.5" min="1" max="25"></label>
+        <label>Nominal fx (px)<input id="set-fx" class="input mono" type="number" step="0.01" min="100" max="5000"></label>
+        <label>Radial k1<input id="set-k1" class="input mono" type="number" step="0.01" min="-1" max="1"></label>
+        <label>GPS Match Gate (m)<input id="set-gps-gate" class="input mono" type="number" step="0.1" min="0.3" max="20"></label>
+        <label>Workers<input id="set-workers" class="input mono" type="number" step="1" min="1" max="32"></label>
+        <label>Seam Blend Collar (px)<input id="set-seam-px" class="input mono" type="number" step="1" min="0" max="32"></label>
+        <label>Default GSD (m/px)<input id="set-gsd" class="input mono" type="number" step="0.01" min="0.02" max="1"></label>
       </div>
-      <div id="dev-controls-section" hidden style="margin-block-start:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border, #2a3142);">
-        <p class="dialog-note" style="margin-bottom:0.5rem;"><strong>Developer Mode Controls</strong> — full pipeline &amp; solver access</p>
+
+      <div id="dev-controls-section" hidden class="dev-section">
+        <p class="dialog-note" style="margin-bottom:0.5rem;"><strong>Developer Controls</strong> — advanced solver &amp; matching parameters</p>
         <div class="settings-grid">
-          <label>Cross-Strip Gate (m)<input id="set-cross-gate" class="input" type="number" step="0.1"></label>
-          <label>Max Features / Frame<input id="set-max-features" class="input" type="number" step="50"></label>
-          <label>Ties / Pair<input id="set-ties-per-pair" class="input" type="number" step="1"></label>
+          <label>Cross-Strip Gate (m)<input id="set-cross-gate" class="input mono" type="number" step="0.1" min="0.5" max="10"></label>
+          <label>Max Features / Frame<input id="set-max-features" class="input mono" type="number" step="50" min="150" max="2000"></label>
+          <label>Ties / Pair<input id="set-ties-per-pair" class="input mono" type="number" step="1" min="3" max="32"></label>
           <label>Matcher
             <select id="set-matcher" class="input">
               <option value="sift">Wallis-SIFT (fast default)</option>
@@ -273,110 +958,160 @@
           </label>
           <label>Surface Projection
             <select id="set-surface-model" class="input">
-              <option value="sparse-3d">Sparse 3D height field (supported areas)</option>
+              <option value="sparse-3d">Sparse 3D height field</option>
               <option value="flat">Flat-ground fallback</option>
             </select>
           </label>
-          <label>Surface Grid (m)<input id="set-surface-resolution" class="input" type="number" step="0.5"></label>
-          <label>Surface Support Radius (m)<input id="set-surface-support" class="input" type="number" step="0.5"></label>
+          <label>Surface Grid (m)<input id="set-surface-resolution" class="input mono" type="number" min="0.5" max="20" step="0.5"></label>
+          <label>Surface Support Radius (m)<input id="set-surface-support" class="input mono" type="number" min="0.5" max="20" step="0.5"></label>
+          <label>Camera Override
+            <select id="set-camera-model" class="input">
+              <option value="auto">Auto-detect from XMP</option>
+              <option value="M3T">DJI Mavic 3T</option>
+              <option value="M3T ADVANCED">DJI Mavic 3T Advanced</option>
+              <option value="M30T">DJI Matrice 30T</option>
+              <option value="H20T">DJI Zenmuse H20T</option>
+              <option value="H20N">DJI Zenmuse H20N</option>
+              <option value="H30T">DJI Zenmuse H30T</option>
+              <option value="M4T">DJI Matrice 4T</option>
+              <option value="M4TD">DJI Matrice 4TD</option>
+              <option value="M2EA">DJI Mavic 2 Enterprise Advanced</option>
+            </select>
+          </label>
+          <label>Focal Length Source
+            <select id="set-fx-source" class="input">
+              <option value="auto">Auto (learned → spec → manual)</option>
+              <option value="spec">Camera spec estimate</option>
+              <option value="manual">Manual focal px</option>
+            </select>
+          </label>
         </div>
-        <label class="check-row" style="margin-block-start:0.45rem;">
-          <input id="set-debug-layers" type="checkbox">
-          <span>Emit debug layers (continuous fill, mask, coverage, source_index)</span>
-        </label>
-        <label class="check-row" style="margin-block-start:0.25rem;">
-          <input id="set-use-cal-mem" type="checkbox">
-          <span>Warm-start BA from learned camera calibration profile</span>
-        </label>
-        <label class="check-row" style="margin-block-start:0.25rem;">
-          <input id="set-auto-tune" type="checkbox">
-          <span>Enable closed-loop Auto-Tune recommendations after each run</span>
-        </label>
+        <label class="check-row"><input id="set-debug-layers" type="checkbox"><span>Emit debug layers (continuous fill, mask, coverage, source_index)</span></label>
+        <label class="check-row"><input id="set-use-cal-mem" type="checkbox"><span>Warm-start BA from learned camera calibration profile</span></label>
+        <label class="check-row"><input id="set-auto-tune" type="checkbox"><span>Enable closed-loop Auto-Tune recommendations after each run</span></label>
       </div>
-      <label class="field-label" style="margin-block-start:0.65rem;">DJI Thermal SDK Executable (<code>dji_irp.exe</code>)</label>
-      <div class="token-row"><input id="set-dji-sdk" class="input mono" type="text" placeholder="Automatically installed under files/runtime/dji_thermal_sdk"><button type="button" id="browse-sdk-btn" class="btn btn-ghost btn-small">Browse</button><button type="button" id="install-sdk-btn" class="btn btn-ghost btn-small">Install / Repair</button></div>
-      <p id="sdk-status" class="status-text">The launcher checks for and installs the Windows DJI Thermal SDK automatically.</p>
-      <label class="check-row" style="margin-block-start:0.35rem;">
-        <input id="set-dji-sdk-auto-install" type="checkbox" checked>
-        <span>Automatically download and install the DJI Thermal SDK on launch when it is missing (Windows)</span>
-      </label>
-      <label class="check-row" style="margin-block-start:0.55rem;">
-        <input id="set-correct-offsets" type="checkbox">
-        <span>Apply optional zero-mean per-frame thermal offset correction (keeps uncorrected COG too)</span>
-      </label>
+
+      <label class="field-label" style="margin-block-start:0.75rem;">DJI Thermal SDK (<code>dji_irp.exe</code>) Path</label>
+      <div class="token-row">
+        <input id="set-dji-sdk" class="input mono" type="text" placeholder="Auto-detect from DJI_IRP_EXE or PATH">
+        <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-dji-sdk" data-browse-mode="file">Browse…</button>
+      </div>
+      <label class="check-row"><input id="set-correct-offsets" type="checkbox"><span>Apply optional zero-mean per-frame thermal offset correction</span></label>
     </div>
 
     <div class="settings-pane" id="stab-folders" hidden>
-      <p class="dialog-note">All working folders used by Helio Map. Paths may be relative to the project root or absolute.</p>
+      <p class="dialog-note">Paths may be relative to the project root or absolute. Click <strong>Browse…</strong> to navigate workspace folders or create new subfolders inside <code>files/</code>.</p>
       <div class="folder-list">
-        <label class="field-label">Input Frames Folder</label>
-        <div class="token-row"><input id="set-dir-input" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="input_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="input_dir">Open</button></div>
-        <label class="field-label">Outputs Folder</label>
-        <div class="token-row"><input id="set-dir-output" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="output_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="output_dir">Open</button></div>
-        <label class="field-label">Decoded Thermal Cache Folder</label>
-        <div class="token-row"><input id="set-dir-cache" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="cache_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="cache_dir">Open</button></div>
-        <label class="field-label">Calibration Profiles Folder</label>
-        <div class="token-row"><input id="set-dir-profiles" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="profiles_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="profiles_dir">Open</button></div>
-        <label class="field-label">ONNX Models Folder</label>
-        <div class="token-row"><input id="set-dir-models" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="models_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="models_dir">Open</button></div>
-        <label class="field-label">Sensor Parity Samples Folder</label>
-        <div class="token-row"><input id="set-dir-parity" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="parity_samples_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="parity_samples_dir">Open</button></div>
+        <label class="field-label">Input Frames</label>
+        <div class="token-row">
+          <input id="set-dir-input" class="input mono" type="text">
+          <button type="button" class="btn btn-primary btn-small" id="settings-upload-folder-btn" title="Pick a folder from your computer to upload">Upload Folder</button>
+          <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-dir-input" data-browse-mode="dir">Browse…</button>
+          <button type="button" class="btn btn-ghost btn-small" data-open-dir="input_dir" title="Desktop only">Open</button>
+        </div>
+        <label class="field-label">Outputs</label>
+        <div class="token-row">
+          <input id="set-dir-output" class="input mono" type="text">
+          <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-dir-output" data-browse-mode="dir">Browse…</button>
+          <button type="button" class="btn btn-ghost btn-small" data-open-dir="output_dir" title="Desktop only">Open</button>
+        </div>
+        <label class="field-label">Decoded Thermal Cache</label>
+        <div class="token-row">
+          <input id="set-dir-cache" class="input mono" type="text">
+          <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-dir-cache" data-browse-mode="dir">Browse…</button>
+          <button type="button" class="btn btn-ghost btn-small" data-open-dir="cache_dir" title="Desktop only">Open</button>
+        </div>
+        <label class="field-label">Calibration Profiles</label>
+        <div class="token-row">
+          <input id="set-dir-profiles" class="input mono" type="text">
+          <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-dir-profiles" data-browse-mode="dir">Browse…</button>
+          <button type="button" class="btn btn-ghost btn-small" data-open-dir="profiles_dir" title="Desktop only">Open</button>
+        </div>
+        <label class="field-label">ONNX Models</label>
+        <div class="token-row">
+          <input id="set-dir-models" class="input mono" type="text">
+          <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-dir-models" data-browse-mode="dir">Browse…</button>
+          <button type="button" class="btn btn-ghost btn-small" data-open-dir="models_dir" title="Desktop only">Open</button>
+        </div>
+        <label class="field-label">Sensor Parity Samples</label>
+        <div class="token-row">
+          <input id="set-dir-parity" class="input mono" type="text">
+          <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-dir-parity" data-browse-mode="dir">Browse…</button>
+          <button type="button" class="btn btn-ghost btn-small" data-open-dir="parity_samples_dir" title="Desktop only">Open</button>
+        </div>
       </div>
-    </div>
-
-      <p class="dialog-note">Camera model is read from thermal image XMP. The focal-length source is selected from an approved learned profile, manufacturer field-of-view estimate, or the explicit manual value. Position and attitude are read per frame; mixed camera models in one run are flagged.</p>
-    </div>
-
-    <div class="settings-pane" id="stab-calibration" hidden>
-      <p class="dialog-note">Closed-loop Auto-Tune checks the active run's quality gates and suggests bounded parameter updates. Only explicitly approved passing runs update the camera profile.</p>
-      <div class="tool-row" style="margin-bottom:0.5rem;">
-        <button type="button" id="cal-suggest-btn" class="btn btn-ghost btn-small">Evaluate Active Run</button>
-        <button type="button" id="cal-apply-btn" class="btn btn-primary btn-small">Apply Suggested Settings</button>
-        <button type="button" id="cal-approve-btn" class="btn btn-ghost btn-small">Approve &amp; Learn Run</button>
-      </div>
-      <div class="table-wrap" style="max-block-size:24dvb;">
-        <table>
-          <thead><tr><th>Quality Gate</th><th>Actual</th><th>Threshold</th><th>Status</th></tr></thead>
-          <tbody id="cal-gates-tbody"></tbody>
-        </table>
-      </div>
-      <pre id="cal-output" class="code-box" style="max-block-size:22dvb;margin-block-start:0.5rem;">Select a run and click "Evaluate Active Run" to inspect gates and auto-tune suggestions.</pre>
     </div>
 
     <div class="settings-pane" id="stab-integrations" hidden>
-      <div class="cap-pills" id="cap-pills"></div>
-      <label class="field-label" style="margin-block-start:0.65rem;">Allowlisted Browser Origins (comma-separated, e.g. <code>http://localhost:5173</code>)</label>
+      <label class="field-label">Allowlisted Browser Origins (comma-separated)</label>
       <input id="set-origins" class="input mono" type="text" placeholder="http://localhost:5173">
-      <label class="field-label" style="margin-block-start:0.65rem;">Optional Webhook Callback URL</label>
+      <label class="field-label" style="margin-block-start:0.65rem;">Webhook Callback URL (optional)</label>
       <input id="set-webhook" class="input mono" type="text" placeholder="http://127.0.0.1:8000/webhooks/heliomap">
-      <label class="field-label" style="margin-block-start:0.65rem;">Active Session API Token (<code>X-HelioMap-Token</code>)</label>
-      <div class="token-row">
-        <input id="set-token" class="input mono" type="text" readonly>
-        <button type="button" id="copy-token-btn" class="btn btn-ghost btn-small">Copy</button>
-      </div>
-    </div>
-
-    <div class="settings-pane" id="stab-apis" hidden>
-      <p class="dialog-note">All endpoints require <code>X-HelioMap-Token</code> header or <code>?token=</code> query parameter.</p>
-      <div class="table-wrap" style="max-block-size:28dvb;">
-        <table>
-          <thead><tr><th>Method</th><th>Endpoint</th><th>Description</th></tr></thead>
-          <tbody id="apis-tbody"></tbody>
-        </table>
-      </div>
-      <div class="tool-row">
-        <button type="button" id="tool-parity-btn" class="btn btn-ghost btn-small">Run Sensor Parity</button>
-        <button type="button" id="tool-bench-btn" class="btn btn-ghost btn-small">Run Tiled Rust Bench</button>
-        <button type="button" id="tool-reflect-btn" class="btn btn-ghost btn-small">Run Solar Glare Check</button>
-      </div>
-      <pre id="tool-output" class="code-box" style="max-block-size:22dvb;margin-block-start:0.5rem;">Click a tool above to inspect live JSON output.</pre>
     </div>
 
     <div class="settings-footer">
-      <span id="settings-msg" class="status-text"></span>
+      <span id="settings-msg" class="status-text" role="status" aria-live="polite"></span>
       <button type="button" id="save-settings-btn" class="btn btn-primary btn-small">Save Settings</button>
     </div>
   </dialog>
+
+  <!-- Control Point Image Mark Dialog (GCP / MTP pixel picker) -->
+  <dialog id="mark-cp-dialog" class="mark-cp-dialog" closedby="any" aria-label="Mark control point on image">
+    <div class="dialog-head">
+      <h2 id="mark-cp-title">Mark Image Observation</h2>
+      <button type="button" class="btn btn-ghost btn-small" command="close" commandfor="mark-cp-dialog">Close</button>
+    </div>
+    <div class="mark-cp-controls">
+      <select id="mark-cp-frame-select" class="input input-compact mono" aria-label="Choose frame to mark"></select>
+      <span class="pill pill-tech mono" id="mark-cp-coords">Click image to mark (u, v)</span>
+    </div>
+    <div class="mark-cp-stage">
+      <canvas id="mark-cp-canvas" width="640" height="480" aria-label="Click anywhere on the image to place a control point crosshair"></canvas>
+    </div>
+    <div class="mark-cp-footer">
+      <div class="auto-meta-pills" id="mark-cp-marks-list"></div>
+      <span class="status-text" id="mark-cp-status">Click directly on the target center (checkerboard / panel corner) to record exact sub-pixel coordinates.</span>
+    </div>
+  </dialog>
+
+  <!-- Command Palette (Cmd+K / Ctrl+K) -->
+  <dialog id="cmdk-dialog" class="cmdk-dialog" closedby="any" aria-label="Quick command palette">
+    <div class="cmdk-search-row">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <label class="sr-only" for="cmdk-input">Jump to view, run, or action</label>
+      <input id="cmdk-input" type="text" placeholder="Jump to view, flight run, or action…" autocomplete="off" spellcheck="false">
+      <kbd class="mono cmdk-esc">ESC</kbd>
+    </div>
+    <ul id="cmdk-list" class="cmdk-list" role="listbox" aria-label="Available commands"></ul>
+    <div class="cmdk-foot mono">
+      <span><kbd>↑↓</kbd> Navigate</span>
+      <span><kbd>↵</kbd> Select</span>
+      <span id="cmdk-count">0 commands</span>
+    </div>
+  </dialog>
+
+  <!-- Workspace Folder / File Browser Modal -->
+  <dialog id="folder-browser-dialog" class="folder-browser-dialog" closedby="any" aria-labelledby="fb-title">
+    <div class="dialog-head">
+      <h1 id="fb-title">Browse Workspace Folder</h1>
+      <form method="dialog"><button class="btn btn-ghost btn-small" autofocus>Close</button></form>
+    </div>
+    <div class="fb-nav-row">
+      <button type="button" class="btn btn-ghost btn-small" id="fb-up-btn">↑ Up</button>
+      <div class="fb-breadcrumbs mono" id="fb-breadcrumbs"></div>
+    </div>
+    <div class="fb-list" id="fb-list" role="listbox" aria-label="Folder contents"></div>
+    <div class="fb-mkdir-row" id="fb-mkdir-row" hidden>
+      <input id="fb-new-folder-name" class="input mono input-compact" type="text" placeholder="new-folder-name" autocomplete="off">
+      <button type="button" class="btn btn-ghost btn-small" id="fb-mkdir-btn">New Folder</button>
+    </div>
+    <div class="settings-footer">
+      <span id="fb-status" class="status-text mono" role="status" aria-live="polite">files</span>
+      <button type="button" id="fb-select-btn" class="btn btn-primary btn-small">Select This Folder</button>
+    </div>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
   <script src="/app.js"></script>
 </body>

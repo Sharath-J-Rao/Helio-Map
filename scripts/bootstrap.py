@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import sys
 import webbrowser
-from importlib.machinery import PathFinder
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,7 +43,6 @@ REQUIRED_PACKAGES = [
     ("pyproj", "pyproj"),
     ("rasterio", "rasterio"),
     ("rio_cogeo", "rio-cogeo"),
-    ("flyr", "flyr"),
 ]
 
 
@@ -59,17 +57,12 @@ def _ensure_dirs() -> list[str]:
 
 
 def _has_module(mod_name: str) -> bool:
-    """Return true only when the module is installed in this project's permanent pydeps.
-
-    A globally installed module is deliberately not sufficient: the launcher must
-    keep a self-contained dependency set under files/runtime/pydeps so the app
-    survives changes to the user's Python environment.
-    """
-    if not PYDEPS_DIR.is_dir():
-        return False
+    if PYDEPS_DIR.exists() and str(PYDEPS_DIR) not in sys.path:
+        sys.path.insert(0, str(PYDEPS_DIR))
     try:
-        return PathFinder.find_spec(mod_name, [str(PYDEPS_DIR)]) is not None
-    except (ImportError, ValueError, OSError):
+        __import__(mod_name)
+        return True
+    except Exception:
         return False
 
 
@@ -121,36 +114,15 @@ def main() -> None:
     installed, skipped = _ensure_packages()
     settings_created = _ensure_settings()
 
-    settings_path = FILES_DIR / "settings.json"
-    try:
-        saved_settings = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else {}
-    except Exception:
-        saved_settings = {}
-    configured_sdk = str(saved_settings.get("dji_irp_exe") or "").strip()
-    dji_irp = os.environ.get("DJI_IRP_EXE", "").strip() or configured_sdk
-    sdk_status = "Not checked"
-    try:
-        if saved_settings.get("dji_sdk_auto_install", True):
-            from dji_sdk_manager import ensure_dji_sdk
-            sdk_exe, sdk_status = ensure_dji_sdk(ROOT, override=dji_irp)
-            if sdk_exe:
-                dji_irp = str(sdk_exe)
-                saved_settings["dji_irp_exe"] = dji_irp
-                settings_path.write_text(json.dumps(saved_settings, indent=2), encoding="utf-8")
-        else:
-            sdk_status = "Automatic SDK installation is disabled in settings."
-    except Exception as exc:
-        sdk_status = f"Automatic DJI SDK setup failed: {type(exc).__name__}: {exc}"
-
+    dji_irp = os.environ.get("DJI_IRP_EXE", "").strip() or shutil.which("dji_irp") or shutil.which("dji_irp.exe") or ""
     status = {
         "files_dir": str(FILES_DIR),
         "created_dirs": created_dirs,
         "packages_installed": installed,
         "packages_skipped": skipped,
         "settings_created": settings_created,
-        "dji_irp_found": bool(dji_irp and Path(dji_irp).is_file()),
+        "dji_irp_found": bool(dji_irp and Path(dji_irp).exists()),
         "dji_irp_path": dji_irp,
-        "dji_sdk_status": sdk_status,
         "heliomap_exe_found": (ROOT / "target" / "release" / "heliomap.exe").exists(),
     }
     STATUS_FILE.write_text(json.dumps(status, indent=2), encoding="utf-8")
@@ -165,8 +137,6 @@ def main() -> None:
         return
 
     env = os.environ.copy()
-    if dji_irp:
-        env["DJI_IRP_EXE"] = dji_irp
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{PYDEPS_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(PYDEPS_DIR)
 

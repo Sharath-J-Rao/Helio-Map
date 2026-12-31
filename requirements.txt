@@ -5,4 +5,3 @@ rasterio>=1.3
 pyproj>=3.5
 matplotlib>=3.7
 rio-cogeo>=5.0
-flyr>=5.1.1

@@ -1,6 +1,6 @@
 # Helio Map - Failure Triage and LLM Evidence Guide
 
-Version: 1.1  
+Version: 1.0  
 Policy date: 2026-12-31
 
 ## 1. Primary rule: diagnose from text before requesting uploads
@@ -13,7 +13,7 @@ Do not ask for original thermal images, ZIPs, full GeoTIFFs or debug bundles unt
 
 1. Identify exact run ID, date/time, code commit, application version, dataset label and exact status/exit code.
 2. Read the final 100 log lines and all warning/error/exception/traceback lines.
-3. Check ingestion/decode: supported suffix, sensor vendor, model and dimensions; quarantine reasons; SDK/Flyr availability; TIFF unit/scale/offset/Planck tags; TIFF nodata mask; decoder selection; cache key and decoded dimensions.
+3. Check ingestion/decode: input count, valid frame count, quarantine count and reasons, missing SDK, decoded dimensions and decode cache status.
 4. Check graph connectivity: accepted frame pairs, connected components, isolated/low-degree frames and strip transitions.
 5. Check calibration/BA: pre/post residual median/P90/P99, outlier removal, global scale, per-frame GPS corrections, yaw corrections and outlier frame identities.
 6. Check 3D support: candidate/sample/accepted ties, rejection reason counts, ray-gap percentiles, observed/support grid cells, height range and fallback status.
@@ -75,13 +75,3 @@ Never overwrite a useful partial run folder with an empty failure record. Do not
 ## 10. Worst-run history
 
 Maintain a small rolling index (default 10 runs) in files/diagnostics/. Rank by the documented heuristic and keep the detailed text handoff per run. Do not delete individual run folders or their evidence as part of index refresh. A user must be able to copy the workspace worst-run log without opening or uploading any archive.
-
-
-## 11. Format-specific ingestion checks
-
-- **DJI R-JPEG:** Verify the project-local SDK path from `files/settings.json` and bootstrap status. Run `dji_irp.exe` against a DJI sample and check the executable return code, generated float32 dimensions and configured emissivity/reflection/humidity/distance.
-- **FLIR radiometric JPEG:** Confirm the file contains an embedded thermogram and that Flyr can return a Celsius array. A visual JPEG or palette export is not radiometric data. Check model, GPS, direction and any absent AGL/attitude fields separately.
-- **TIFF:** Confirm the selected input is a single-band radiometric measurement TIFF. Read the band unit, dataset scale/offset, Planck tags, GDAL mask and declared nodata. Raw digital counts without metadata require explicit calibrated scale/offset; do not infer a temperature range from min/max. Confirm nodata does not enter keypoint normalization, tie-temperature statistics, or measured pixel selection.
-- **Mixed sensor/size warning:** If different camera models, sensor vendors or thermal dimensions appear in one flight, separate the frames into sensor-consistent datasets. Do not let a camera override silently collapse multiple cameras into one model.
-- **SDK setup:** The Windows first-run bootstrap downloads from DJI's official download centre and stores the executable beneath `files/runtime`. The user can browse to another valid `dji_irp.exe`, run Install/Repair, or disable automatic installation in Settings.
-- **Upload troubleshooting:** The browser transfers files one at a time per request, with a small bounded concurrency. When a file fails after retries, inspect the filename and server error; retry only those files instead of resending a whole large batch.

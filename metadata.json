@@ -1,0 +1,5 @@
+{
+  "name": "Helio Map — Thermal Orthomosaic Studio",
+  "description": "Radiometric thermal orthomosaic studio web interface for inspecting runs, calibrating cameras, uploading DJI R-JPEG flights, and reviewing quality gates.",
+  "requestFramePermissions": []
+}

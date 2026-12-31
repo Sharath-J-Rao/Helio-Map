@@ -16,7 +16,6 @@ from heliomap_pipeline import (
     build_pitch_roll_matrix,
     build_r_c2w,
     detect_periodic_shift_risk,
-    matching_image_from_temperature,
     settings_hash,
     undistort_norm,
 )
@@ -24,7 +23,6 @@ from sfm_backend import parse_colmap_cameras_txt, parse_colmap_images_txt
 from geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
                          sample_surface_height, triangulate_tie_points)
 from calibration_memory import evaluate_quality_gates, load_profile, suggest_next_settings, update_profile_from_manifest
-from radiometric_decoder import decode_tiff, write_float32_cache
 
 
 class TestPipelineHelpers(unittest.TestCase):
@@ -95,61 +93,8 @@ class TestPipelineHelpers(unittest.TestCase):
         h1 = settings_hash(0.95, 25.0, 50.0, 25.0)
         h2 = settings_hash(0.90, 25.0, 50.0, 25.0)
         h3 = settings_hash(0.95, 25.0, 50.0, 15.0)
-        h4 = settings_hash(0.95, 25.0, 50.0, 25.0, "tiff", "raw", 0.01, -273.15)
-        h5 = settings_hash(0.95, 25.0, 50.0, 25.0, "tiff", "raw", 0.02, -273.15)
         self.assertNotEqual(h1, h2)
         self.assertNotEqual(h1, h3)
-        self.assertNotEqual(h4, h5)
-
-    def test_tiff_decode_masks_declared_nodata(self):
-        import tempfile
-        import rasterio
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "radiometric.tif"
-            values = np.array([[24, 25], [65535, 27]], dtype=np.uint16)
-            with rasterio.open(
-                path, "w", driver="GTiff", width=2, height=2, count=1,
-                dtype="uint16", nodata=65535,
-            ) as dst:
-                dst.write(values, 1)
-                dst.update_tags(UNITTYPE="Celsius")
-            result = decode_tiff(path, unit="auto")
-            self.assertAlmostEqual(float(result[0, 0]), 24.0, places=4)
-            self.assertTrue(np.isnan(result[1, 0]))
-
-    def test_tiff_raw_scale_and_offset_convert_to_celsius(self):
-        import tempfile
-        import rasterio
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "scaled_counts.tif"
-            values = np.array([[30000, 31000]], dtype=np.uint16)
-            with rasterio.open(
-                path, "w", driver="GTiff", width=2, height=1, count=1,
-                dtype="uint16",
-            ) as dst:
-                dst.write(values, 1)
-                dst.update_tags(UNITTYPE="raw")
-            result = decode_tiff(path, unit="raw", scale=0.01, offset=-273.15)
-            np.testing.assert_allclose(result, [[26.85, 36.85]], atol=1e-4)
-
-    def test_float32_cache_sanitizes_nan_and_infinity(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "frame.raw"
-            source = np.array([[20.0, np.nan], [np.inf, -np.inf]], dtype=np.float32)
-            saved, width, height = write_float32_cache(source, path)
-            self.assertEqual((width, height), (2, 2))
-            cached = np.fromfile(saved, dtype=np.float32).reshape((2, 2))
-            np.testing.assert_array_equal(cached, [[20.0, -9999.0], [-9999.0, -9999.0]])
-
-    def test_matching_image_excludes_temperature_nodata(self):
-        raw = np.array([[20.0, 21.0, 22.0], [23.0, -9999.0, 24.0]], dtype=np.float32)
-        image, mask, valid = matching_image_from_temperature(raw)
-        self.assertEqual(image.shape, raw.shape)
-        self.assertEqual(mask.shape, raw.shape)
-        self.assertFalse(bool(valid[1, 1]))
-        self.assertEqual(int(mask[1, 1]), 0)
-        self.assertEqual(int(mask[0, 0]), 255)
 
     def test_undistort_center_invariant(self):
         pts = np.array([[320.0, 256.0]], dtype=np.float64)

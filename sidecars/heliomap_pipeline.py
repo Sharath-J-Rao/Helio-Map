@@ -50,14 +50,8 @@ from scipy.spatial import cKDTree
 
 try:
     from .camera_profiles import normalize_model, PROFILES as CAMERA_PROFILES, nominal_fx_px
-    from .radiometric_decoder import (
-        inspect_file_metadata, decode_flir_jpeg, decode_tiff, write_float32_cache,
-    )
 except ImportError:  # direct Windows script execution
     from camera_profiles import normalize_model, PROFILES as CAMERA_PROFILES, nominal_fx_px
-    from radiometric_decoder import (
-        inspect_file_metadata, decode_flir_jpeg, decode_tiff, write_float32_cache,
-    )
 
 try:
     from .diagnostics_report import generate_quality_report, refresh_debug_bundle
@@ -126,17 +120,9 @@ def decoded_frame_path(row: dict, raw_paths: dict[str, Path]) -> Path:
         ) from exc
 
 
-def settings_hash(
-    emissivity: float, reflected_temp: float, humidity: float, distance: float,
-    sensor_vendor: str = "auto", tiff_unit: str = "auto",
-    tiff_scale: float = 1.0, tiff_offset: float = 0.0,
-) -> str:
-    payload = (
-        f"e={emissivity:.6f}|r={reflected_temp:.4f}|h={humidity:.4f}|d={distance:.4f}|"
-        f"vendor={sensor_vendor}|tiff_unit={tiff_unit}|tiff_scale={tiff_scale:.9g}|"
-        f"tiff_offset={tiff_offset:.9g}|fmt=float32-celsius"
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+def settings_hash(emissivity: float, reflected_temp: float, humidity: float, distance: float) -> str:
+    payload = f"e={emissivity:.4f}|r={reflected_temp:.2f}|h={humidity:.2f}|d={distance:.2f}|fmt=float32"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
 
 
 def apply_wallis_filter(
@@ -162,67 +148,77 @@ def apply_wallis_filter(
     return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 
-def matching_image_from_temperature(raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build a feature image without letting nodata sentinels contaminate contrast or keypoints."""
-    source = np.asarray(raw, dtype=np.float32)
-    valid = np.isfinite(source) & (source > -273.15) & (source != NODATA)
-    if not valid.any():
-        raise ValueError("Decoded thermal frame contains no valid temperature pixels.")
-    values = source[valid]
-    p2, p98 = np.percentile(values, [2, 98])
-    safe = np.where(valid, source, float(np.median(values))).astype(np.float32, copy=False)
-    stretched = np.clip((safe - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0)
-    image = apply_wallis_filter(stretched.astype(np.float32))
-    mask = valid.astype(np.uint8) * 255
-    return image, mask, valid
-
-
 def get_xmp_value(xmp: str, tag: str) -> str:
     m = re.search(rf'{tag}="([^"]+)"', xmp)
     return m.group(1) if m else ""
 
 
-def _read_one_xmp(
-    fp: Path,
-    sensor_vendor: str = "auto",
-    altitude_agl_fallback_m: float = 0.0,
-    fallback_yaw_deg: float = 0.0,
-    fallback_pitch_deg: float = -90.0,
-    fallback_roll_deg: float = 0.0,
-) -> tuple[dict | None, dict | None]:
-    """Compatibility name for the unified DJI/FLIR/TIFF metadata reader."""
+def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
     try:
-        row = inspect_file_metadata(
-            fp,
-            sensor_vendor=sensor_vendor,
-            altitude_agl_fallback_m=altitude_agl_fallback_m,
-            fallback_yaw_deg=fallback_yaw_deg,
-            fallback_pitch_deg=fallback_pitch_deg,
-            fallback_roll_deg=fallback_roll_deg,
-        )
-        return row, None
-    except Exception as exc:
-        return None, {
-            "file_name": fp.name,
-            "source_file": str(fp).replace("\\", "/"),
-            "reason": f"{type(exc).__name__}: {exc}",
-        }
+        with fp.open("rb") as stream:
+            head = stream.read(262144)
+    except OSError as exc:
+        return None, {"file_name": fp.name, "reason": f"read_error: {exc}"}
+    m = re.search(rb"<x:xmpmeta.*?</x:xmpmeta>", head, re.DOTALL)
+    if not m:
+        return None, {"file_name": fp.name, "reason": "missing_dji_xmp_metadata"}
+    xmp = m.group(0).decode("utf-8", errors="replace")
+    try:
+        lat = float(get_xmp_value(xmp, "drone-dji:GpsLatitude"))
+        lon = float(get_xmp_value(xmp, "drone-dji:GpsLongitude"))
+        rel_alt = float(get_xmp_value(xmp, "drone-dji:RelativeAltitude"))
+        gimbal_yaw = get_xmp_value(xmp, "drone-dji:GimbalYawDegree")
+        flight_yaw = get_xmp_value(xmp, "drone-dji:FlightYawDegree")
+        yaw = float(gimbal_yaw if gimbal_yaw else flight_yaw)
+        pitch = float(get_xmp_value(xmp, "drone-dji:GimbalPitchDegree") or -90.0)
+        roll = float(get_xmp_value(xmp, "drone-dji:GimbalRollDegree") or 0.0)
+    except ValueError:
+        return None, {"file_name": fp.name, "reason": "non_numeric_gps_or_attitude"}
+    if not all(math.isfinite(v) for v in (lat, lon, rel_alt, yaw, pitch, roll)):
+        return None, {"file_name": fp.name, "reason": "non_finite_gps_or_attitude"}
+    if not (-80.0 <= lat <= 84.0 and -180.0 <= lon <= 180.0):
+        return None, {"file_name": fp.name, "reason": f"out_of_utm_domain: {lat},{lon}"}
+    if rel_alt <= 1.0:
+        return None, {"file_name": fp.name, "reason": f"low_altitude={rel_alt:.2f}m"}
+    if pitch > -85.0:
+        return None, {"file_name": fp.name, "reason": f"oblique_pitch={pitch:.2f}deg, rel_alt={rel_alt:.2f}m"}
+    model_raw = (get_xmp_value(xmp, "tiff:Model") or get_xmp_value(xmp, "drone-dji:Model")
+                 or get_xmp_value(xmp, "exif:Model") or get_xmp_value(xmp, "Camera:Model"))
+    model = normalize_model(model_raw)
+    profile = CAMERA_PROFILES.get(model, {})
+    width_raw = (get_xmp_value(xmp, "tiff:ImageWidth") or get_xmp_value(xmp, "exif:PixelXDimension")
+                 or get_xmp_value(xmp, "drone-dji:ImageWidth"))
+    height_raw = (get_xmp_value(xmp, "tiff:ImageLength") or get_xmp_value(xmp, "exif:PixelYDimension")
+                  or get_xmp_value(xmp, "drone-dji:ImageHeight"))
+    try:
+        image_width = int(width_raw) if width_raw else int(profile.get("width") or 0)
+        image_height = int(height_raw) if height_raw else int(profile.get("height") or 0)
+    except (TypeError, ValueError):
+        image_width, image_height = int(profile.get("width") or 0), int(profile.get("height") or 0)
+    return {
+        "SourceFile": str(fp).replace("\\", "/"),
+        "FileName": fp.name,
+        "GPSLatitude": lat,
+        "GPSLongitude": lon,
+        "RelativeAltitude": rel_alt,
+        "GimbalYawDegree": yaw,
+        "FlightYawDegree": float(get_xmp_value(xmp, "drone-dji:FlightYawDegree") or yaw),
+        "GimbalPitchDegree": pitch,
+        "GimbalRollDegree": roll,
+        "Model": model,
+        "ModelRaw": model_raw or "unknown",
+        "ImageWidth": image_width,
+        "ImageHeight": image_height,
+    }, None
 
 
-def extract_metadata(
-    input_dir: Path, start: int, limit: int, workers: int,
-    sensor_vendor: str = "auto",
-    altitude_agl_fallback_m: float = 0.0,
-    fallback_yaw_deg: float = 0.0,
-    fallback_pitch_deg: float = -90.0,
-    fallback_roll_deg: float = 0.0,
-) -> tuple[list[dict], list[dict]]:
+def extract_metadata(input_dir: Path, start: int, limit: int, workers: int) -> tuple[list[dict], list[dict]]:
     files = sorted(
         p for p in input_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff") and (
-            p.suffix.lower() in (".tif", ".tiff") or
-            "_T." in p.name.upper() or "_T_" in p.name.upper() or
-            not any(s in p.name.upper() for s in ("_V.", "_W.", "_Z.", "_S."))
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg") and (
+            "_T." in p.name.upper() or "_T_" in p.name.upper() or not any(
+                s in p.name.upper() for s in ("_V.", "_W.", "_Z.", "_S.")
+            )
         )
     )
     if start > 0:
@@ -231,82 +227,42 @@ def extract_metadata(
         files = files[:limit]
     valid_rows, quarantine = [], []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = [
-            pool.submit(
-                _read_one_xmp, path, sensor_vendor, altitude_agl_fallback_m,
-                fallback_yaw_deg, fallback_pitch_deg, fallback_roll_deg,
-            )
-            for path in files
-        ]
-        for future in futures:
-            row, reason = future.result()
+        for row, q in pool.map(_read_one_xmp, files):
             if row is not None:
                 valid_rows.append(row)
-            elif reason is not None:
-                quarantine.append(reason)
+            elif q is not None:
+                quarantine.append(q)
     return valid_rows, quarantine
 
 
-def decode_frame(
+def decode_one(
     sdk_exe: Path | None,
-    row: dict,
+    src: Path,
     cache_dir: Path,
     set_hash: str,
     emissivity: float,
     reflected_temp: float,
     humidity: float,
     distance: float,
-    tiff_unit: str,
-    tiff_scale: float,
-    tiff_offset: float,
-) -> tuple[bool, Path, int, int, int, str | None]:
-    """Decode one image into the shared float32 Celsius cache."""
-    src = Path(row["SourceFile"])
-    vendor = str(row.get("SensorVendor", "DJI")).upper()
-    width, height = int(row.get("ImageWidth") or 0), int(row.get("ImageHeight") or 0)
+) -> tuple[bool, Path, int]:
     digest = file_sha256_short(src)
     dst = cache_dir / f"{digest}_{set_hash}.raw"
-
-    if width > 0 and height > 0 and dst.exists() and dst.stat().st_size == width * height * 4:
-        return True, dst, dst.stat().st_size, width, height, None
-
-    try:
-        if vendor == "DJI":
-            ok, decoded, nbytes = decode_one(
-                sdk_exe, src, cache_dir, set_hash,
-                emissivity, reflected_temp, humidity, distance,
-            )
-            if not ok:
-                return False, decoded, 0, width, height, "DJI Thermal SDK decode failed or SDK executable is missing."
-            if width <= 0 or height <= 0 or width * height * 4 != nbytes:
-                if nbytes == 640 * 512 * 4:
-                    width, height = 640, 512
-                elif nbytes == 1280 * 1024 * 4:
-                    width, height = 1280, 1024
-                else:
-                    return False, decoded, nbytes, width, height, f"DJI decoder returned unexpected float32 byte count: {nbytes}."
-            return True, decoded, nbytes, width, height, None
-
-        if vendor == "FLIR":
-            array = decode_flir_jpeg(
-                src, emissivity=emissivity, reflected_temp_c=reflected_temp,
-                humidity_pct=humidity, distance_m=distance,
-            )
-        elif vendor == "TIFF":
-            array = decode_tiff(
-                src, unit=tiff_unit, scale=tiff_scale, offset=tiff_offset,
-                emissivity=emissivity, reflected_temp_c=reflected_temp,
-                humidity_pct=humidity, distance_m=distance,
-            )
-        else:
-            return False, dst, 0, width, height, f"Unsupported sensor vendor: {vendor}"
-        if array.shape != (height, width):
-            height, width = int(array.shape[0]), int(array.shape[1])
-        decoded, width, height = write_float32_cache(array, dst)
-        return True, decoded, decoded.stat().st_size, width, height, None
-    except Exception as exc:
-        return False, dst, 0, width, height, f"{type(exc).__name__}: {exc}"
-
+    if dst.exists() and dst.stat().st_size in (640 * 512 * 4, 1280 * 1024 * 4):
+        return True, dst, dst.stat().st_size
+    if sdk_exe is None or not sdk_exe.exists():
+        return False, dst, 0
+    cmd = [
+        str(sdk_exe), "-s", str(src), "-a", "measure", "-o", str(dst),
+        "--measurefmt", "float32",
+        "--emissivity", f"{emissivity:.4f}",
+        "--reflection", f"{reflected_temp:.2f}",
+        "--humidity", f"{humidity:.2f}",
+        "--distance", f"{distance:.2f}",
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode == 0 and dst.exists() and dst.stat().st_size in (640 * 512 * 4, 1280 * 1024 * 4):
+        return True, dst, dst.stat().st_size
+    return False, dst, 0
 
 
 def build_pitch_roll_matrix(pitch_deg: float = -90.0, roll_deg: float = 0.0) -> np.ndarray:
@@ -620,15 +576,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--fx", type=float, default=758.33, help="Manual fallback focal length in pixels at 640-pixel thermal width")
     parser.add_argument("--fx-source", choices=("auto", "spec", "manual"), default="auto")
-    parser.add_argument("--camera-model", default="auto", help="Auto-detect model or enter an explicit model override")
-    parser.add_argument("--sensor-vendor", choices=("auto", "dji", "flir", "tiff"), default="auto")
-    parser.add_argument("--tiff-unit", choices=("auto", "celsius", "kelvin", "raw"), default="auto")
-    parser.add_argument("--tiff-scale", type=float, default=1.0, help="Explicit TIFF measurement scale; applies when unit is set manually")
-    parser.add_argument("--tiff-offset", type=float, default=0.0, help="Explicit TIFF measurement offset; output unit is °C")
-    parser.add_argument("--altitude-agl-fallback-m", type=float, default=0.0, help="Known fallback AGL for FLIR/TIFF sources without relative altitude metadata; 0 disables fallback")
-    parser.add_argument("--fallback-gimbal-yaw-deg", type=float, default=0.0)
-    parser.add_argument("--fallback-gimbal-pitch-deg", type=float, default=-90.0)
-    parser.add_argument("--fallback-gimbal-roll-deg", type=float, default=0.0)
+    parser.add_argument("--camera-model", default="auto", help="Use auto to detect the thermal camera from XMP; otherwise explicit override")
     parser.add_argument("--profiles-dir", default="files/calibration_profiles")
     parser.add_argument("--use-calibration-memory", action="store_true")
     parser.add_argument("--k1", type=float, default=-0.20)
@@ -668,37 +616,19 @@ def main() -> None:
     atexit.register(_restore_run_log)
     cache_dir = Path(args.cache_dir) if args.cache_dir else (files_dir / "cache" / "decoded_hashed")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    # Treat visible settings as operator inputs, not silently clipped constants.
-    if not math.isfinite(args.emissivity) or not 0.0 < args.emissivity <= 1.0:
-        raise SystemExit("Emissivity must be greater than 0 and at most 1.")
-    if not math.isfinite(args.humidity) or not 0.0 <= args.humidity <= 100.0:
-        raise SystemExit("Humidity must be between 0 and 100%.")
-    if not math.isfinite(args.distance) or args.distance <= 0:
-        raise SystemExit("Object distance must be a positive number of metres.")
-    if not all(math.isfinite(v) for v in (
-        args.reflected_temp, args.tiff_scale, args.tiff_offset,
-        args.altitude_agl_fallback_m, args.fallback_gimbal_yaw_deg,
-        args.fallback_gimbal_pitch_deg, args.fallback_gimbal_roll_deg,
-    )):
-        raise SystemExit("Temperature, TIFF calibration and pose settings must be finite numbers.")
-    if args.altitude_agl_fallback_m < 0:
-        raise SystemExit("Fallback AGL altitude cannot be negative.")
-    set_h = settings_hash(
-        args.emissivity, args.reflected_temp, args.humidity, args.distance,
-        args.sensor_vendor, args.tiff_unit, args.tiff_scale, args.tiff_offset,
-    )
+    # Validate/clamp radiometry parameters to DJI Thermal SDK v1.7 supported bounds
+    if args.distance > 25.0 or args.distance < 1.0:
+        print(f"[warn] DJI Thermal SDK --distance supports [1.0, 25.0] m; clamping {args.distance:.2f} -> {max(1.0, min(25.0, args.distance)):.2f}", flush=True)
+    args.distance = max(1.0, min(25.0, args.distance))
+    args.humidity = max(20.0, min(100.0, args.humidity))
+    args.emissivity = max(0.10, min(1.00, args.emissivity))
+    args.reflected_temp = max(-40.0, min(500.0, args.reflected_temp))
+    set_h = settings_hash(args.emissivity, args.reflected_temp, args.humidity, args.distance)
 
     # 1. Metadata scan
     t1 = time.time()
     print(f"[1/6] Scanning XMP metadata in {input_dir}…", flush=True)
-    rows, quar_entries = extract_metadata(
-        input_dir, args.start, args.limit, args.workers,
-        sensor_vendor=args.sensor_vendor,
-        altitude_agl_fallback_m=args.altitude_agl_fallback_m,
-        fallback_yaw_deg=args.fallback_gimbal_yaw_deg,
-        fallback_pitch_deg=args.fallback_gimbal_pitch_deg,
-        fallback_roll_deg=args.fallback_gimbal_roll_deg,
-    )
+    rows, quar_entries = extract_metadata(input_dir, args.start, args.limit, args.workers)
     timings["metadata_s"] = round(time.time() - t1, 2)
     if not rows:
         quar_path.write_text(json.dumps({"entries": quar_entries}, indent=2), encoding="utf-8")
@@ -710,52 +640,36 @@ def main() -> None:
     epsg = (32600 if mean_lat >= 0.0 else 32700) + zone
     print(f"      Valid nadir frames: {len(rows)} | Quarantined: {len(quar_entries)} | EPSG:{epsg} ({timings['metadata_s']}s)", flush=True)
 
-    # 2. Format-aware radiometric decode; every cache stores float32 Celsius.
+    # 2. Content-hashed SDK decode
     t2 = time.time()
-    required_vendors = sorted({str(row.get("SensorVendor", "UNKNOWN")).upper() for row in rows})
-    if len(required_vendors) > 1:
-        raise SystemExit(
-            f"Mixed sensor vendors/formats detected in one flight: {required_vendors}. "
-            "Split into separate datasets so each sensor uses its own calibration and optics."
-        )
-    needs_dji = "DJI" in required_vendors
-    sdk_exe = resolve_dji_irp() if needs_dji else None
-    print(
-        f"[2/6] Decoding {len(rows)} frames as {required_vendors[0]} "
-        f"(cache key={set_h}, DJI SDK={'found' if sdk_exe else ('not needed' if not needs_dji else 'MISSING')})…",
-        flush=True,
-    )
+    sdk_exe = resolve_dji_irp()
+    print(f"[2/6] Decoding/checking {len(rows)} frames (cache key={set_h}, SDK={'found' if sdk_exe else 'MISSING'})…", flush=True)
     kept_rows = []
     raw_paths: dict[str, Path] = {}
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futs = {
             pool.submit(
-                decode_frame, sdk_exe, row, cache_dir, set_h,
+                decode_one, sdk_exe, Path(r["SourceFile"]), cache_dir, set_h,
                 args.emissivity, args.reflected_temp, args.humidity, args.distance,
-                args.tiff_unit, args.tiff_scale, args.tiff_offset,
-            ): row
-            for row in rows
+            ): r
+            for r in rows
         }
         for fut in as_completed(futs):
-            row = futs[fut]
-            ok, dst, nbytes, dec_w, dec_h, error = fut.result()
+            r = futs[fut]
+            ok, dst, nbytes = fut.result()
             if ok:
-                row["ImageWidth"], row["ImageHeight"] = dec_w, dec_h
-                raw_paths[row["SourceFile"]] = dst
-                kept_rows.append(row)
+                r["ImageWidth"], r["ImageHeight"] = (1280, 1024) if nbytes == 1280 * 1024 * 4 else (640, 512)
+                raw_paths[r["SourceFile"]] = dst  # unique full-path cache key
+                kept_rows.append(r)
             else:
-                quar_entries.append({
-                    "file_name": row["FileName"],
-                    "reason": error or "radiometric_decode_failed",
-                })
-    kept_rows.sort(key=lambda row: row["FileName"])
+                quar_entries.append({"file_name": r["FileName"], "reason": "dji_sdk_decode_failed_or_missing"})
+    kept_rows.sort(key=lambda r: r["FileName"])
     quar_path.write_text(json.dumps({"entries": quar_entries}, indent=2), encoding="utf-8")
     rows = kept_rows
     n = len(rows)
     timings["decode_s"] = round(time.time() - t2, 2)
     if n == 0:
-        reasons = "; ".join(entry.get("reason", "unknown decode failure") for entry in quar_entries[-8:])
-        raise SystemExit(f"All thermal frames failed radiometric decoding. Last reasons: {reasons}")
+        raise SystemExit("All frames failed DJI SDK decode. Set DJI_IRP_EXE or add dji_irp to PATH.")
     print(f"      Ready: {n} frames ({timings['decode_s']}s)", flush=True)
 
     # Local ENU coordinates
@@ -773,28 +687,17 @@ def main() -> None:
     if len(frame_dimensions) != 1:
         raise SystemExit(f"Mixed thermal resolutions in one flight are not supported safely: {sorted(frame_dimensions)}. Split the flight by sensor/resolution.")
     fw, fh = next(iter(frame_dimensions))
-    normalized_models = sorted({normalize_model(row.get("Model")) for row in rows} - {"UNKNOWN"})
-    raw_models = sorted({
-        str(row.get("ModelRaw") or row.get("Model") or "").strip()
-        for row in rows
-        if str(row.get("ModelRaw") or row.get("Model") or "").strip().upper() not in ("UNKNOWN", "FLIR UNKNOWN")
-    })
-    camera_override_text = str(args.camera_model or "auto").strip()
-    camera_override = normalize_model(camera_override_text) if camera_override_text.lower() != "auto" else "UNKNOWN"
-    if camera_override_text.lower() != "auto":
-        camera_model = camera_override if camera_override != "UNKNOWN" else camera_override_text
+    detected_models = sorted({normalize_model(r.get("Model")) for r in rows})
+    detected_models = [m for m in detected_models if m != "UNKNOWN"]
+    camera_override = normalize_model(args.camera_model) if args.camera_model and args.camera_model.lower() != "auto" else "UNKNOWN"
+    if camera_override != "UNKNOWN":
+        camera_model = camera_override
         camera_model_source = "explicit GUI/CLI override"
-    elif len(normalized_models) == 1:
-        camera_model = normalized_models[0]
-        camera_model_source = "recognized image metadata"
-    elif len(normalized_models) > 1 or len(raw_models) > 1:
-        raise SystemExit(
-            f"Mixed camera models detected in one flight: {normalized_models or raw_models}. "
-            "Split by camera before processing."
-        )
-    elif raw_models:
-        camera_model = raw_models[0]
-        camera_model_source = "camera name in image metadata; manual optics calibration required"
+    elif len(detected_models) == 1:
+        camera_model = detected_models[0]
+        camera_model_source = "XMP majority (all known frames agree)"
+    elif len(detected_models) > 1:
+        raise SystemExit(f"Mixed camera models detected in one flight: {detected_models}. Split by camera or select an explicit override.")
     else:
         camera_model = "UNKNOWN"
         camera_model_source = "unknown; manual optics fallback required"
@@ -862,8 +765,10 @@ def main() -> None:
         raw_path = decoded_frame_path(r_, raw_paths)
         raw = (np.memmap(raw_path, dtype=np.float32, mode="r", shape=(fh, fw))
                if n > 450 else np.fromfile(raw_path, dtype=np.float32).reshape((fh, fw)))
-        u8, feature_mask, _ = matching_image_from_temperature(raw)
-        kps, des = cv2.SIFT_create(nfeatures=max(150, int(args.max_features))).detectAndCompute(u8, feature_mask)
+        p2, p98 = np.percentile(raw, [2, 98])
+        lin_f32 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
+        u8 = apply_wallis_filter(lin_f32, win=31, target_mean=127.0, target_std=50.0, c=0.85, b=0.75)
+        kps, des = cv2.SIFT_create(nfeatures=max(150, int(args.max_features))).detectAndCompute(u8, None)
         if kps:
             pts = np.array([k.pt for k in kps], dtype=np.float64)
             kn = undistort_norm(pts, cx, cy, fx, k1)
@@ -963,13 +868,6 @@ def main() -> None:
         ri, rj = get_raw_frame(i), get_raw_frame(j)
         ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
-        valid_ties = (np.isfinite(ti_vals) & np.isfinite(tj_vals) &
-                      (ti_vals > -273.15) & (tj_vals > -273.15) &
-                      (ti_vals != NODATA) & (tj_vals != NODATA))
-        if int(valid_ties.sum()) < 10:
-            return None
-        pi_in, pj_in = pi_in[valid_ties], pj_in[valid_ties]
-        ti_vals, tj_vals = ti_vals[valid_ties], tj_vals[valid_ties]
         tdiffs = np.abs(ti_vals - tj_vals)
         stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
         ti_s = ti_vals[::stride].astype(np.float64)
@@ -1012,10 +910,12 @@ def main() -> None:
                 uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
                 if ui_e is None:
                     r_tmp = get_raw_frame(i)
-                    ui_e, _, _ = matching_image_from_temperature(r_tmp)
+                    p2, p98 = np.percentile(r_tmp, [2, 98])
+                    ui_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 if uj_e is None:
                     r_tmp = get_raw_frame(j)
-                    uj_e, _, _ = matching_image_from_temperature(r_tmp)
+                    p2, p98 = np.percentile(r_tmp, [2, 98])
+                    uj_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 mk0, mk1 = match_pair_eloftr(sess, ui_e, uj_e, max_matches=128)
                 if len(mk0) < 12:
                     continue
@@ -1044,13 +944,6 @@ def main() -> None:
                 ri, rj = get_raw_frame(i), get_raw_frame(j)
                 ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
-                valid_ties = (np.isfinite(ti_vals) & np.isfinite(tj_vals) &
-                              (ti_vals > -273.15) & (tj_vals > -273.15) &
-                              (ti_vals != NODATA) & (tj_vals != NODATA))
-                if int(valid_ties.sum()) < 10:
-                    continue
-                pi_in, pj_in = pi_in[valid_ties], pj_in[valid_ties]
-                ti_vals, tj_vals = ti_vals[valid_ties], tj_vals[valid_ties]
                 stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
                 for p1, p2 in zip(pi_in[::stride], pj_in[::stride]):
                     tie_i_l.append(i)
@@ -1367,8 +1260,7 @@ def main() -> None:
         iu = np.clip(np.floor(u), 0, fw - 1).astype(np.int32)
         iv = np.clip(np.floor(v), 0, fh - 1).astype(np.int32)
         vals = raw[iv, iu]
-        valid_input = np.isfinite(raw) & (raw > -273.15) & (raw != NODATA)
-        pv = inside & valid_input[iv, iu] & np.isfinite(vals)
+        pv = inside & np.isfinite(vals)
         if cov is not None:
             sc = cov[y0_:y1_, x0_:x1_]
             sc[pv] = np.minimum(65535, sc[pv].astype(np.int32) + 1).astype(np.uint16)
@@ -1376,10 +1268,8 @@ def main() -> None:
         # Pure geometry-only nadir selection with aisle-aware edge-avoidance weighting:
         # nudges the strip seam smoothly into low-gradient ground aisles (never depends on
         # whether pixel temperature is hot or cold -> zero hotspot-suppression bias!)
-        valid_values = raw[valid_input]
-        edge_source = np.where(valid_input, raw, float(np.median(valid_values))).astype(np.float32, copy=False)
-        gx_e = cv2.Sobel(edge_source, cv2.CV_32F, 1, 0, ksize=3)
-        gy_e = cv2.Sobel(edge_source, cv2.CV_32F, 0, 1, ksize=3)
+        gx_e = cv2.Sobel(raw, cv2.CV_32F, 1, 0, ksize=3)
+        gy_e = cv2.Sobel(raw, cv2.CV_32F, 0, 1, ksize=3)
         edge_mag = np.hypot(gx_e, gy_e)
         e_norm = edge_mag[iv, iu] / max(float(np.percentile(edge_mag, 90)), 1.0)
         geom_d2 = (u - cx) ** 2 + (v - cy) ** 2
@@ -1554,9 +1444,6 @@ def main() -> None:
         "frames_ingested": n,
         "sensor_models": sorted({str(row.get("Model", "unknown")) for row in rows}),
         "camera_model_selected": camera_model,
-        "sensor_vendors": required_vendors,
-        "radiometric_temperature_unit": "°C (Float32)",
-        "radiometric_decoder": {"DJI": "DJI Thermal SDK", "FLIR": "Flyr", "TIFF": "Rasterio tagged units/scale/offset or FLIR Planck tags"}.get(required_vendors[0], "unknown"),
         "camera_model_source": camera_model_source,
         "camera_optics_source": fx_source,
         "learned_camera_profile": learned_profile,
@@ -1568,7 +1455,6 @@ def main() -> None:
                 "heliomap_pipeline.py": Path(__file__),
                 "geometry3d.py": Path(__file__).with_name("geometry3d.py"),
                 "diagnostics_report.py": Path(__file__).with_name("diagnostics_report.py"),
-                "radiometric_decoder.py": Path(__file__).with_name("radiometric_decoder.py"),
             }.items() if path.exists()
         },
         "run_input_context": {"input_dir": str(input_dir), "cache_dir": str(cache_dir),
@@ -1579,11 +1465,7 @@ def main() -> None:
                                 "surface_model": args.surface_model, "surface_max_ties": int(args.surface_max_ties),
                                 "surface_resolution_m": float(args.surface_resolution_m),
                                 "surface_support_radius_m": float(args.surface_support_radius_m),
-                                "debug_layers": bool(args.debug_layers),
-                                "sensor_vendor": args.sensor_vendor, "tiff_unit": args.tiff_unit,
-                                "tiff_scale": float(args.tiff_scale), "tiff_offset": float(args.tiff_offset),
-                                "altitude_agl_fallback_m": float(args.altitude_agl_fallback_m),
-                                "fallback_pose_deg": {"yaw": args.fallback_gimbal_yaw_deg, "pitch": args.fallback_gimbal_pitch_deg, "roll": args.fallback_gimbal_roll_deg}},
+                                "debug_layers": bool(args.debug_layers)},
         "frame_diagnostics_rows": len(report_frame_records),
         "tie_network_edges": len(report_tie_records),
         "frames_quarantined": len(quar_entries),

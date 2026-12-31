@@ -13,7 +13,7 @@ import math
 def estimate_sun_elevation_azimuth(lat_deg: float, lon_deg: float, day_of_year: int, utc_hour: float) -> tuple[float, float]:
     gamma = 2.0 * math.pi / 365.0 * (day_of_year - 1 + (utc_hour - 12.0) / 24.0)
     eqtime = 229.18 * (0.000075 + 0.001868 * math.cos(gamma) - 0.032077 * math.sin(gamma) - 0.014615 * math.cos(2 * gamma) - 0.040849 * math.sin(2 * gamma))
-    decl = 0.006918 - 0.399912 * math.cos(gamma) + 0.070257 * math.sin(gamma) - 0.006758 * math.cos(2 * gamma) + 0.000907 * math.sin(2 * gamma)
+    decl = 0.006918 - 0.399912 * math.cos(gamma) + 0.070257 * math.sin(gamma) - 0.006758 * math.cos(2 * gamma) + 0.000907 * math.sin(2 * gamma) - 0.002697 * math.cos(3 * gamma) + 0.00148 * math.sin(3 * gamma)
     tst = (utc_hour * 60.0 + eqtime + 4.0 * lon_deg) % 1440.0
     ha = math.radians(tst / 4.0 - 180.0)
     lat = math.radians(lat_deg)
@@ -51,7 +51,7 @@ def main() -> None:
     sa = math.radians(az)
     sx, sy, sz = math.cos(se) * math.sin(sa), math.cos(se) * math.cos(sa), math.sin(se)
     r_dot_s = max(-1.0, min(1.0, rx * sx + ry * sy + rz * sz))
-    glare_prob = max(0.0, min(1.0, (r_dot_s - 0.90) / 0.10))
+    glare_prob = 0.0 if elev <= 0.0 else max(0.0, min(1.0, (r_dot_s - 0.90) / 0.10))
 
     print(json.dumps({
         "sun_elevation_deg": round(elev, 2),

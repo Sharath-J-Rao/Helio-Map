@@ -188,6 +188,9 @@ pub fn project_pixel_to_ground_distorted(
     }
 
     let t = (ground_z - pose.elevation_m) / du;
+    if t <= 0.0 || !t.is_finite() {
+        return Err(OrthoError::RayMiss);
+    }
     Ok((pose.easting + t * de, pose.northing + t * dn, ground_z))
 }
 
