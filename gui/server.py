@@ -28,8 +28,123 @@ OUTPUTS_DIR = FILES_DIR / "outputs"
 INPUTS_DIR = FILES_DIR / "inputs"
 QUAR_FILE = FILES_DIR / "quarantine" / "quarantined_frames.json"
 CACHE_DIR = FILES_DIR / "cache"
+SETTINGS_FILE = FILES_DIR / "settings.json"
 HELIOMAP_EXE = ROOT / "target" / "release" / "heliomap.exe"
 PIPELINE_PY = ROOT / "sidecars" / "heliomap_pipeline.py"
+PARITY_PY = ROOT / "scripts" / "run_sensor_parity.py"
+REFLECTION_PY = ROOT / "sidecars" / "reflection_sidecar.py"
+
+DEFAULT_SETTINGS = {
+    "emissivity": 0.95,
+    "reflected_temp_c": 25.0,
+    "humidity_pct": 50.0,
+    "distance_m": 25.0,
+    "correct_offsets": False,
+    "fx_nominal": 758.33,
+    "k1": -0.20,
+    "gps_gate_m": 2.2,
+    "workers": 8,
+    "seam_blend_px": 5,
+    "gsd_default": 0.10,
+    "dji_irp_exe": "",
+    "models_dir": "files/models",
+    "parity_samples_dir": "files/parity_samples",
+    "allowed_origins": "",
+    "webhook_url": "",
+    "default_run_mode": "production",
+}
+
+API_CATALOG = [
+    ("GET", "/api/v1/heliorise/health", "Service version, engine readiness, sensor count, active job flag"),
+    ("GET", "/api/v1/heliorise/runs", "List completed runs with COG/mask/manifest artifact URLs"),
+    ("GET", "/api/v1/heliorise/runs/<run_id>/artifacts/<file>", "Stream GeoTIFF COG, mask, JSON manifest, or PNG preview"),
+    ("POST", "/api/v1/heliorise/jobs", "Start orthomosaic pipeline using saved settings + overrides"),
+    ("POST", "/api/v1/heliorise/jobs/cancel", "Request cancellation of the active job"),
+    ("GET", "/api/v1/heliorise/jobs/current", "Poll active/last job status, stage, progress, and log"),
+    ("GET", "/api/v1/settings", "Read persistent plug-and-play settings + live backend probes"),
+    ("POST", "/api/v1/settings", "Validate and persist settings to files/settings.json"),
+    ("GET", "/api/v1/apis", "Self-describing catalog of all exposed Helio Map APIs"),
+    ("POST", "/api/v1/tools/parity", "Run DJI/FLIR sensor parity harness on files/parity_samples/"),
+    ("POST", "/api/v1/tools/benchmark", "Run Rust 512x512 tiled renderer determinism & throughput bench"),
+    ("POST", "/api/v1/tools/reflection", "Run geometry-only solar glare probability check"),
+    ("POST", "/api/upload", "Upload R-JPEG frames into an isolated files/inputs/flight_*/ folder"),
+]
+
+
+def _load_settings() -> dict:
+    s = dict(DEFAULT_SETTINGS)
+    if SETTINGS_FILE.exists():
+        try:
+            saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                for k, v in saved.items():
+                    if k in s:
+                        s[k] = v
+        except Exception:
+            pass
+    return s
+
+
+def _save_settings(incoming: dict) -> dict:
+    s = _load_settings()
+    for k in DEFAULT_SETTINGS:
+        if k in incoming:
+            s[k] = incoming[k]
+    s["emissivity"] = max(0.10, min(1.00, float(s["emissivity"])))
+    s["reflected_temp_c"] = max(-40.0, min(500.0, float(s["reflected_temp_c"])))
+    s["humidity_pct"] = max(20.0, min(100.0, float(s["humidity_pct"])))
+    s["distance_m"] = max(1.0, min(25.0, float(s["distance_m"])))
+    s["correct_offsets"] = bool(s["correct_offsets"])
+    s["fx_nominal"] = max(100.0, min(5000.0, float(s["fx_nominal"])))
+    s["k1"] = max(-1.0, min(1.0, float(s["k1"])))
+    s["gps_gate_m"] = max(0.3, min(20.0, float(s["gps_gate_m"])))
+    s["workers"] = max(1, min(32, int(s["workers"])))
+    s["seam_blend_px"] = max(0, min(32, int(s["seam_blend_px"])))
+    s["gsd_default"] = max(0.02, min(1.0, float(s["gsd_default"])))
+    s["dji_irp_exe"] = str(s["dji_irp_exe"]).strip()
+    s["allowed_origins"] = str(s["allowed_origins"]).strip()
+    s["webhook_url"] = str(s["webhook_url"]).strip()
+    s["default_run_mode"] = str(s["default_run_mode"]).strip().lower()
+    if s["default_run_mode"] not in ("production", "preview", "experimental"):
+        s["default_run_mode"] = "production"
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
+    _refresh_allowed_origins(s)
+    return s
+
+
+def _refresh_allowed_origins(settings: dict) -> None:
+    global ALLOWED_ORIGINS
+    extras = [
+        o.strip().rstrip("/").lower()
+        for o in (
+            os.environ.get("HELIOMAP_ALLOWED_ORIGINS", "") + "," + str(settings.get("allowed_origins", ""))
+        ).split(",")
+        if o.strip()
+    ]
+    ALLOWED_ORIGINS = {"http://127.0.0.1:8765", "http://localhost:8765", *extras}
+
+
+def _probe_capabilities(settings: dict) -> dict:
+    sdk_cfg = str(settings.get("dji_irp_exe") or "").strip() or os.environ.get("DJI_IRP_EXE", "").strip()
+    sdk_path = sdk_cfg or shutil.which("dji_irp") or shutil.which("dji_irp.exe") or ""
+    sdk_ready = bool(sdk_path and Path(sdk_path).exists())
+    gdal_ready = bool(shutil.which("gdal_translate") and shutil.which("gdalinfo"))
+    try:
+        import importlib.util
+        rio_ready = importlib.util.find_spec("rio_cogeo") is not None
+    except Exception:
+        rio_ready = False
+    models_p = ROOT / str(settings.get("models_dir", "files/models"))
+    models_found = len(list(models_p.glob("*.onnx"))) if models_p.exists() else 0
+    return {
+        "engine_ready": HELIOMAP_EXE.exists() and PIPELINE_PY.exists(),
+        "dji_sdk_ready": sdk_ready,
+        "dji_sdk_path": sdk_path if sdk_ready else "",
+        "gdal_ready": gdal_ready,
+        "rio_cogeo_ready": rio_ready,
+        "onnx_models_found": models_found,
+    }
 
 _extra_origins = [
     o.strip().rstrip("/").lower()
@@ -298,6 +413,7 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
             _append_log(f"No frames found in dataset '{dataset_id}'. Upload frames to files/inputs/ first.", "Failed", 0)
             return
 
+        s = _load_settings()
         lim_tag = f"{limit}" if limit > 0 else "all"
         run_id = f"{ds['id']}_{lim_tag}_{int(round(gsd * 100)):02d}cm"
         cmd = [
@@ -306,7 +422,20 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
             "--run-id", run_id,
             "--gsd", str(gsd),
             "--limit", str(max(0, limit)),
+            "--fx", str(s["fx_nominal"]),
+            f"--k1={s['k1']}",
+            "--gps-gate-m", str(s["gps_gate_m"]),
+            "--emissivity", str(s["emissivity"]),
+            "--reflected-temp", str(s["reflected_temp_c"]),
+            "--humidity", str(s["humidity_pct"]),
+            "--distance", str(s["distance_m"]),
+            "--seam-blend-px", str(s["seam_blend_px"]),
+            "--workers", str(s["workers"]),
         ]
+        if s.get("correct_offsets"):
+            cmd.append("--correct-offsets")
+        if s.get("dji_irp_exe"):
+            os.environ["DJI_IRP_EXE"] = str(s["dji_irp_exe"])
 
         _append_log(f"Starting unified pipeline -> run_id={run_id}", "Ingesting metadata", 5)
         rc = _run_subprocess_stream(cmd, str(ROOT))
@@ -452,6 +581,25 @@ class Handler(BaseHTTPRequestHandler):
         if not self._check_token(parsed):
             return
 
+        if path == "/api/v1/settings":
+            s = _load_settings()
+            return self._send_json({
+                "settings": s,
+                "capabilities": _probe_capabilities(s),
+                "session_token": API_TOKEN,
+            })
+
+        if path == "/api/v1/apis":
+            return self._send_json({
+                "base_url": "http://127.0.0.1:8765",
+                "auth_header": "X-HelioMap-Token",
+                "query_token_param": "token",
+                "endpoints": [
+                    {"method": m, "path": p, "description": d, "auth_required": True}
+                    for m, p, d in API_CATALOG
+                ],
+            })
+
         if path == "/api/v1/heliorise/health":
             with STATE_LOCK:
                 running = JOB_STATE["running"]
@@ -543,6 +691,53 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if not self._check_token(parsed):
             return
+        if parsed.path == "/api/v1/settings":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            try:
+                saved = _save_settings(body)
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            return self._send_json({"settings": saved, "capabilities": _probe_capabilities(saved)})
+
+        if parsed.path == "/api/v1/tools/parity":
+            s = _load_settings()
+            env = os.environ.copy()
+            if s.get("dji_irp_exe"):
+                env["DJI_IRP_EXE"] = str(s["dji_irp_exe"])
+            res = subprocess.run([sys.executable, str(PARITY_PY)], capture_output=True, text=True, cwd=str(ROOT), env=env)
+            try:
+                return self._send_json({"ok": res.returncode == 0, "report": json.loads(res.stdout)})
+            except Exception:
+                return self._send_json({"ok": False, "stdout": res.stdout, "stderr": res.stderr}, 500)
+
+        if parsed.path == "/api/v1/tools/benchmark":
+            if not HELIOMAP_EXE.exists():
+                return self._send_json({"ok": False, "error": "heliomap.exe not built"}, 404)
+            res = subprocess.run(
+                [str(HELIOMAP_EXE), "--workspace-root", str(ROOT), "--mode", "test", "--run-id", "latest"],
+                capture_output=True, text=True, cwd=str(ROOT),
+            )
+            return self._send_json({"ok": res.returncode == 0, "output": (res.stdout + res.stderr).strip()})
+
+        if parsed.path == "/api/v1/tools/reflection":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            cmd = [
+                sys.executable, str(REFLECTION_PY),
+                "--lat", str(float(body.get("lat", 21.22))),
+                "--lon", str(float(body.get("lon", -102.06))),
+                "--day-of-year", str(int(body.get("day_of_year", 172))),
+                "--utc-hour", str(float(body.get("utc_hour", 18.0))),
+                "--panel-tilt-deg", str(float(body.get("panel_tilt_deg", 15.0))),
+                "--panel-azimuth-deg", str(float(body.get("panel_azimuth_deg", 180.0))),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT))
+            try:
+                return self._send_json({"ok": res.returncode == 0, "report": json.loads(res.stdout)})
+            except Exception:
+                return self._send_json({"ok": False, "stdout": res.stdout, "stderr": res.stderr}, 500)
+
         if parsed.path in ("/api/cancel", "/api/v1/heliorise/jobs/cancel"):
             with STATE_LOCK:
                 CANCEL_REQUESTED = True
@@ -588,8 +783,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    for sub in ("inputs", "outputs", "cache", "quarantine", "logs", "runtime", "models"):
+    for sub in ("inputs", "outputs", "cache", "quarantine", "logs", "runtime", "models", "parity_samples"):
         (FILES_DIR / sub).mkdir(parents=True, exist_ok=True)
+    _refresh_allowed_origins(_load_settings())
     port = 8765
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"Helio Map GUI running at http://127.0.0.1:{port}/", flush=True)

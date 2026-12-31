@@ -402,4 +402,133 @@ dropzone.addEventListener("drop", (e) => {
   uploadFiles(e.dataTransfer.files);
 });
 
+// --- Plug-and-Play Settings & API Catalog ---
+const settingsMsg = document.getElementById("settings-msg");
+const toolOut = document.getElementById("tool-output");
+
+for (const btn of document.querySelectorAll("[data-stab]")) {
+  btn.addEventListener("click", () => {
+    const target = btn.dataset.stab;
+    for (const b of document.querySelectorAll("[data-stab]")) b.classList.toggle("active", b === btn);
+    for (const p of document.querySelectorAll(".settings-pane")) p.hidden = p.id !== `stab-${target}`;
+  });
+}
+
+async function loadSettingsAndApis() {
+  const [sRes, aRes] = await Promise.all([
+    fetch("/api/v1/settings", { headers: authHeaders() }),
+    fetch("/api/v1/apis", { headers: authHeaders() }),
+  ]);
+  if (sRes.ok) {
+    const { settings: s, capabilities: c, session_token } = await sRes.json();
+    document.getElementById("set-emissivity").value = s.emissivity;
+    document.getElementById("set-reflected").value = s.reflected_temp_c;
+    document.getElementById("set-humidity").value = s.humidity_pct;
+    document.getElementById("set-distance").value = s.distance_m;
+    document.getElementById("set-fx").value = s.fx_nominal;
+    document.getElementById("set-k1").value = s.k1;
+    document.getElementById("set-gps-gate").value = s.gps_gate_m;
+    document.getElementById("set-workers").value = s.workers;
+    document.getElementById("set-seam-px").value = s.seam_blend_px;
+    document.getElementById("set-gsd").value = s.gsd_default;
+    document.getElementById("set-dji-sdk").value = s.dji_irp_exe || "";
+    document.getElementById("set-correct-offsets").checked = !!s.correct_offsets;
+    document.getElementById("set-origins").value = s.allowed_origins || "";
+    document.getElementById("set-webhook").value = s.webhook_url || "";
+    document.getElementById("set-token").value = session_token || API_TOKEN;
+
+    const pills = document.getElementById("cap-pills");
+    pills.innerHTML = "";
+    const items = [
+      ["Rust Engine", c.engine_ready],
+      ["DJI SDK", c.dji_sdk_ready],
+      ["GDAL", c.gdal_ready],
+      ["rio-cogeo", c.rio_cogeo_ready],
+      [`ONNX Models: ${c.onnx_models_found}`, c.onnx_models_found > 0],
+    ];
+    for (const [label, ok] of items) {
+      const span = document.createElement("span");
+      span.className = `cap-pill ${ok ? "ok" : "miss"}`;
+      span.textContent = `${ok ? "●" : "○"} ${label}`;
+      pills.appendChild(span);
+    }
+  }
+  if (aRes.ok) {
+    const { endpoints } = await aRes.json();
+    const tb = document.getElementById("apis-tbody");
+    tb.innerHTML = "";
+    for (const ep of endpoints) {
+      const tr = document.createElement("tr");
+      for (const val of [ep.method, ep.path, ep.description]) {
+        const td = document.createElement("td");
+        td.textContent = val;
+        if (val === ep.path) td.className = "mono";
+        tr.appendChild(td);
+      }
+      tb.appendChild(tr);
+    }
+  }
+}
+
+document.getElementById("open-settings-btn").addEventListener("click", () => {
+  settingsMsg.textContent = "";
+  loadSettingsAndApis();
+});
+
+document.getElementById("save-settings-btn").addEventListener("click", async () => {
+  const payload = {
+    emissivity: parseFloat(document.getElementById("set-emissivity").value),
+    reflected_temp_c: parseFloat(document.getElementById("set-reflected").value),
+    humidity_pct: parseFloat(document.getElementById("set-humidity").value),
+    distance_m: parseFloat(document.getElementById("set-distance").value),
+    fx_nominal: parseFloat(document.getElementById("set-fx").value),
+    k1: parseFloat(document.getElementById("set-k1").value),
+    gps_gate_m: parseFloat(document.getElementById("set-gps-gate").value),
+    workers: parseInt(document.getElementById("set-workers").value, 10),
+    seam_blend_px: parseInt(document.getElementById("set-seam-px").value, 10),
+    gsd_default: parseFloat(document.getElementById("set-gsd").value),
+    dji_irp_exe: document.getElementById("set-dji-sdk").value.trim(),
+    correct_offsets: document.getElementById("set-correct-offsets").checked,
+    allowed_origins: document.getElementById("set-origins").value.trim(),
+    webhook_url: document.getElementById("set-webhook").value.trim(),
+  };
+  const res = await fetch("/api/v1/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(payload),
+  });
+  if (res.ok) {
+    settingsMsg.textContent = "Settings saved to files/settings.json.";
+    loadSettingsAndApis();
+  } else {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    settingsMsg.textContent = `Save failed: ${err.error}`;
+  }
+});
+
+document.getElementById("copy-token-btn").addEventListener("click", async () => {
+  const v = document.getElementById("set-token").value;
+  try {
+    await navigator.clipboard.writeText(v);
+    settingsMsg.textContent = "Session token copied.";
+  } catch {
+    settingsMsg.textContent = "Select and copy the token manually.";
+  }
+});
+
+async function runTool(url, body = {}) {
+  toolOut.textContent = "Running…";
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  toolOut.textContent = JSON.stringify(data, null, 2);
+}
+
+document.getElementById("tool-parity-btn").addEventListener("click", () => runTool("/api/v1/tools/parity"));
+document.getElementById("tool-bench-btn").addEventListener("click", () => runTool("/api/v1/tools/benchmark"));
+document.getElementById("tool-reflect-btn").addEventListener("click", () => runTool("/api/v1/tools/reflection"));
+
 fetchState();
