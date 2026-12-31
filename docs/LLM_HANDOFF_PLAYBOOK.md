@@ -1,6 +1,6 @@
 # Helio Map - LLM Handoff Playbook
 
-Version: 1.1  
+Version: 1.2  
 Project: Sharath-J-Rao/Helio-Map  
 Policy date: 2026-12-31  
 Platform target: Windows first. Do not reintroduce macOS runners or support assumptions unless explicitly requested.
@@ -11,16 +11,25 @@ Helio Map processes radiometric thermal drone frames into georeferenced thermal 
 
 Every AI agent inheriting this repository must read, in order:
 1. README.md.
-2. docs/ENGINEERING_CHANGELOG.md (append-only decision history).
-3. This playbook.
-4. docs/PIPELINE_GEOMETRY_REFERENCE.md.
-5. docs/FAILURE_TRIAGE_AND_EVIDENCE.md.
-6. The current main versions of every file the task will affect.
-7. The latest run's run_manifest.json, diagnostics.json, llm_handoff.txt, and pipeline.log before diagnosing a run-specific problem.
+2. docs/PRODUCTION_ROADMAP.md (product direction, configuration architecture and release gates).
+3. docs/ENGINEERING_CHANGELOG.md (append-only decision history).
+4. This playbook.
+5. docs/PIPELINE_GEOMETRY_REFERENCE.md.
+6. docs/FAILURE_TRIAGE_AND_EVIDENCE.md.
+7. The current main versions of every file the task will affect.
+8. The latest run's run_manifest.json, diagnostics.json, llm_handoff.txt, and pipeline.log before diagnosing a run-specific problem.
 
 Never rely on a prior chat summary as a substitute for the repository, run artifacts, or source data. Verify the current branch, commit SHA, CI state, actual files, and the latest engineering log.
 
-## 2. Source-of-truth hierarchy
+## 2. Dataset independence and configuration policy
+
+Read `docs/PRODUCTION_ROADMAP.md` before planning product or architecture changes. M17 is one benchmark dataset, not the product template. Never turn M17's model, resolution, focal length, distortion, altitude, GSD, CRS, emissivity, reflected temperature, flight geometry, worker count or frame limit into an application-wide default merely because it appears in a previous run.
+
+Keep global defaults, camera profiles, project settings and immutable run snapshots separate. Reuse a learned calibration only for a matching camera/sensor/resolution identity and only after the explicit quality/approval gates pass. Prefer real metadata, then approved exact-match calibration, then published manufacturer specifications, then visible editable fallback. Unknown values must remain visibly unknown until explicitly resolved.
+
+Use a diversified validation matrix: M17 plus independent DJI flights, FLIR radiometric JPEG, calibrated TIFF, and flights with different altitude/orientation/terrain where available. A dataset can be used as a performance baseline without becoming the configuration source for other datasets.
+
+## 3. Source-of-truth hierarchy
 
 When evidence conflicts, use this order:
 1. Current code and the current committed engineering log.
@@ -31,7 +40,7 @@ When evidence conflicts, use this order:
 
 A green test suite does not prove the M17 geometry is correct. A low bundle-adjustment residual is a relative consistency metric, not absolute survey accuracy. A temperature agreement between overlapping frames is not reference-target radiometric accuracy.
 
-## 3. Git and release policy - consolidate to main
+## 4. Git and release policy - consolidate to main
 
 **Default rule: push finished implementation directly to main.** Do not create multiple pull requests for pieces of one task. Consolidate related fixes, diagnostics, documentation, tests, and GUI wiring into one coherent change set.
 
@@ -47,7 +56,7 @@ Before editing, inspect recent main commits and open PRs. Consolidate any relate
 
 Every implementation change must be logged with: date/time (timezone), commit SHA, file/path, what changed, why it changed, where it is used, expected effect, trade-offs, tests/checks run, checks deliberately deferred, and known limitations. Log removals and reversions with the same detail. Never silently delete a feature, output, setting, or compatibility behavior.
 
-## 4. Implementation priorities
+## 5. Implementation priorities
 
 Prioritize in this order:
 1. Data integrity: no dropped valid frame, tie, raster pixel, corner coverage, or temperature sample without an explicit recorded reason.
@@ -59,7 +68,7 @@ Prioritize in this order:
 
 Do not add heavyweight dense reconstruction, large models, GPU requirements, or new runtime dependencies unless measurements show that their quality benefit justifies their resource cost. Prefer the existing NumPy/OpenCV/SciPy/Rasterio/PyProj stack.
 
-## 5. Radiometric input contract
+## 6. Radiometric input contract
 
 The supported source families are DJI radiometric JPEG, FLIR radiometric JPEG, and single-band radiometric TIFF. DJI uses the locally installed DJI Thermal SDK; FLIR JPEG uses Flyr; TIFF uses tagged Celsius/Kelvin/scale/offset or embedded FLIR Planck calibration. TIFF mask/nodata values must remain invalid through feature extraction, tie-temperature checks and measured rendering. Never infer Celsius from arbitrary digital counts or colour palettes.
 
@@ -67,7 +76,7 @@ The Windows launcher can install the DJI SDK under `files/runtime/dji_thermal_sd
 
 Use real metadata when present. When GPS, AGL, yaw, pitch or roll is missing, show the missing-field warning and require explicit fallback values. Reject mixed camera models or image dimensions in one flight; never silently assume M3T.
 
-## 6. Runtime and memory contract
+## 7. Runtime and memory contract
 
 - Large flights must not be loaded fully into RAM.
 - Any cache introduced for large runs must have a hard, documented bound and report hit/miss/eviction or open-file metrics.
@@ -77,7 +86,7 @@ Use real metadata when present. When GPS, AGL, yaw, pitch or roll is missing, sh
 - Stage durations and major dimensions must be recorded so optimization is based on measurements.
 - Never claim zero overhead. State measured cost and benchmark dataset/hardware; otherwise mark runtime impact as unmeasured.
 
-## 7. Tests and evaluations policy
+## 8. Tests and evaluations policy
 
 Do not interrupt implementation with broad test/evaluation suites after every small edit. Implement the complete coherent batch first. Run only checks needed immediately to catch syntax errors, changed-function regressions, data-loss risks, or runtime failures while implementing.
 
@@ -89,7 +98,7 @@ At the end of the implementation batch, run the relevant Windows regression chec
 
 Do not run unrelated benchmarks, comprehensive accuracy evaluations, or full real-data studies unless they are needed to resolve a demonstrated regression or the user explicitly asks. Record deferred evaluations clearly. Do not delay delivery for cosmetic or unrelated test work.
 
-## 8. Accuracy and claims policy
+## 9. Accuracy and claims policy
 
 Always separate:
 - Implemented: code exists and is committed.
@@ -101,7 +110,7 @@ Always separate:
 
 Do not turn one status into another. Do not say "fixed alignment" solely because the process completed or residual statistics improved. State what was measured, how it was measured, the dataset, and the remaining limitations.
 
-## 9. Required handoff when finishing a task
+## 10. Required handoff when finishing a task
 
 Provide:
 - Main branch commit SHA and link.
@@ -112,7 +121,7 @@ Provide:
 - Real-data validation status and any missing source files.
 - Known limitations and next actionable step.
 
-## 10. Never do these things
+## 11. Never do these things
 
 - Do not claim a push, merge, ZIP upload, test, or benchmark that did not happen.
 - Do not claim a report certifies accuracy when independent references are absent.
@@ -121,7 +130,7 @@ Provide:
 - Do not modify original thermal source frames or include them in diagnostic bundles by default.
 - Do not make a report, PDF, or test suite a reason to hold back a requested release once the core implementation is correctly delivered; mark non-blocking evaluations as deferred.
 
-## 11. Change log schema
+## 12. Change log schema
 
 Append one entry per logical change to docs/ENGINEERING_CHANGELOG.md:
 - UTC timestamp and local timezone.
