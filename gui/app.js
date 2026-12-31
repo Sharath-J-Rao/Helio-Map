@@ -703,6 +703,7 @@ async function loadSettingsAndApis() {
     document.getElementById("set-seam-px").value = s.seam_blend_px;
     document.getElementById("set-gsd").value = s.gsd_default;
     document.getElementById("set-dji-sdk").value = s.dji_irp_exe || "";
+    document.getElementById("set-dji-sdk-auto-install").checked = s.dji_sdk_auto_install !== false;
     document.getElementById("set-correct-offsets").checked = !!s.correct_offsets;
     document.getElementById("set-dev-mode").checked = !!s.developer_mode;
     document.getElementById("dev-controls-section").hidden = !s.developer_mode;
@@ -897,7 +898,7 @@ document.getElementById("cal-approve-btn").addEventListener("click", async () =>
   const res = await fetch("/api/v1/calibration/approve", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify({ run_id: runId, camera_model: document.getElementById("set-camera-model").value.trim() || "M3T" }),
+    body: JSON.stringify({ run_id: runId, camera_model: document.getElementById("set-camera-model").value.trim() || "auto" }),
   });
   const data = await res.json().catch(() => ({}));
   out.textContent = JSON.stringify(data, null, 2);
@@ -916,6 +917,7 @@ document.getElementById("save-settings-btn").addEventListener("click", async () 
     seam_blend_px: parseInt(document.getElementById("set-seam-px").value, 10),
     gsd_default: parseFloat(document.getElementById("set-gsd").value),
     dji_irp_exe: document.getElementById("set-dji-sdk").value.trim(),
+    dji_sdk_auto_install: document.getElementById("set-dji-sdk-auto-install").checked,
     correct_offsets: document.getElementById("set-correct-offsets").checked,
     developer_mode: document.getElementById("set-dev-mode").checked,
     cross_strip_gate_m: parseFloat(document.getElementById("set-cross-gate").value),
