@@ -547,10 +547,10 @@ function fileRelativePath(file) {
 async function uploadFiles(fileList) {
   const chosen = Array.from(fileList || []);
   if (!chosen.length) return;
-  const allowed = chosen.filter((file) => /\.jpe?g$/i.test(file.name));
+  const allowed = chosen.filter((file) => /\.(?:jpe?g|tiff?)$/i.test(file.name));
   const ignored = chosen.length - allowed.length;
   if (!allowed.length) {
-    uploadStatus.textContent = "No supported images selected. Choose DJI R-JPEG/JPEG thermal files.";
+    uploadStatus.textContent = "No supported images selected. Choose DJI/FLIR radiometric JPG/JPEG or TIFF files.";
     uploadProgress.hidden = false;
     return;
   }
@@ -708,6 +708,11 @@ async function loadSettingsAndApis() {
     document.getElementById("set-matcher").value = s.matcher || "sift";
     document.getElementById("set-camera-model").value = s.camera_model || "auto";
     document.getElementById("set-fx-source").value = s.fx_source || "auto";
+    document.getElementById("set-sensor-vendor").value = s.sensor_vendor || "auto";
+    document.getElementById("set-tiff-unit").value = s.tiff_unit || "auto";
+    document.getElementById("set-tiff-scale").value = s.tiff_scale ?? 1.0;
+    document.getElementById("set-tiff-offset").value = s.tiff_offset ?? 0.0;
+    document.getElementById("set-altitude-fallback").value = s.altitude_agl_fallback_m ?? 0.0;
     document.getElementById("set-surface-model").value = s.surface_model || "sparse-3d";
     document.getElementById("set-surface-resolution").value = s.surface_resolution_m ?? 2.0;
     document.getElementById("set-surface-support").value = s.surface_support_radius_m ?? 4.0;
@@ -723,6 +728,8 @@ async function loadSettingsAndApis() {
     document.getElementById("set-origins").value = s.allowed_origins || "";
     document.getElementById("set-webhook").value = s.webhook_url || "";
     document.getElementById("set-token").value = session_token || API_TOKEN;
+    const sdkStatus = document.getElementById("sdk-status");
+    sdkStatus.textContent = c.dji_sdk_ready ? `DJI Thermal SDK ready: ${c.dji_sdk_path}` : "DJI Thermal SDK not detected. Use Install / Repair or set the executable path.";
 
     const pills = document.getElementById("cap-pills");
     pills.innerHTML = "";
@@ -769,7 +776,7 @@ document.getElementById("set-dev-mode").addEventListener("change", (e) => {
 for (const btn of document.querySelectorAll("[data-open-dir]")) {
   btn.addEventListener("click", async () => {
     const key = btn.dataset.openDir;
-    const res = await fetch("/api/v1/tools/open-folder", {
+    const res = await fetch(withToken("/api/v1/tools/open-folder"), {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ key }),
@@ -778,6 +785,59 @@ for (const btn of document.querySelectorAll("[data-open-dir]")) {
     settingsMsg.textContent = res.ok ? `Opened: ${data.opened}` : `Open failed: ${data.error || res.status}`;
   });
 }
+
+for (const btn of document.querySelectorAll("[data-browse-dir]")) {
+  btn.addEventListener("click", async () => {
+    const key = btn.dataset.browseDir;
+    const res = await fetch(withToken("/api/v1/tools/browse-folder"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify({ key }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.path) {
+      const fieldId = { input_dir: "set-dir-input", output_dir: "set-dir-output",
+        cache_dir: "set-dir-cache", profiles_dir: "set-dir-profiles",
+        models_dir: "set-dir-models", parity_samples_dir: "set-dir-parity" }[key];
+      if (fieldId) document.getElementById(fieldId).value = data.path;
+      settingsMsg.textContent = `Selected: ${data.path}`;
+    } else if (!res.ok) settingsMsg.textContent = `Browse failed: ${data.error || res.status}`;
+  });
+}
+
+document.getElementById("browse-sdk-btn").addEventListener("click", async () => {
+  const res = await fetch(withToken("/api/v1/tools/browse-file"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ key: "dji_irp_exe" }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.ok && data.path) document.getElementById("set-dji-sdk").value = data.path;
+  else if (!res.ok) settingsMsg.textContent = `SDK browse failed: ${data.error || res.status}`;
+});
+
+document.getElementById("install-sdk-btn").addEventListener("click", async () => {
+  const status = document.getElementById("sdk-status");
+  const button = document.getElementById("install-sdk-btn");
+  button.disabled = true;
+  status.textContent = "Checking DJI's official download centre and installing the SDK...";
+  try {
+    const res = await fetch(withToken("/api/v1/sdk/install"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify({ force: false }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || res.status);
+    if (data.path) document.getElementById("set-dji-sdk").value = data.path;
+    status.textContent = data.message || "DJI Thermal SDK is ready.";
+    await loadSettingsAndApis();
+  } catch (error) {
+    status.textContent = `SDK setup failed: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 async function loadCalibration(applySuggested = false) {
   const runId = runSelect.value || "";
@@ -855,8 +915,13 @@ document.getElementById("save-settings-btn").addEventListener("click", async () 
     max_features: parseInt(document.getElementById("set-max-features").value, 10),
     ties_per_pair: parseInt(document.getElementById("set-ties-per-pair").value, 10),
     matcher: document.getElementById("set-matcher").value,
-    camera_model: document.getElementById("set-camera-model").value || "auto",
+    camera_model: document.getElementById("set-camera-model").value.trim() || "auto",
     fx_source: document.getElementById("set-fx-source").value || "auto",
+    sensor_vendor: document.getElementById("set-sensor-vendor").value || "auto",
+    tiff_unit: document.getElementById("set-tiff-unit").value || "auto",
+    tiff_scale: parseFloat(document.getElementById("set-tiff-scale").value),
+    tiff_offset: parseFloat(document.getElementById("set-tiff-offset").value),
+    altitude_agl_fallback_m: parseFloat(document.getElementById("set-altitude-fallback").value),
     surface_model: document.getElementById("set-surface-model").value || "sparse-3d",
     surface_resolution_m: parseFloat(document.getElementById("set-surface-resolution").value),
     surface_support_radius_m: parseFloat(document.getElementById("set-surface-support").value),
