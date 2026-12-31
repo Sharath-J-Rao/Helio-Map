@@ -10,7 +10,7 @@ pub struct FramePose {
     pub easting: f64,
     pub northing: f64,
     pub elevation_m: f64,
-    /// Yaw clockwise from North (degrees), pitch from nadir (-90 = straight down), roll (degrees).
+    /// Yaw clockwise from North (deg), pitch from nadir (-90 = straight down), roll (deg).
     pub yaw_deg: f64,
     pub pitch_deg: f64,
     pub roll_deg: f64,
@@ -45,28 +45,100 @@ impl FootprintBbox {
 }
 
 /// Rotates a camera-frame ray `(x_right, y_down, z_forward)` into ENU `(east, north, up)`.
-/// At nadir (`yaw=0, pitch=-90, roll=0`), image right points East, image down points South, optical axis points Down.
-fn rotate_cam_to_enu(rx: f64, ry: f64, rz: f64, pose: &FramePose) -> (f64, f64, f64) {
+/// Exact single convention shared by footprints, solver, and renderer.
+pub fn rotate_cam_to_enu(rx: f64, ry: f64, rz: f64, pose: &FramePose) -> (f64, f64, f64) {
     let pitch_from_nadir = (pose.pitch_deg + 90.0).to_radians();
     let roll = pose.roll_deg.to_radians();
     let yaw = pose.yaw_deg.to_radians();
 
-    // Base nadir mapping: cam_x (right) -> +E, cam_y (down) -> -N, cam_z (optical) -> -U
     let (e0, n0, u0) = (rx, -ry, -rz);
-
-    // Roll about North axis
     let (cr, sr) = (roll.cos(), roll.sin());
     let (e1, n1, u1) = (e0 * cr + u0 * sr, n0, -e0 * sr + u0 * cr);
-
-    // Pitch about East axis
     let (cp, sp) = (pitch_from_nadir.cos(), pitch_from_nadir.sin());
     let (e2, n2, u2) = (e1, n1 * cp - u1 * sp, n1 * sp + u1 * cp);
-
-    // Yaw clockwise about Up axis
     let (cy, sy) = (yaw.cos(), yaw.sin());
-    let e = e2 * cy + n2 * sy;
-    let n = -e2 * sy + n2 * cy;
-    (e, n, u2)
+    (e2 * cy + n2 * sy, -e2 * sy + n2 * cy, u2)
+}
+
+/// Exact inverse rotation ENU -> camera frame `(x_right, y_down, z_forward)`.
+pub fn rotate_enu_to_cam(de: f64, dn: f64, du: f64, pose: &FramePose) -> (f64, f64, f64) {
+    let yaw = pose.yaw_deg.to_radians();
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let e2 = de * cy - dn * sy;
+    let n2 = de * sy + dn * cy;
+    let u2 = du;
+
+    let pitch_from_nadir = (pose.pitch_deg + 90.0).to_radians();
+    let (cp, sp) = (pitch_from_nadir.cos(), pitch_from_nadir.sin());
+    let e1 = e2;
+    let n1 = n2 * cp + u2 * sp;
+    let u1 = -n2 * sp + u2 * cp;
+
+    let roll = pose.roll_deg.to_radians();
+    let (cr, sr) = (roll.cos(), roll.sin());
+    let e0 = e1 * cr - u1 * sr;
+    let n0 = n1;
+    let u0 = e1 * sr + u1 * cr;
+    (e0, -n0, -u0)
+}
+
+/// Undistorts normalized image coordinates `(xd, yd)` with radial `k1`.
+pub fn undistort_normalized(xd: f64, yd: f64, k1: f64) -> (f64, f64) {
+    if k1 == 0.0 {
+        return (xd, yd);
+    }
+    let (mut xu, mut yu) = (xd, yd);
+    for _ in 0..5 {
+        let r2 = xu * xu + yu * yu;
+        let f = 1.0 + k1 * r2;
+        if f.abs() < 1e-4 {
+            break;
+        }
+        xu = xd / f;
+        yu = yd / f;
+    }
+    (xu, yu)
+}
+
+/// Projects a 3D world point `(e, n, z)` back to distorted pixel coordinates `(u, v)`.
+/// Guards against radial distortion fold-back outside the calibrated field (`1 + 3*k1*r^2 <= 0`).
+pub fn project_ground_to_pixel(
+    e: f64,
+    n: f64,
+    z: f64,
+    intrinsics: &PinholeIntrinsics,
+    pose: &FramePose,
+    k1: f64,
+) -> Option<PixelCoord> {
+    let (rx, ry, rz) = rotate_enu_to_cam(
+        e - pose.easting,
+        n - pose.northing,
+        z - pose.elevation_m,
+        pose,
+    );
+    if rz <= 1e-3 {
+        return None;
+    }
+    let xu = rx / rz;
+    let yu = ry / rz;
+    let r2 = xu * xu + yu * yu;
+    // Reject points outside monotonic radial field so they cannot fold back into image.
+    if k1 < 0.0 && (1.0 + 3.0 * k1 * r2) <= 0.0 {
+        return None;
+    }
+    let f = 1.0 + k1 * r2;
+    let u = intrinsics.cx + xu * f * intrinsics.fx;
+    let v = intrinsics.cy + yu * f * intrinsics.fy;
+    if !u.is_finite()
+        || !v.is_finite()
+        || u < 0.0
+        || v < 0.0
+        || u >= f64::from(intrinsics.width)
+        || v >= f64::from(intrinsics.height)
+    {
+        return None;
+    }
+    Some(PixelCoord { u, v })
 }
 
 /// Projects a pixel ray onto an [`ElevationSource`] using fixed-point elevation iteration.
@@ -76,11 +148,21 @@ pub fn project_pixel_to_ground(
     pose: &FramePose,
     elevation: &dyn ElevationSource,
 ) -> Result<(f64, f64, f64), OrthoError> {
-    let rx = (pixel.u - intrinsics.cx) / intrinsics.fx;
-    let ry = (pixel.v - intrinsics.cy) / intrinsics.fy;
-    let rz = 1.0;
+    project_pixel_to_ground_distorted(pixel, intrinsics, pose, elevation, 0.0)
+}
 
-    let (de, dn, du) = rotate_cam_to_enu(rx, ry, rz, pose);
+/// Projects a distorted pixel ray (`k1`) onto an [`ElevationSource`].
+pub fn project_pixel_to_ground_distorted(
+    pixel: PixelCoord,
+    intrinsics: &PinholeIntrinsics,
+    pose: &FramePose,
+    elevation: &dyn ElevationSource,
+    k1: f64,
+) -> Result<(f64, f64, f64), OrthoError> {
+    let xd = (pixel.u - intrinsics.cx) / intrinsics.fx;
+    let yd = (pixel.v - intrinsics.cy) / intrinsics.fy;
+    let (rx, ry) = undistort_normalized(xd, yd, k1);
+    let (de, dn, du) = rotate_cam_to_enu(rx, ry, 1.0, pose);
     if du >= -1e-6 {
         return Err(OrthoError::RayMiss);
     }
@@ -127,7 +209,6 @@ pub fn compute_footprint_bbox(
     let mut min_n = f64::INFINITY;
     let mut max_e = f64::NEG_INFINITY;
     let mut max_n = f64::NEG_INFINITY;
-
     for c in corners {
         let (e, n, _) = project_pixel_to_ground(c, intrinsics, pose, elevation)?;
         min_e = min_e.min(e);

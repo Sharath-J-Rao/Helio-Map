@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ortho-core",
     "crates/sensor-io",
+    "crates/ort-matcher",
     "crates/cli",
 ]
 

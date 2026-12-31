@@ -63,12 +63,18 @@ fn sample_transfer_no_unconditional_max_hold() {
             value: Celsius(85.0),
             radial_dist_px: 10.0,
             contaminated: true,
+            contamination_class: ortho_core::ContaminationClass::SolarGlare,
+            reflection_probability: 0.9,
+            score: None,
         },
         CandidateObservation {
             image_id: ImageId(1),
             value: Celsius(42.5),
             radial_dist_px: 25.0,
             contaminated: false,
+            contamination_class: ortho_core::ContaminationClass::Clean,
+            reflection_probability: 0.0,
+            score: None,
         },
     ];
     let sel = select_observation(&candidates).expect("clean observation");

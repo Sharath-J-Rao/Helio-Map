@@ -170,12 +170,18 @@ fn run_synthetic_vertical_slice(
                     value: Celsius(val),
                     radial_dist_px: (x as f32 - 24.0).abs(),
                     contaminated: false,
+                    contamination_class: ortho_core::ContaminationClass::Clean,
+                    reflection_probability: 0.0,
+                    score: None,
                 },
                 CandidateObservation {
                     image_id: ImageId(1),
                     value: Celsius(val - 0.1),
                     radial_dist_px: (x as f32 - 40.0).abs(),
                     contaminated: false,
+                    contamination_class: ortho_core::ContaminationClass::Clean,
+                    reflection_probability: 0.0,
+                    score: None,
                 },
             ];
             if let Some(sel) = select_observation(&candidates) {

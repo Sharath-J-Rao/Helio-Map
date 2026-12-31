@@ -215,6 +215,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ort-matcher"
+version = "0.1.0"
+dependencies = [
+ "ortho-core",
+ "serde",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "ortho-core"
 version = "0.1.0"
 dependencies = [
