@@ -198,10 +198,9 @@ def decode_one(
     return False, dst, 0
 
 
-def build_r_c2w(yaw_deg: float, pitch_deg: float = -90.0, roll_deg: float = 0.0) -> np.ndarray:
-    rad = math.radians(yaw_deg)
-    cy, sy = math.cos(rad), math.sin(rad)
-    r_nadir = np.array([[cy, -sy, 0.0], [-sy, -cy, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+def build_pitch_roll_matrix(pitch_deg: float = -90.0, roll_deg: float = 0.0) -> np.ndarray:
+    """Exact `diag(1,-1,-1) @ Ry(roll) @ Rx(pitch+90)` prefix shared by BA and renderer."""
+    nadir_flip = np.diag([1.0, -1.0, -1.0])
     dp = math.radians(pitch_deg + 90.0)
     dr = math.radians(roll_deg)
     if abs(dp) > 1e-4 or abs(dr) > 1e-4:
@@ -209,8 +208,31 @@ def build_r_c2w(yaw_deg: float, pitch_deg: float = -90.0, roll_deg: float = 0.0)
         cr, sr = math.cos(dr), math.sin(dr)
         rx = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float64)
         ry = np.array([[cr, 0.0, sr], [0.0, 1.0, 0.0], [-sr, 0.0, cr]], dtype=np.float64)
-        return r_nadir @ ry @ rx
-    return r_nadir
+        return nadir_flip @ ry @ rx
+    return nadir_flip
+
+
+def build_r_c2w(yaw_deg: float, pitch_deg: float = -90.0, roll_deg: float = 0.0) -> np.ndarray:
+    rad = math.radians(yaw_deg)
+    cy, sy = math.cos(rad), math.sin(rad)
+    rz = np.array([[cy, sy, 0.0], [-sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ build_pitch_roll_matrix(pitch_deg, roll_deg)
+
+
+def resolve_eloftr_model() -> Path | None:
+    p = ROOT_DIR / "files" / "models" / "eloftr.onnx"
+    return p if p.exists() else None
+
+
+def match_pair_eloftr(sess, img_i_u8: np.ndarray, img_j_u8: np.ndarray, max_matches: int = 128):
+    """Run eLoFTR ONNX on a Wallis-filtered grayscale pair (returns pixel coords ui, uj)."""
+    im0 = (img_i_u8.astype(np.float32) / 255.0)[None, None, :, :]
+    im1 = (img_j_u8.astype(np.float32) / 255.0)[None, None, :, :]
+    mk0, mk1, mconf = sess.run(None, {"image0": im0, "image1": im1})
+    if len(mconf) == 0:
+        return np.zeros((0, 2), dtype=np.float64), np.zeros((0, 2), dtype=np.float64)
+    order = np.argsort(mconf)[::-1][:max_matches]
+    return mk0[order].astype(np.float64), mk1[order].astype(np.float64)
 
 
 def undistort_norm(pts_uv: np.ndarray, cx: float, cy: float, fx: float, k1: float) -> np.ndarray:
@@ -338,6 +360,7 @@ def main() -> None:
     parser.add_argument("--humidity", type=float, default=50.0)
     parser.add_argument("--distance", type=float, default=25.0)
     parser.add_argument("--seam-blend-px", type=int, default=5)
+    parser.add_argument("--matcher", choices=("hybrid", "sift", "eloftr"), default="hybrid", help="Feature matcher: hybrid runs fast Wallis-SIFT + eLoFTR ONNX fallback on weak/disconnected frames")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--correct-offsets", action="store_true", help="Solve zero-mean per-frame thermal offsets and save separate corrected COG")
     parser.add_argument("--debug-layers", action="store_true", help="Also emit continuous/mask/coverage/source_index layers")
@@ -451,19 +474,21 @@ def main() -> None:
         else:
             pts = np.zeros((0, 2), dtype=np.float64)
             kn = np.zeros((0, 2), dtype=np.float64)
-        return idx_, (raw if n <= 450 else None), pts, kn, des
+        return idx_, (raw if n <= 450 else None), (u8 if n <= 450 else None), pts, kn, des
 
     kps_px = [None] * n
     kps_norm = [None] * n
     descs = [None] * n
     raw_cache_mem: list[np.ndarray | None] = [None] * n if n <= 450 else []
+    wallis_cache_mem: list[np.ndarray | None] = [None] * n if n <= 450 else []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        for idx_, raw_opt, pts, kn, des in pool.map(_extract_one, enumerate(rows)):
+        for idx_, raw_opt, u8_opt, pts, kn, des in pool.map(_extract_one, enumerate(rows)):
             kps_px[idx_] = pts
             kps_norm[idx_] = kn
             descs[idx_] = des
             if n <= 450:
                 raw_cache_mem[idx_] = raw_opt
+                wallis_cache_mem[idx_] = u8_opt
 
     coords_en = np.column_stack([le, ln])
     max_fp = float(max(math.hypot((cx / fx) * a, (cy / fx) * a) for a in alt))
@@ -554,6 +579,73 @@ def main() -> None:
             deg[i] += 1
             deg[j] += 1
 
+    eloftr_fallback_pairs = 0
+    matched_set = set(edge_pairs)
+    eloftr_model = resolve_eloftr_model()
+    weak_pairs = []
+    if args.matcher == "eloftr" and eloftr_model is not None:
+        weak_pairs = [p for p in cand_pairs if p not in matched_set]
+    elif args.matcher == "hybrid" and eloftr_model is not None:
+        weak_pairs = [p for p in cand_pairs if p not in matched_set and (deg[p[0]] <= 1 or deg[p[1]] <= 1)]
+    if weak_pairs:
+        try:
+            import onnxruntime as ort
+            sess = ort.InferenceSession(str(eloftr_model), providers=["CPUExecutionProvider"])
+            for i, j in weak_pairs[:24]:
+                ui_e = wallis_cache_mem[i] if wallis_cache_mem else None
+                uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
+                if ui_e is None:
+                    r_tmp = np.fromfile(raw_paths[rows[i]["FileName"]], dtype=np.float32).reshape((fh, fw))
+                    p2, p98 = np.percentile(r_tmp, [2, 98])
+                    ui_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
+                if uj_e is None:
+                    r_tmp = np.fromfile(raw_paths[rows[j]["FileName"]], dtype=np.float32).reshape((fh, fw))
+                    p2, p98 = np.percentile(r_tmp, [2, 98])
+                    uj_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
+                mk0, mk1 = match_pair_eloftr(sess, ui_e, uj_e, max_matches=128)
+                if len(mk0) < 12:
+                    continue
+                pi = undistort_norm(mk0, cx, cy, fx, k1)
+                pj = undistort_norm(mk1, cx, cy, fx, k1)
+                wi_e, wi_n = _proj_norm_world(i, pi)
+                wj_e, wj_n = _proj_norm_world(j, pj)
+                gate = np.hypot(wi_e - wj_e, wi_n - wj_n) <= args.gps_gate_m
+                if int(gate.sum()) < 10:
+                    continue
+                pi, pj, ui_in, uj_in = pi[gate], pj[gate], mk0[gate], mk1[gate]
+                M, inl = cv2.estimateAffinePartial2D(
+                    pi.astype(np.float32), pj.astype(np.float32),
+                    method=cv2.RANSAC, ransacReprojThreshold=0.015,
+                )
+                if M is None or inl is None or int(inl.sum()) < 10:
+                    continue
+                mask = inl.ravel() == 1
+                pi_in, pj_in, ui_in, uj_in = pi[mask], pj[mask], ui_in[mask], uj_in[mask]
+                wi_e, wi_n = _proj_norm_world(i, pi_in)
+                wj_e, wj_n = _proj_norm_world(j, pj_in)
+                de_m, dn_m = float(np.median(wi_e - wj_e)), float(np.median(wi_n - wj_n))
+                mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
+                if detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n) or mad > 0.30:
+                    continue
+                ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[rows[i]["FileName"]], dtype=np.float32).reshape((fh, fw))
+                rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(raw_paths[rows[j]["FileName"]], dtype=np.float32).reshape((fh, fw))
+                ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
+                tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
+                stride = max(1, len(pi_in) // 16)
+                for p1, p2 in zip(pi_in[::stride], pj_in[::stride]):
+                    tie_i_l.append(i)
+                    tie_j_l.append(j)
+                    tie_pi_l.append(p1)
+                    tie_pj_l.append(p2)
+                tdiff_l.append(np.abs(ti_vals - tj_vals))
+                tsigned_l.append(ti_vals[::stride].astype(np.float64) - tj_vals[::stride].astype(np.float64))
+                edge_pairs.append((i, j))
+                deg[i] += 1
+                deg[j] += 1
+                eloftr_fallback_pairs += 1
+        except Exception as exc:
+            print(f"      [warn] eLoFTR fallback skipped: {exc}", flush=True)
+
     num_comps = count_connected_components(n, edge_pairs)
     tie_i = np.array(tie_i_l, dtype=np.int32)
     tie_j = np.array(tie_j_l, dtype=np.int32)
@@ -563,7 +655,7 @@ def main() -> None:
     all_tsigned = np.concatenate(tsigned_l) if tsigned_l else np.array([0.0], dtype=np.float64)
     timings["matching_s"] = round(time.time() - t3, 2)
     print(
-        f"      Matched {len(tie_i)} ties across {len(edge_pairs)} pairs ({num_comps} comp) in {timings['matching_s']}s\n"
+        f"      Matched {len(tie_i)} ties across {len(edge_pairs)} pairs ({num_comps} comp, eLoFTR fallback={eloftr_fallback_pairs}) in {timings['matching_s']}s\n"
         f"      Tie temp diff: med={np.median(all_tdiff):.2f}°C, p90={np.percentile(all_tdiff, 90):.2f}°C, max={all_tdiff.max():.2f}°C",
         flush=True,
     )
@@ -583,30 +675,17 @@ def main() -> None:
     seq_curr = seq_prev + 1
     w_yaw_smooth = 4.0
 
-    # Precompute base roll/pitch camera-frame-to-nadir rotation once per frame (vectorizes BA 40x!)
-    dp_rad = np.radians(pitch + 90.0)
-    dr_rad = np.radians(roll)
-    cp_arr, sp_arr = np.cos(dp_rad), np.sin(dp_rad)
-    cr_arr, sr_arr = np.cos(dr_rad), np.sin(dr_rad)
+    m_pr = np.array([build_pitch_roll_matrix(pitch[i], roll[i]) for i in range(n)], dtype=np.float64)
 
     def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray):
         def proj(params, idx, pts):
             """Vectorized exact match to `build_r_c2w(yaw, pitch, roll)` used by the renderer."""
             s_g = params[3 * n]
             rx, ry = pts[:, 0], pts[:, 1]
-            # Base nadir: cam (rx, ry, 1) -> (rx, -ry, -1)
-            e0, n0, u0 = rx, -ry, -1.0
-            cr, sr = cr_arr[idx], sr_arr[idx]
-            cp, sp = cp_arr[idx], sp_arr[idx]
-            # Roll about North axis
-            e1 = e0 * cr + u0 * sr
-            n1 = n0
-            u1 = -e0 * sr + u0 * cr
-            # Pitch about East axis
-            e2 = e1
-            n2 = n1 * cp - u1 * sp
-            u2 = n1 * sp + u1 * cp
-            # Yaw about Up axis (matching build_r_c2w)
+            m = m_pr[idx]
+            e2 = m[:, 0, 0] * rx + m[:, 0, 1] * ry + m[:, 0, 2]
+            n2 = m[:, 1, 0] * rx + m[:, 1, 1] * ry + m[:, 1, 2]
+            u2 = m[:, 2, 0] * rx + m[:, 2, 1] * ry + m[:, 2, 2]
             yaw_i = params[3 * idx + 2]
             cy, sy = np.cos(yaw_i), np.sin(yaw_i)
             de = cy * e2 + sy * n2
@@ -935,6 +1014,8 @@ def main() -> None:
         "mode": "Production",
         "resampling_measured": "Nearest",
         "feature_enhancement": "Wallis filter (win=31, target_mean=127, target_std=50)",
+        "matcher": args.matcher,
+        "eloftr_fallback_pairs": eloftr_fallback_pairs,
         "solver": "3-DOF per frame (e, n, yaw) + 1 shared global scale",
         "radiometry": {
             "emissivity": args.emissivity,

@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "sidecars"))
 
 from heliomap_pipeline import (
     apply_wallis_filter,
+    build_pitch_roll_matrix,
     build_r_c2w,
     detect_periodic_shift_risk,
     settings_hash,
@@ -51,6 +52,20 @@ class TestPipelineHelpers(unittest.TestCase):
         de = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 1.5])
         dn = np.zeros(10)
         self.assertTrue(detect_periodic_shift_risk(de, dn))
+
+    def test_ba_projection_matches_renderer_all_angles(self):
+        for yaw, pitch, roll in [(0.0, -90.0, 0.0), (30.0, -87.0, 2.5), (145.0, -86.0, -3.0), (-110.0, -82.0, 5.2)]:
+            r = build_r_c2w(yaw, pitch, roll)
+            rx, ry = 0.35, -0.25
+            d_render = r @ np.array([rx, ry, 1.0])
+            p_render = d_render[:2] * (-50.0 / d_render[2])
+            m = build_pitch_roll_matrix(pitch, roll)
+            e2, n2, u2 = m @ np.array([rx, ry, 1.0])
+            yr = np.radians(yaw)
+            cy, sy = np.cos(yr), np.sin(yr)
+            de, dn = cy * e2 + sy * n2, -sy * e2 + cy * n2
+            p_ba = np.array([de, dn]) * (-50.0 / u2)
+            np.testing.assert_allclose(p_ba, p_render, atol=1e-12)
 
 
 if __name__ == "__main__":
