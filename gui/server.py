@@ -7,6 +7,7 @@ and full wiring to the unified v17.3 pipeline (`sidecars/heliomap_pipeline.py`).
 
 import datetime
 import json
+import math
 import mimetypes
 import os
 import re
@@ -95,6 +96,9 @@ API_CATALOG = [
     ("POST", "/api/v1/calibration/approve", "Approve a run to update its learned camera profile via EMA"),
     ("POST", "/api/v1/calibration/suggest", "Run closed-loop adaptive tuner on a run (optionally auto-apply)"),
     ("POST", "/api/v1/tools/open-folder", "Open a configured folder in the OS file explorer"),
+    ("POST", "/api/v1/tools/browse-folder", "Choose a configured folder with a native OS dialog"),
+    ("POST", "/api/v1/tools/browse-file", "Choose a DJI SDK executable with a native OS dialog"),
+    ("POST", "/api/v1/sdk/install", "Install or repair the DJI Thermal SDK under files/runtime"),
     ("GET", "/api/v1/apis", "Self-describing catalog of all exposed Helio Map APIs"),
     ("POST", "/api/v1/tools/parity", "Run DJI/FLIR sensor parity harness on files/parity_samples/"),
     ("POST", "/api/v1/tools/benchmark", "Run Rust 512x512 tiled renderer determinism & throughput bench"),
@@ -902,6 +906,76 @@ class Handler(BaseHTTPRequestHandler):
             if apply_now and res["suggested_settings"]:
                 res["applied_settings"] = _save_settings(res["suggested_settings"])
             return self._send_json({"ok": True, **res})
+
+        if parsed.path in ("/api/v1/tools/browse-folder", "/api/v1/tools/browse-file"):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            key = str(body.get("key", "")).strip()
+            settings = _load_settings()
+            if parsed.path.endswith("browse-folder"):
+                allowed = ("input_dir", "output_dir", "cache_dir", "profiles_dir", "models_dir", "parity_samples_dir")
+                if key not in allowed:
+                    return self._send_json({"ok": False, "error": f"Unknown folder key: {key}"}, 400)
+            elif key != "dji_irp_exe":
+                return self._send_json({"ok": False, "error": f"Unknown file key: {key}"}, 400)
+            try:
+                import tkinter as tk
+                from tkinter import filedialog
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+                try:
+                    if parsed.path.endswith("browse-folder"):
+                        current = Path(settings[key])
+                        initial = current if current.is_absolute() else ROOT / current
+                        selected = filedialog.askdirectory(
+                            title=f"Select {key.replace('_', ' ')}",
+                            initialdir=str(initial if initial.exists() else ROOT),
+                            mustexist=False,
+                        )
+                    else:
+                        selected = filedialog.askopenfilename(
+                            title="Select DJI Thermal SDK executable",
+                            initialdir=str(Path(settings.get("dji_irp_exe") or ROOT).parent),
+                            filetypes=[("DJI Thermal SDK", "dji_irp.exe"), ("Executable", "*.exe")],
+                        )
+                finally:
+                    root.destroy()
+                if not selected:
+                    return self._send_json({"ok": True, "cancelled": True})
+                target = str(Path(selected).expanduser().resolve())
+                if key == "dji_irp_exe":
+                    settings["dji_irp_exe"] = target
+                    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+                    os.environ["DJI_IRP_EXE"] = target
+                else:
+                    settings[key] = target
+                    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+                return self._send_json({"ok": True, "path": target})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": f"Native browse dialog failed: {type(exc).__name__}: {exc}"}, 500)
+
+        if parsed.path == "/api/v1/sdk/install":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            settings = _load_settings()
+            try:
+                sys.path.insert(0, str(ROOT / "scripts"))
+                from dji_sdk_manager import ensure_dji_sdk
+                sdk_exe, message = ensure_dji_sdk(
+                    ROOT,
+                    override=str(settings.get("dji_irp_exe") or ""),
+                    force=bool(body.get("force", False)),
+                )
+                if sdk_exe is None:
+                    return self._send_json({"ok": False, "message": message}, 501)
+                settings["dji_irp_exe"] = str(sdk_exe)
+                settings["dji_sdk_auto_install"] = True
+                SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+                os.environ["DJI_IRP_EXE"] = str(sdk_exe)
+                return self._send_json({"ok": True, "path": str(sdk_exe), "message": message})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
 
         if parsed.path == "/api/v1/tools/open-folder":
             length = int(self.headers.get("Content-Length", "0"))
