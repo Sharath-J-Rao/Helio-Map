@@ -690,7 +690,7 @@ def write_failure_bundle(run_dir: Path, run_id: str, return_code: int, log_path:
         "NEXT ACTION: identify the failed stage and likely cause from exact log evidence; propose one targeted fix and only required runtime/regression checks.",
         "Do not claim dataset, geospatial, or radiometric accuracy from a failed run.",
     ]
-    (run_dir / "llm_handoff.txt").write_text("\\n".join(handoff_lines) + "\\n", encoding="utf-8")
+    (run_dir / "llm_handoff.txt").write_text("\n".join(handoff_lines) + "\n", encoding="utf-8")
     diag_root = _update_worst_runs_index(run_dir, {
         "run_id": run_id, "status": "failed", "triage_score": triage_score,
         "created_utc": failure["created_utc"], "commit_sha": None,
