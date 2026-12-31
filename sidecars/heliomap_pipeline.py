@@ -147,7 +147,7 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
 
 def extract_metadata(input_dir: Path, start: int, limit: int, workers: int) -> tuple[list[dict], list[dict]]:
     files = sorted(
-        p for p in input_dir.iterdir()
+        p for p in input_dir.rglob("*")
         if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg") and (
             "_T." in p.name.upper() or "_T_" in p.name.upper() or not any(
                 s in p.name.upper() for s in ("_V.", "_W.", "_Z.", "_S.")
@@ -331,6 +331,7 @@ def main() -> None:
     parser.add_argument("--distance", type=float, default=25.0)
     parser.add_argument("--seam-blend-px", type=int, default=5)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--correct-offsets", action="store_true", help="Solve zero-mean per-frame thermal offsets and save separate corrected COG")
     parser.add_argument("--debug-layers", action="store_true", help="Also emit continuous/mask/coverage/source_index layers")
     parser.add_argument("--cache-dir", default="", help="Optional shared decoded raw cache dir (content-hashed)")
     args = parser.parse_args()
@@ -521,22 +522,25 @@ def main() -> None:
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tdiffs = np.abs(ti_vals - tj_vals)
         stride = max(1, len(pi_in) // 16)
-        return i, j, pi_in[::stride], pj_in[::stride], tdiffs
+        ti_s = ti_vals[::stride].astype(np.float64)
+        tj_s = tj_vals[::stride].astype(np.float64)
+        return i, j, pi_in[::stride], pj_in[::stride], tdiffs, (ti_s - tj_s)
 
-    tie_i_l, tie_j_l, tie_pi_l, tie_pj_l, tdiff_l = [], [], [], [], []
+    tie_i_l, tie_j_l, tie_pi_l, tie_pj_l, tdiff_l, tsigned_l = [], [], [], [], [], []
     edge_pairs: list[tuple[int, int]] = []
     deg = np.zeros(n, dtype=np.int32)
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         for res in pool.map(_match_one_pair, cand_pairs):
             if res is None:
                 continue
-            i, j, p1s, p2s, td = res
+            i, j, p1s, p2s, td, ts = res
             for p1, p2 in zip(p1s, p2s):
                 tie_i_l.append(i)
                 tie_j_l.append(j)
                 tie_pi_l.append(p1)
                 tie_pj_l.append(p2)
             tdiff_l.append(td)
+            tsigned_l.append(ts)
             edge_pairs.append((i, j))
             deg[i] += 1
             deg[j] += 1
@@ -547,6 +551,7 @@ def main() -> None:
     tie_pi = np.array(tie_pi_l, dtype=np.float64) if tie_pi_l else np.zeros((0, 2))
     tie_pj = np.array(tie_pj_l, dtype=np.float64) if tie_pj_l else np.zeros((0, 2))
     all_tdiff = np.concatenate(tdiff_l) if tdiff_l else np.array([0.0], dtype=np.float32)
+    all_tsigned = np.concatenate(tsigned_l) if tsigned_l else np.array([0.0], dtype=np.float64)
     timings["matching_s"] = round(time.time() - t3, 2)
     print(
         f"      Matched {len(tie_i)} ties across {len(edge_pairs)} pairs ({num_comps} comp) in {timings['matching_s']}s\n"
@@ -571,14 +576,18 @@ def main() -> None:
 
     def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray):
         def proj(params, idx, pts):
+            """Uses the exact same `build_r_c2w(yaw, pitch, roll)` model as the renderer."""
             s_g = params[3 * n]
-            c_ = np.cos(params[3 * idx + 2])
-            s_ = np.sin(params[3 * idx + 2])
-            a_ = alt[idx] * s_g
-            return (
-                params[3 * idx] + a_ * (c_ * pts[:, 0] - s_ * pts[:, 1]),
-                params[3 * idx + 1] + a_ * (-s_ * pts[:, 0] - c_ * pts[:, 1]),
-            )
+            we_out = np.empty(len(idx), dtype=np.float64)
+            wn_out = np.empty(len(idx), dtype=np.float64)
+            for ui in np.unique(idx):
+                sel = idx == ui
+                rc = build_r_c2w(float(np.degrees(params[3 * ui + 2])), float(pitch[ui]), float(roll[ui]))
+                dirs = np.column_stack([pts[sel], np.ones(int(sel.sum()))]) @ rc.T
+                t = -(alt[ui] * s_g) / np.minimum(dirs[:, 2], -1e-4)
+                we_out[sel] = params[3 * ui] + dirs[:, 0] * t
+                wn_out[sel] = params[3 * ui + 1] + dirs[:, 1] * t
+            return we_out, wn_out
 
         def residuals(params):
             e1, n1 = proj(params, ti, tpi)
@@ -663,6 +672,37 @@ def main() -> None:
         flush=True,
     )
 
+    # Optional zero-mean per-frame thermal offset solver (never alters uncorrected output)
+    frame_offsets = np.zeros(n, dtype=np.float32)
+    tie_temp_post_med = None
+    tie_temp_post_p90 = None
+    if args.correct_offsets and len(tie_i) >= 10:
+        m_o = len(tie_i)
+        dt_vec = all_tsigned[:m_o]
+        # Reject extreme edge/glare thermal outliers before solving per-frame offsets
+        keep_o = np.abs(dt_vec) <= max(2.0, 2.5 * float(np.median(np.abs(dt_vec))))
+        if int(keep_o.sum()) >= 10:
+            ti_o, tj_o, dt_o = tie_i[keep_o], tie_j[keep_o], dt_vec[keep_o]
+            a_sp = lil_matrix((len(ti_o) + 1, n), dtype=np.float64)
+            rhs = np.zeros(len(ti_o) + 1, dtype=np.float64)
+            rows_o = np.arange(len(ti_o))
+            a_sp[rows_o, ti_o] = 1.0
+            a_sp[rows_o, tj_o] = -1.0
+            rhs[: len(ti_o)] = -dt_o
+            a_sp[len(ti_o), :] = 10.0  # strong zero-mean gauge constraint
+            from scipy.sparse.linalg import lsqr
+            sol_b = lsqr(a_sp.tocsr(), rhs)[0]
+            frame_offsets = np.clip(sol_b, -2.5, 2.5).astype(np.float32)
+            post = np.abs(dt_vec + frame_offsets[tie_i] - frame_offsets[tie_j])
+            tie_temp_post_med = round(float(np.median(post)), 3)
+            tie_temp_post_p90 = round(float(np.percentile(post, 90)), 3)
+            print(
+                f"      Offset correction: med {np.median(np.abs(dt_vec)):.2f}°C -> {tie_temp_post_med:.2f}°C, "
+                f"p90 {np.percentile(np.abs(dt_vec), 90):.2f}°C -> {tie_temp_post_p90:.2f}°C "
+                f"(max |offset|={float(np.max(np.abs(frame_offsets))):.2f}°C, kept {int(keep_o.sum())}/{m_o} ties)",
+                flush=True,
+            )
+
     # 5. Lightweight dual render (NO telemetry-only render unless --debug-layers)
     t5 = time.time()
     print("[5/6] Rendering temperature map + display-only seam blend…", flush=True)
@@ -684,6 +724,7 @@ def main() -> None:
     H_px = int(math.ceil((max_n - min_n) / gsd))
 
     meas = np.full((H_px, W), NODATA, dtype=np.float32)
+    meas_corr = np.full((H_px, W), NODATA, dtype=np.float32) if args.correct_offsets else None
     src_idx = np.full((H_px, W), np.iinfo(np.uint32).max, dtype=np.uint32)
     best_cost = np.full((H_px, W), np.inf, dtype=np.float32)
     cov = np.zeros((H_px, W), dtype=np.uint16) if args.debug_layers else None
@@ -723,14 +764,14 @@ def main() -> None:
             sc = cov[y0_:y1_, x0_:x1_]
             sc[pv] = np.minimum(65535, sc[pv].astype(np.int32) + 1).astype(np.uint16)
 
-        r2_norm = ((u - cx) ** 2 + (v - cy) ** 2) / max(cx * cx + cy * cy, 1.0)
-        p_lo, p_hi = np.percentile(raw, [50, 90])
-        is_obj = (vals >= p_lo + 0.35 * max(float(p_hi - p_lo), 0.5)).astype(np.float32)
-        cost = r2_norm * (1.0 + 1.8 * is_obj * r2_norm)
+        # Pure geometry-only nadir selection (NEVER depends on pixel temperature -> preserves hot spots!)
+        cost = (u - cx) ** 2 + (v - cy) ** 2
         sb = best_cost[y0_:y1_, x0_:x1_]
         take = pv & (cost < sb)
         if take.any():
             meas[y0_:y1_, x0_:x1_][take] = vals[take]
+            if meas_corr is not None:
+                meas_corr[y0_:y1_, x0_:x1_][take] = vals[take] + frame_offsets[i]
             src_idx[y0_:y1_, x0_:x1_][take] = i
             sb[take] = cost[take]
 
@@ -835,6 +876,10 @@ def main() -> None:
     tmp_blend = out_dir / "_tmp_visual_blend_f32.tif"
     write_tif(tmp_meas.name, meas, "float32", NODATA)
     write_tif(tmp_blend.name, blend, "float32", NODATA)
+    tmp_corr = None
+    if meas_corr is not None:
+        tmp_corr = out_dir / "_tmp_offset_corrected_f32.tif"
+        write_tif(tmp_corr.name, meas_corr, "float32", NODATA)
 
     filled_px = 0
     if args.debug_layers:
@@ -876,6 +921,9 @@ def main() -> None:
             "tie_temp_diff_median_c": round(float(np.median(all_tdiff)), 3),
             "tie_temp_diff_p90_c": round(float(np.percentile(all_tdiff, 90)), 3),
             "tie_temp_diff_abs_max_c": round(float(all_tdiff.max()), 3),
+            "offset_correction_applied": bool(args.correct_offsets),
+            "tie_temp_diff_post_offset_median_c": tie_temp_post_med,
+            "tie_temp_diff_post_offset_p90_c": tie_temp_post_p90,
         },
         "epsg": epsg,
         "vertical_datum": "RelativeAltitudeAGL (flat plane)",
@@ -895,8 +943,9 @@ def main() -> None:
         "sample_transfer": {
             "measured_valid_pixels": int(valid_mask.sum()),
             "continuous_filled_pixels": filled_px,
-            "independent_reproj_checked_px": indep_checked,
-            "independent_reproj_max_err_c": round(indep_max_err, 6),
+            "reproj_consistency_checked_px": indep_checked,
+            "reproj_consistency_max_err_c": round(indep_max_err, 6),
+            "note": "Reprojection consistency uses the same poses; does NOT measure alignment or temperature accuracy.",
         },
         "timings_s": timings,
     }
@@ -905,9 +954,13 @@ def main() -> None:
 
     ok_meas = run_cog_validation(tmp_meas, out_dir / "orthomosaic_measured_cog.tif", geo_path, "NEAREST", man_path)
     ok_blend = run_cog_validation(tmp_blend, out_dir / "orthomosaic_visual_blend_cog.tif", geo_path, "AVERAGE", None)
+    ok_corr = True
+    if tmp_corr is not None:
+        ok_corr = run_cog_validation(tmp_corr, out_dir / "orthomosaic_offset_corrected_cog.tif", geo_path, "NEAREST", None)
+        tmp_corr.unlink(missing_ok=True)
     tmp_meas.unlink(missing_ok=True)
     tmp_blend.unlink(missing_ok=True)
-    if not (ok_meas and ok_blend):
+    if not (ok_meas and ok_blend and ok_corr):
         raise SystemExit(1)
 
     save_preview(meas, out_dir / "preview_measured.png", f"Helio Map v1.0 — {safe_run_id} (temperature, NEAREST, EPSG:{epsg})")
@@ -921,7 +974,7 @@ def main() -> None:
 
     print(
         f"DONE in {timings['total_s']}s -> {out_dir} | cog_valid=True | "
-        f"indep_reproj_max_err={indep_max_err:.6f}°C ({indep_checked} px checked)",
+        f"reproj_consistency_max_err={indep_max_err:.6f}°C ({indep_checked} px checked)",
         flush=True,
     )
 

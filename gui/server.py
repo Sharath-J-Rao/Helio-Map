@@ -8,6 +8,7 @@ and full wiring to the unified v17.3 pipeline (`sidecars/heliomap_pipeline.py`).
 import datetime
 import json
 import mimetypes
+import os
 import re
 import secrets
 import shutil
@@ -30,8 +31,13 @@ CACHE_DIR = FILES_DIR / "cache"
 HELIOMAP_EXE = ROOT / "target" / "release" / "heliomap.exe"
 PIPELINE_PY = ROOT / "sidecars" / "heliomap_pipeline.py"
 
+_extra_origins = [
+    o.strip().rstrip("/").lower()
+    for o in os.environ.get("HELIOMAP_ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
 ALLOWED_HOSTS = {"127.0.0.1:8765", "localhost:8765"}
-ALLOWED_ORIGINS = {"http://127.0.0.1:8765", "http://localhost:8765"}
+ALLOWED_ORIGINS = {"http://127.0.0.1:8765", "http://localhost:8765", *_extra_origins}
 API_TOKEN = secrets.token_urlsafe(24)
 
 STATE_LOCK = threading.Lock()
@@ -80,29 +86,47 @@ def _append_log(msg: str, stage: str | None = None, progress: int | None = None)
 def _count_jpegs(folder: Path) -> int:
     if not folder.exists() or not folder.is_dir():
         return 0
-    return sum(1 for p in folder.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff"))
+    return sum(
+        1 for p in folder.rglob("*")
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
+    )
 
 
 def _discover_datasets() -> list[dict]:
     items = []
-    uploads_n = _count_jpegs(INPUTS_DIR)
-    items.append({
-        "id": "uploads",
-        "label": f"Uploaded Frames — files/inputs/ ({uploads_n})",
-        "path": str(INPUTS_DIR),
-        "count": uploads_n,
-        "cache_dir": "",
-    })
+    # List each uploaded flight subfolder separately so old and new flights never mix
+    if INPUTS_DIR.exists():
+        for sub in sorted((p for p in INPUTS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
+            n = _count_jpegs(sub)
+            if n > 0:
+                items.append({
+                    "id": f"upload_{sub.name}",
+                    "label": f"Upload: {sub.name} ({n} frames)",
+                    "path": str(sub),
+                    "count": n,
+                    "cache_dir": "",
+                })
+        direct_n = sum(
+            1 for p in INPUTS_DIR.iterdir()
+            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
+        )
+        if direct_n > 0:
+            items.append({
+                "id": "uploads",
+                "label": f"Uploaded Frames — files/inputs/ ({direct_n})",
+                "path": str(INPUTS_DIR),
+                "count": direct_n,
+                "cache_dir": "",
+            })
     m17_dir = WORKSPACE_PARENT / "Data" / "M17" / "PTCYNp9nn1"
     if m17_dir.exists():
         n = _count_jpegs(m17_dir)
-        m17_cache = CACHE_DIR / "decoded_m17_0_300"
         items.append({
             "id": "m17",
             "label": f"M17 Solar Plant — Data/M17/PTCYNp9nn1 ({n} frames)",
             "path": str(m17_dir),
             "count": n,
-            "cache_dir": str(m17_cache) if m17_cache.exists() else "",
+            "cache_dir": "",
         })
     ir_dir = WORKSPACE_PARENT / "Data" / "IR"
     if ir_dir.exists():
@@ -250,7 +274,7 @@ def _run_subprocess_stream(cmd: list[str], cwd: str) -> int:
     return rc
 
 
-def _run_job(kind: str, gsd: float, dataset_id: str, limit: int, use_dsm: bool) -> None:
+def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
     rc = 1
     try:
         if kind == "test":
@@ -269,14 +293,13 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int, use_dsm: bool) 
             return
 
         datasets = {d["id"]: d for d in _discover_datasets()}
-        ds = datasets.get(dataset_id) or datasets.get("uploads")
+        ds = datasets.get(dataset_id)
         if ds is None or ds["count"] == 0:
             _append_log(f"No frames found in dataset '{dataset_id}'. Upload frames to files/inputs/ first.", "Failed", 0)
             return
 
         lim_tag = f"{limit}" if limit > 0 else "all"
-        dsm_tag = "_dsm" if use_dsm else ""
-        run_id = f"{ds['id']}_{lim_tag}_{int(round(gsd * 100)):02d}cm{dsm_tag}"
+        run_id = f"{ds['id']}_{lim_tag}_{int(round(gsd * 100)):02d}cm"
         cmd = [
             sys.executable, str(PIPELINE_PY),
             "--input-dir", ds["path"],
@@ -284,10 +307,6 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int, use_dsm: bool) 
             "--gsd", str(gsd),
             "--limit", str(max(0, limit)),
         ]
-        if ds["cache_dir"] and limit > 0 and limit <= 300:
-            cmd += ["--cache-dir", ds["cache_dir"]]
-        if use_dsm:
-            cmd.append("--use-dsm")
 
         _append_log(f"Starting unified pipeline -> run_id={run_id}", "Ingesting metadata", 5)
         rc = _run_subprocess_stream(cmd, str(ROOT))
@@ -333,12 +352,25 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _allowed_origin(self) -> str | None:
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if origin and origin.lower() in ALLOWED_ORIGINS:
+            return origin
+        return None
+
+    def _send_cors_if_allowed(self) -> None:
+        origin = self._allowed_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+
     def _send_json(self, payload: object, code: int = 200) -> None:
         body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._send_cors_if_allowed()
         self.end_headers()
         self.wfile.write(body)
 
@@ -351,12 +383,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", mime or "application/octet-stream")
         self.send_header("Content-Length", str(size))
+        self._send_cors_if_allowed()
         self.end_headers()
         with open(path, "rb") as f:
             shutil.copyfileobj(f, self.wfile, length=1024 * 1024)
 
     def do_OPTIONS(self) -> None:
-        self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+        origin = self._allowed_origin()
+        if not origin:
+            self.send_error(HTTPStatus.FORBIDDEN, "Origin not allowlisted")
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-HelioMap-Token")
+        self.send_header("Vary", "Origin")
+        self.end_headers()
 
     def _connector_runs_payload(self) -> list[dict]:
         runs = []
@@ -520,13 +562,12 @@ class Handler(BaseHTTPRequestHandler):
             gsd = max(0.02, min(1.0, float(body.get("gsd", 0.10))))
             dataset_id = str(body.get("dataset", "m17"))
             limit = int(body.get("limit", 300))
-            use_dsm = bool(body.get("use_dsm", False))
             with STATE_LOCK:
                 if JOB_STATE["running"]:
                     return self._send_json({"error": "A job is already running"}, 409)
                 CANCEL_REQUESTED = False
                 JOB_STATE.update({"running": True, "stage": "Starting", "progress": 5, "log": [], "last_exit": None})
-            threading.Thread(target=_run_job, args=(kind, gsd, dataset_id, limit, use_dsm), daemon=True).start()
+            threading.Thread(target=_run_job, args=(kind, gsd, dataset_id, limit), daemon=True).start()
             return self._send_json({"started": True, "kind": kind, "gsd": gsd, "dataset": dataset_id, "limit": limit})
 
         if parsed.path == "/api/upload":
@@ -552,6 +593,8 @@ def main() -> None:
     port = 8765
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"Helio Map GUI running at http://127.0.0.1:{port}/", flush=True)
+    if _extra_origins:
+        print(f"Allowlisted origins: {', '.join(_extra_origins)} | X-HelioMap-Token: {API_TOKEN}", flush=True)
     server.serve_forever()
 
 

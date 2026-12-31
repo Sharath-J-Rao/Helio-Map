@@ -1,6 +1,6 @@
 # Helio Map v1.0
 
-![Helio Map M17 thermal orthomosaic preview](files/outputs/m17_wallis_300/preview_measured.png)
+![Helio Map M17 thermal orthomosaic preview](docs/preview_m17.png)
 
 **Helio Map** turns drone thermal images (DJI R-JPEG via DJI Thermal SDK) into:
 1. A temperature GeoTIFF (**`orthomosaic_measured_cog.tif`**, `Float32 °C`, `NEAREST` sampling, `NoData = -9999.0`).
@@ -38,7 +38,7 @@ Double-click **`launch_gui.bat`** (opens `http://127.0.0.1:8765/`):
 
 - **Clean ties:** `17,913` observations across `1,010` pairs (`491` outliers pruned).
 - **Alignment residuals:** median `7.72 cm`, p90 `19.89 cm`, p99 `32.45 cm` (down from `89.09 cm` telemetry-only).
-- **Runtime (cached decode):** `72.3 s` (`matching: 25.0 s`).
+- **Runtime (cached decode):** `72.3 s` (`matching: 25.0 s`). **Note:** scaling linearly, `3,000` frames would take `~12 min` *before* decoding — the `< 10 min` target for `3,000` frames is **not** achieved yet.
 
 ## Current honest limitations
 

@@ -1,0 +1,43 @@
+"""Lightweight unit tests for Helio Map Python production helpers (no SDK/data required)."""
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "sidecars"))
+
+from heliomap_pipeline import apply_wallis_filter, build_r_c2w, settings_hash, undistort_norm
+
+
+class TestPipelineHelpers(unittest.TestCase):
+    def test_wallis_output_shape_and_dtype(self):
+        img = np.linspace(20.0, 45.0, 64 * 48, dtype=np.float32).reshape((48, 64))
+        out = apply_wallis_filter(img)
+        self.assertEqual(out.shape, (48, 64))
+        self.assertEqual(out.dtype, np.uint8)
+        self.assertTrue(int(out.min()) >= 0 and int(out.max()) <= 255)
+
+    def test_rotation_is_proper_so3(self):
+        for yaw, pitch, roll in [(0.0, -90.0, 0.0), (45.0, -87.0, 2.5), (-179.2, -89.9, -1.0)]:
+            r = build_r_c2w(yaw, pitch, roll)
+            np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-10)
+            self.assertAlmostEqual(float(np.linalg.det(r)), 1.0, places=10)
+
+    def test_settings_hash_changes_with_radiometry(self):
+        h1 = settings_hash(0.95, 25.0, 50.0, 25.0)
+        h2 = settings_hash(0.90, 25.0, 50.0, 25.0)
+        h3 = settings_hash(0.95, 25.0, 50.0, 15.0)
+        self.assertNotEqual(h1, h2)
+        self.assertNotEqual(h1, h3)
+
+    def test_undistort_center_invariant(self):
+        pts = np.array([[320.0, 256.0]], dtype=np.float64)
+        out = undistort_norm(pts, 320.0, 256.0, 758.33, -0.20)
+        np.testing.assert_allclose(out, [[0.0, 0.0]], atol=1e-12)
+
+
+if __name__ == "__main__":
+    unittest.main()

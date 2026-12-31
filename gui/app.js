@@ -358,11 +358,10 @@ async function startJob(kind) {
   const gsd = parseFloat(document.getElementById("gsd-select").value);
   const dataset = datasetSelect.value || "m17";
   const limit = parseInt(document.getElementById("limit-select").value, 10) || 0;
-  const use_dsm = document.getElementById("use-dsm-check").checked;
   const res = await fetch("/api/run", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify({ kind, gsd, dataset, limit, use_dsm }),
+    body: JSON.stringify({ kind, gsd, dataset, limit }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
