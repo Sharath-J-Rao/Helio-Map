@@ -718,8 +718,8 @@ def main() -> None:
         if periodic_risk or mad > 0.30 or math.hypot(de_m, dn_m) > args.gps_gate_m:
             return None
         # Compute inter-frame temperature differences at matched tie points (Section 2)
-        ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[rows[i]["FileName"]], dtype=np.float32).reshape((fh, fw))
-        rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(raw_paths[rows[j]["FileName"]], dtype=np.float32).reshape((fh, fw))
+        ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[rows[i]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+        rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(raw_paths[rows[j]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
         ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tdiffs = np.abs(ti_vals - tj_vals)
