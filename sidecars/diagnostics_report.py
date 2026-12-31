@@ -344,6 +344,39 @@ img{{max-width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px}}a{{c
     }
 
 
+
+
+def refresh_debug_bundle(run_dir: Path, log_path: Path | None = None) -> None:
+    """Repack evidence after the caller writes final manifest timings and report links."""
+    run_dir = Path(run_dir)
+    manifest_path = run_dir / "run_manifest.json"
+    diagnostics_path = run_dir / "diagnostics.json"
+    if diagnostics_path.exists() and manifest_path.exists():
+        try:
+            diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+            diagnostics["manifest"] = json.loads(manifest_path.read_text(encoding="utf-8"))
+            diagnostics["artifacts"] = [
+                {"name": item.name, "bytes": item.stat().st_size}
+                for item in sorted(run_dir.iterdir()) if item.is_file() and item.name != "debug_bundle.zip"
+            ]
+            diagnostics_path.write_text(json.dumps(diagnostics, indent=2), encoding="utf-8")
+        except (OSError, json.JSONDecodeError):
+            pass
+    include = [
+        "diagnostics.json", "run_manifest.json", "grid_georef.json",
+        "frame_diagnostics.csv", "camera_poses.csv", "tie_network.csv",
+        "quality_report.html", "quality_report.pdf", "pipeline.log",
+        "quarantined_frames.json", "preview_measured.png", "preview_blend.png",
+    ]
+    bundle = run_dir / "debug_bundle.zip"
+    with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
+        for name in include:
+            src = run_dir / name
+            if src.exists() and src.is_file():
+                archive.write(src, name)
+        if log_path and Path(log_path).exists() and Path(log_path).resolve() != (run_dir / "pipeline.log").resolve():
+            archive.write(log_path, "pipeline.log")
+
 def write_failure_bundle(run_dir: Path, run_id: str, return_code: int, log_path: Path | None = None) -> None:
     """Preserve failure context even when the processing pipeline exits early."""
     run_dir = Path(run_dir)
