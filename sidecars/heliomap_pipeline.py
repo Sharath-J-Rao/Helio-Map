@@ -360,6 +360,8 @@ def main() -> None:
     parser.add_argument("--humidity", type=float, default=50.0)
     parser.add_argument("--distance", type=float, default=25.0)
     parser.add_argument("--seam-blend-px", type=int, default=5)
+    parser.add_argument("--max-features", type=int, default=450, help="Max SIFT features per frame")
+    parser.add_argument("--ties-per-pair", type=int, default=8, help="Max tie points sampled per matched pair for BA")
     parser.add_argument("--matcher", choices=("hybrid", "sift", "eloftr"), default="hybrid", help="Feature matcher: hybrid runs fast Wallis-SIFT + eLoFTR ONNX fallback on weak/disconnected frames")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--correct-offsets", action="store_true", help="Solve zero-mean per-frame thermal offsets and save separate corrected COG")
@@ -467,7 +469,7 @@ def main() -> None:
         p2, p98 = np.percentile(raw, [2, 98])
         lin_f32 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
         u8 = apply_wallis_filter(lin_f32, win=31, target_mean=127.0, target_std=50.0, c=0.85, b=0.75)
-        kps, des = cv2.SIFT_create(nfeatures=650).detectAndCompute(u8, None)
+        kps, des = cv2.SIFT_create(nfeatures=max(150, int(args.max_features))).detectAndCompute(u8, None)
         if kps:
             pts = np.array([k.pt for k in kps], dtype=np.float64)
             kn = undistort_norm(pts, cx, cy, fx, k1)
@@ -555,7 +557,7 @@ def main() -> None:
         ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tdiffs = np.abs(ti_vals - tj_vals)
-        stride = max(1, len(pi_in) // 16)
+        stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
         ti_s = ti_vals[::stride].astype(np.float64)
         tj_s = tj_vals[::stride].astype(np.float64)
         return i, j, pi_in[::stride], pj_in[::stride], tdiffs, (ti_s - tj_s)
@@ -631,7 +633,7 @@ def main() -> None:
                 rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(raw_paths[rows[j]["FileName"]], dtype=np.float32).reshape((fh, fw))
                 ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
-                stride = max(1, len(pi_in) // 16)
+                stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
                 for p1, p2 in zip(pi_in[::stride], pj_in[::stride]):
                     tie_i_l.append(i)
                     tie_j_l.append(j)
@@ -668,8 +670,8 @@ def main() -> None:
         x0[3 * i : 3 * i + 3] = [le[i], ln[i], yaw_rad[i]]
     x0[3 * n] = 1.0
 
-    w_pos_f = np.where(is_turnaround | (deg <= 2), 0.80, 0.35)
-    w_yaw_f = np.where(is_turnaround | (deg <= 2), 4.0, 2.0)
+    w_pos_f = np.where(is_turnaround | (deg <= 2), 2.20, 1.20)
+    w_yaw_f = np.where(is_turnaround | (deg <= 2), 5.0, 3.0)
     w_scale_global = 8.0
     seq_prev = np.array([i - 1 for i in range(1, n) if not is_turnaround[i] and not is_turnaround[i - 1]], dtype=np.int32)
     seq_curr = seq_prev + 1
@@ -843,8 +845,8 @@ def main() -> None:
         if x1_ <= x0_ or y1_ <= y0_:
             continue
         gx, gy = np.meshgrid(np.arange(x0_, x1_), np.arange(y0_, y1_))
-        we = (min_e + (gx + 0.5) * gsd).astype(np.float32)
-        wn = (max_n - (gy + 0.5) * gsd).astype(np.float32)
+        we = min_e + (gx + 0.5) * gsd
+        wn = max_n - (gy + 0.5) * gsd
         ci = centers[i]
         rw2c = r_c2ws[i].T
         de, dn, dz = we - float(ci[0]), wn - float(ci[1]), -float(ci[2])
