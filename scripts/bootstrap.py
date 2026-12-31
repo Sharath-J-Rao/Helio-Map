@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import webbrowser
+from importlib.machinery import PathFinder
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,12 +59,17 @@ def _ensure_dirs() -> list[str]:
 
 
 def _has_module(mod_name: str) -> bool:
-    if PYDEPS_DIR.exists() and str(PYDEPS_DIR) not in sys.path:
-        sys.path.insert(0, str(PYDEPS_DIR))
+    """Return true only when the module is installed in this project's permanent pydeps.
+
+    A globally installed module is deliberately not sufficient: the launcher must
+    keep a self-contained dependency set under files/runtime/pydeps so the app
+    survives changes to the user's Python environment.
+    """
+    if not PYDEPS_DIR.is_dir():
+        return False
     try:
-        __import__(mod_name)
-        return True
-    except Exception:
+        return PathFinder.find_spec(mod_name, [str(PYDEPS_DIR)]) is not None
+    except (ImportError, ValueError, OSError):
         return False
 
 
