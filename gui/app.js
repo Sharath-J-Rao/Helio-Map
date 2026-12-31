@@ -539,7 +539,7 @@ async function detectUploadedCamera(datasetId) {
 }
 
 function fileRelativePath(file) {
-  const relative = String(file.webkitRelativePath || file.name || "").split("\\u005c").join("/");
+  const relative = String(file.webkitRelativePath || file.name || "");
   const parts = relative.split("/").filter((part) => part && part !== "." && part !== "..");
   return parts.join("/");
 }
@@ -637,7 +637,6 @@ async function uploadFiles(fileList) {
     await fetchState();
     if (finished.count > 0) {
       await detectUploadedCamera(`upload_${finished.folder_name}`);
-      setAppTab("runs");
     }
     uploadProgressBar.value = 100;
     uploadProgressLabel.textContent = failures.length ? "Upload completed with errors" : "Upload complete";
