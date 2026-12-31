@@ -292,6 +292,13 @@ function render() {
         visibleReportActions += 1;
       }
     }
+    const copyHandoffButton = document.getElementById("copy-llm-handoff");
+    const copyWorstButton = document.getElementById("copy-worst-runs");
+    copyHandoffButton.hidden = !(run.files || []).includes("llm_handoff.txt");
+    copyWorstButton.hidden = !(run.files || []).includes("worst_runs_copy.txt");
+    copyHandoffButton.disabled = copyHandoffButton.hidden;
+    copyWorstButton.disabled = copyWorstButton.hidden;
+    visibleReportActions += Number(!copyHandoffButton.hidden) + Number(!copyWorstButton.hidden);
     document.getElementById("artifact-actions").hidden = visibleReportActions === 0;
 
     fileChips.innerHTML = "";
@@ -362,6 +369,51 @@ function render() {
     lastPreviewKey = "";
   }
 }
+
+async function copyRunArtifact(filename, button) {
+  const runId = runSelect.value || "";
+  const status = document.getElementById("copy-diagnostics-status");
+  if (!runId) {
+    status.textContent = "Select a completed run first.";
+    return;
+  }
+  const original = button.textContent;
+  button.disabled = true;
+  status.textContent = "Reading diagnostic text...";
+  try {
+    const url = withToken(`/api/v1/heliorise/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(filename)}`);
+    const response = await fetch(url, { headers: authHeaders(), cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const content = await response.text();
+    if (!content.trim()) throw new Error("Diagnostic text is empty.");
+    try {
+      await navigator.clipboard.writeText(content);
+    } catch (clipboardError) {
+      const textarea = document.createElement("textarea");
+      textarea.value = content;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand("copy");
+      textarea.remove();
+      if (!copied) throw clipboardError;
+    }
+    button.textContent = "Copied";
+    status.textContent = `${filename} copied to clipboard. Paste it into the next LLM chat; no ZIP upload is needed.`;
+  } catch (error) {
+    status.textContent = `Copy failed: ${error.message}. Use the ${filename} text file in the run output folder.`;
+  } finally {
+    button.disabled = false;
+    window.setTimeout(() => { button.textContent = original; }, 2200);
+  }
+}
+
+document.getElementById("copy-llm-handoff").addEventListener("click", (event) =>
+  copyRunArtifact("llm_handoff.txt", event.currentTarget));
+document.getElementById("copy-worst-runs").addEventListener("click", (event) =>
+  copyRunArtifact("worst_runs_copy.txt", event.currentTarget));
 
 runSelect.addEventListener("change", () => {
   resetView();
