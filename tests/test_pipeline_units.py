@@ -22,6 +22,7 @@ from heliomap_pipeline import (
     undistort_norm,
 )
 from sfm_backend import parse_colmap_cameras_txt, parse_colmap_images_txt
+from calibration_memory import evaluate_quality_gates, load_profile, update_profile_from_manifest
 
 
 class TestPipelineHelpers(unittest.TestCase):
@@ -119,6 +120,49 @@ class TestPipelineHelpers(unittest.TestCase):
         yaw = np.array([0, 1, -1, 180, 179, -179], dtype=np.float64)
         sid = segment_flight_strips(le, ln, yaw, max_yaw_jump_deg=20.0, max_gap_m=25.0)
         np.testing.assert_array_equal(sid, [0, 0, 0, 1, 1, 1])
+
+    def test_calibration_memory_gates_and_ema(self):
+        import tempfile
+        good = {
+            "run_id": "good_1",
+            "connected_components": 1,
+            "cog_validated_externally": True,
+            "rio_cogeo_valid": True,
+            "residual_after_median_cm": 8.56,
+            "residual_after_p90_cm": 25.02,
+            "gps_shift_median_m": 0.935,
+            "global_scale": 1.04757,
+            "pitch_boresight_deg": -1.14,
+            "roll_boresight_deg": 0.52,
+            "sample_transfer": {"reproj_consistency_max_err_c": 0.0},
+            "radiometry": {"tie_temp_diff_median_c": 0.776},
+        }
+        bad = {**good, "run_id": "bad_1", "residual_after_median_cm": 59.07, "residual_after_p90_cm": 227.01}
+        ok_good, _ = evaluate_quality_gates(good)
+        ok_bad, details_bad = evaluate_quality_gates(bad)
+        self.assertTrue(ok_good)
+        self.assertFalse(ok_bad)
+        self.assertFalse(details_bad["residual_after_median_cm"]["passed"])
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            # Unapproved run must NEVER update profile
+            updated, _, _ = update_profile_from_manifest("M3T", good, approved=False, profiles_dir=pdir)
+            self.assertFalse(updated)
+            self.assertIsNone(load_profile("M3T", pdir))
+            # Failed run must NEVER update profile even if approved
+            updated_bad, _, _ = update_profile_from_manifest("M3T", bad, approved=True, profiles_dir=pdir)
+            self.assertFalse(updated_bad)
+            # Approved good run initializes profile
+            updated1, _, prof1 = update_profile_from_manifest("M3T", good, approved=True, k1=-0.20, profiles_dir=pdir)
+            self.assertTrue(updated1)
+            self.assertEqual(prof1["runs_learned"], 1)
+            self.assertAlmostEqual(prof1["pitch_bias_deg"], -1.14, places=4)
+            # Second approved good run blends via EMA
+            good2 = {**good, "run_id": "good_2", "pitch_boresight_deg": -0.54}
+            updated2, _, prof2 = update_profile_from_manifest("M3T", good2, approved=True, alpha=0.5, profiles_dir=pdir)
+            self.assertTrue(updated2)
+            self.assertEqual(prof2["runs_learned"], 2)
+            self.assertAlmostEqual(prof2["pitch_bias_deg"], -0.84, places=4)
 
 
 if __name__ == "__main__":
