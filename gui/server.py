@@ -273,7 +273,7 @@ def _discover_datasets() -> list[dict]:
             n = _count_jpegs(sub)
             if n > 0:
                 upload_label = sub.name
-                metadata_file = sub / ".upload_session.json"
+                metadata_file = sub / ".upload_meta.json"
                 if metadata_file.exists():
                     try:
                         upload_label = str(json.loads(metadata_file.read_text(encoding="utf-8")).get("requested_folder_name") or upload_label)
@@ -981,9 +981,11 @@ class Handler(BaseHTTPRequestHandler):
             if rel.suffix.lower() not in (".jpg", ".jpeg"):
                 return self._send_json({"error": f"Only DJI R-JPEG/JPEG thermal frames are currently supported by the production decoder; unsupported extension: {rel.suffix}"}, 415)
             length = int(self.headers.get("Content-Length", "0"))
-            max_file = 4 * 1024 * 1024 * 1024
-            if length <= 0 or length > max_file:
-                return self._send_json({"error": "Invalid file size or file exceeds 4 GiB per-file limit"}, 413)
+            if length <= 0:
+                return self._send_json({"error": "Empty upload file"}, 400)
+            available_bytes = shutil.disk_usage(INPUTS_DIR).free
+            if length > available_bytes:
+                return self._send_json({"error": f"Not enough free disk space for this file ({length:,} bytes requested; {available_bytes:,} bytes available)"}, 413)
             flight_dir = (INPUTS_DIR / upload_id).resolve()
             target = (flight_dir.joinpath(*rel.parts)).resolve()
             if INPUTS_DIR.resolve() not in flight_dir.parents or flight_dir not in target.parents:
@@ -1023,7 +1025,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": "Upload folder not found"}, 404)
             valid_files = [p for p in flight_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")]
             total_bytes = sum(p.stat().st_size for p in valid_files)
-            (flight_dir / ".upload_session.json").unlink(missing_ok=True)
+            session_meta = flight_dir / ".upload_session.json"
+            if session_meta.exists():
+                os.replace(session_meta, flight_dir / ".upload_meta.json")
             return self._send_json({"upload_id": upload_id, "folder_name": upload_id,
                                     "count": len(valid_files), "bytes": total_bytes})
 
@@ -1072,20 +1076,6 @@ class Handler(BaseHTTPRequestHandler):
                 })
             except Exception as exc:
                 return self._send_json({"error": f"Camera metadata inspection failed: {type(exc).__name__}: {exc}"}, 500)
-
-        if parsed.path == "/api/upload":
-            flight_dir = INPUTS_DIR / f"flight_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            flight_dir.mkdir(parents=True, exist_ok=True)
-            length = int(self.headers.get("Content-Length", "0"))
-            max_upload = 512 * 1024 * 1024
-            if length <= 0 or length > max_upload:
-                return self._send_json({"error": "Invalid or oversized upload payload"}, 400)
-            body = self.rfile.read(length)
-            saved = []
-            for safe_name, content in _parse_multipart_files(self.headers.get("Content-Type", ""), body):
-                (flight_dir / safe_name).write_bytes(content)
-                saved.append(safe_name)
-            return self._send_json({"saved": saved, "count": len(saved), "flight_folder": flight_dir.name})
 
         self.send_error(HTTPStatus.NOT_FOUND)
 
