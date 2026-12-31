@@ -55,6 +55,9 @@ DEFAULT_SETTINGS = {
     "tiff_scale": 1.0,
     "tiff_offset": 0.0,
     "altitude_agl_fallback_m": 0.0,
+    "fallback_gimbal_yaw_deg": 0.0,
+    "fallback_gimbal_pitch_deg": -90.0,
+    "fallback_gimbal_roll_deg": 0.0,
     "input_dir": "files/inputs",
     "output_dir": "files/outputs",
     "cache_dir": "files/cache/decoded_hashed",
@@ -199,6 +202,8 @@ def _save_settings(incoming: dict) -> dict:
     s["altitude_agl_fallback_m"] = finite_number("altitude_agl_fallback_m")
     if s["altitude_agl_fallback_m"] < 0:
         raise ValueError("altitude_agl_fallback_m cannot be negative")
+    for key in ("fallback_gimbal_yaw_deg", "fallback_gimbal_pitch_deg", "fallback_gimbal_roll_deg"):
+        s[key] = finite_number(key)
     s["fx_source"] = str(s.get("fx_source", "auto")).strip().lower()
     if s["fx_source"] not in ("auto", "spec", "manual"):
         raise ValueError("fx_source must be auto, spec, or manual")
