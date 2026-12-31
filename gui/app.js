@@ -276,6 +276,24 @@ function render() {
       lastPreviewKey = "";
     }
 
+    const reportArtifactMap = [
+      ["quality-report-pdf", "quality_report.pdf"],
+      ["quality-report-html", "quality_report.html"],
+      ["debug-bundle", "debug_bundle.zip"],
+      ["diagnostics-json", "diagnostics.json"],
+    ];
+    let visibleReportActions = 0;
+    for (const [elementId, filename] of reportArtifactMap) {
+      const link = document.getElementById(elementId);
+      const available = (run.files || []).includes(filename);
+      link.hidden = !available;
+      if (available) {
+        link.href = withToken(`/api/v1/heliorise/runs/${encodeURIComponent(run.id)}/artifacts/${encodeURIComponent(filename)}`);
+        visibleReportActions += 1;
+      }
+    }
+    document.getElementById("artifact-actions").hidden = visibleReportActions === 0;
+
     fileChips.innerHTML = "";
     for (const fn of run.files) {
       const a = document.createElement("a");
