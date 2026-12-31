@@ -1214,9 +1214,10 @@ class Handler(BaseHTTPRequestHandler):
                     if item.get("ImageWidth") and item.get("ImageHeight"):
                         size = f"{item['ImageWidth']}x{item['ImageHeight']}"
                         dimensions[size] = dimensions.get(size, 0) + 1
-                    gps_count += int(item.get("GPSLatitude") is not None and item.get("GPSLongitude") is not None)
-                    attitude_count += int(item.get("GimbalYawDegree") is not None and item.get("GimbalPitchDegree") is not None)
-                    agl_count += int(float(item.get("RelativeAltitude") or 0) > 0)
+                    pose_meta = item.get("PoseMetadata") or {}
+                    gps_count += int(bool(pose_meta.get("gps_tags")))
+                    attitude_count += int(bool(pose_meta.get("yaw_tag") and pose_meta.get("pitch_tag")))
+                    agl_count += int(bool(pose_meta.get("relative_altitude_tag")))
                     if len(representative) < 5:
                         representative.append({
                             "file": item.get("FileName"), "model": raw_model, "vendor": vendor,
@@ -1232,7 +1233,7 @@ class Handler(BaseHTTPRequestHandler):
                     "dataset_id": dataset_id, "folder": dataset["path"],
                     "sampled_files": len(image_paths), "inspected_files": len(inspected),
                     "model_counts": model_counts, "sensor_vendor_counts": vendor_counts,
-                    "dimensions": dimensions, "unknown_model_count": max(0, len(image_paths) - len(known_models)),
+                    "dimensions": dimensions, "unknown_model_count": sum(value for key, value in model_counts.items() if key.upper() in ("UNKNOWN", "FLIR UNKNOWN")) + max(0, len(image_paths) - len(inspected)),
                     "mixed_camera_models": len(known_models) > 1 or len(vendor_counts) > 1 or len(dimensions) > 1,
                     "gps_tagged_files": gps_count, "attitude_tagged_files": attitude_count,
                     "agl_tagged_files": agl_count, "metadata_errors": errors[:8],
