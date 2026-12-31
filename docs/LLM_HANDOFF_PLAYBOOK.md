@@ -1,6 +1,6 @@
 # Helio Map - LLM Handoff Playbook
 
-Version: 1.0  
+Version: 1.1  
 Project: Sharath-J-Rao/Helio-Map  
 Policy date: 2026-12-31  
 Platform target: Windows first. Do not reintroduce macOS runners or support assumptions unless explicitly requested.
@@ -59,7 +59,15 @@ Prioritize in this order:
 
 Do not add heavyweight dense reconstruction, large models, GPU requirements, or new runtime dependencies unless measurements show that their quality benefit justifies their resource cost. Prefer the existing NumPy/OpenCV/SciPy/Rasterio/PyProj stack.
 
-## 5. Runtime and memory contract
+## 5. Radiometric input contract
+
+The supported source families are DJI radiometric JPEG, FLIR radiometric JPEG, and single-band radiometric TIFF. DJI uses the locally installed DJI Thermal SDK; FLIR JPEG uses Flyr; TIFF uses tagged Celsius/Kelvin/scale/offset or embedded FLIR Planck calibration. TIFF mask/nodata values must remain invalid through feature extraction, tie-temperature checks and measured rendering. Never infer Celsius from arbitrary digital counts or colour palettes.
+
+The Windows launcher can install the DJI SDK under `files/runtime/dji_thermal_sdk`; Python packages belong under `files/runtime/pydeps`, not only in a global interpreter. The SDK auto-install preference is editable in Settings. GUI values for camera model, optics, TIFF calibration, fallback AGL/attitude, GSD, frame limit and surface model must remain editable. Defaults are defaults, not fixed constants.
+
+Use real metadata when present. When GPS, AGL, yaw, pitch or roll is missing, show the missing-field warning and require explicit fallback values. Reject mixed camera models or image dimensions in one flight; never silently assume M3T.
+
+## 6. Runtime and memory contract
 
 - Large flights must not be loaded fully into RAM.
 - Any cache introduced for large runs must have a hard, documented bound and report hit/miss/eviction or open-file metrics.
@@ -69,7 +77,7 @@ Do not add heavyweight dense reconstruction, large models, GPU requirements, or 
 - Stage durations and major dimensions must be recorded so optimization is based on measurements.
 - Never claim zero overhead. State measured cost and benchmark dataset/hardware; otherwise mark runtime impact as unmeasured.
 
-## 6. Tests and evaluations policy
+## 7. Tests and evaluations policy
 
 Do not interrupt implementation with broad test/evaluation suites after every small edit. Implement the complete coherent batch first. Run only checks needed immediately to catch syntax errors, changed-function regressions, data-loss risks, or runtime failures while implementing.
 
@@ -81,7 +89,7 @@ At the end of the implementation batch, run the relevant Windows regression chec
 
 Do not run unrelated benchmarks, comprehensive accuracy evaluations, or full real-data studies unless they are needed to resolve a demonstrated regression or the user explicitly asks. Record deferred evaluations clearly. Do not delay delivery for cosmetic or unrelated test work.
 
-## 7. Accuracy and claims policy
+## 8. Accuracy and claims policy
 
 Always separate:
 - Implemented: code exists and is committed.
@@ -93,7 +101,7 @@ Always separate:
 
 Do not turn one status into another. Do not say "fixed alignment" solely because the process completed or residual statistics improved. State what was measured, how it was measured, the dataset, and the remaining limitations.
 
-## 8. Required handoff when finishing a task
+## 9. Required handoff when finishing a task
 
 Provide:
 - Main branch commit SHA and link.
@@ -104,7 +112,7 @@ Provide:
 - Real-data validation status and any missing source files.
 - Known limitations and next actionable step.
 
-## 9. Never do these things
+## 10. Never do these things
 
 - Do not claim a push, merge, ZIP upload, test, or benchmark that did not happen.
 - Do not claim a report certifies accuracy when independent references are absent.
@@ -113,7 +121,7 @@ Provide:
 - Do not modify original thermal source frames or include them in diagnostic bundles by default.
 - Do not make a report, PDF, or test suite a reason to hold back a requested release once the core implementation is correctly delivered; mark non-blocking evaluations as deferred.
 
-## 10. Change log schema
+## 11. Change log schema
 
 Append one entry per logical change to docs/ENGINEERING_CHANGELOG.md:
 - UTC timestamp and local timezone.
