@@ -539,7 +539,7 @@ async function detectUploadedCamera(datasetId) {
 }
 
 function fileRelativePath(file) {
-  const relative = String(file.webkitRelativePath || file.name || "").replace(/\\\\/g, "/");
+  const relative = String(file.webkitRelativePath || file.name || "").split("\\u005c").join("/");
   const parts = relative.split("/").filter((part) => part && part !== "." && part !== "..");
   return parts.join("/");
 }
@@ -547,10 +547,10 @@ function fileRelativePath(file) {
 async function uploadFiles(fileList) {
   const chosen = Array.from(fileList || []);
   if (!chosen.length) return;
-  const allowed = chosen.filter((file) => /\.(jpe?g|tiff?)$/i.test(file.name));
+  const allowed = chosen.filter((file) => /\.jpe?g$/i.test(file.name));
   const ignored = chosen.length - allowed.length;
   if (!allowed.length) {
-    uploadStatus.textContent = "No supported images selected. Choose JPG/JPEG or TIFF files.";
+    uploadStatus.textContent = "No supported images selected. Choose DJI R-JPEG/JPEG thermal files.";
     uploadProgress.hidden = false;
     return;
   }
