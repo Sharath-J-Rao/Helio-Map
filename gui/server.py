@@ -1065,7 +1065,12 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length) or b"{}")
             kind = body.get("kind", "test")
-            gsd = max(0.02, min(1.0, float(body.get("gsd", 0.10))))
+            try:
+                gsd = float(body.get("gsd", 0.10))
+            except (TypeError, ValueError):
+                return self._send_json({"error": "Output GSD must be a positive numeric value."}, 400)
+            if not math.isfinite(gsd) or gsd <= 0:
+                return self._send_json({"error": "Output GSD must be a finite positive numeric value."}, 400)
             dataset_id = str(body.get("dataset", "m17"))
             limit = int(body.get("limit", 300))
             with STATE_LOCK:
