@@ -450,7 +450,7 @@ def main() -> None:
     parser.add_argument("--fx", type=float, default=758.33)
     parser.add_argument("--k1", type=float, default=-0.20)
     parser.add_argument("--gps-gate-m", type=float, default=2.2)
-    parser.add_argument("--cross-strip-gate-m", type=float, default=1.2, help="Stricter shift gate for cross-strip pairs to prevent repeating-row snapping")
+    parser.add_argument("--cross-strip-gate-m", type=float, default=2.2, help="Shift gate for cross-strip pairs (default 2.2m to keep 1 connected component)")
     parser.add_argument("--geometry-backend", choices=("internal", "colmap"), default="internal", help="Geometry solver: internal 3-DOF+boresight BA or external COLMAP 6-DOF SfM")
     parser.add_argument("--emissivity", type=float, default=0.95)
     parser.add_argument("--reflected-temp", type=float, default=25.0)
@@ -778,7 +778,14 @@ def main() -> None:
 
     m_pr = np.array([build_pitch_roll_matrix(pitch[i], roll[i]) for i in range(n)], dtype=np.float64)
 
-    def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray):
+    def solve_ba(
+        ti: np.ndarray,
+        tj: np.ndarray,
+        tpi: np.ndarray,
+        tpj: np.ndarray,
+        init: np.ndarray,
+        fix_boresight: bool = False,
+    ):
         def proj(params, idx, pts):
             """Vectorized exact match to `build_r_c2w(yaw, pitch+dp_b, roll+dr_b)` used by renderer."""
             s_g = params[3 * n]
@@ -857,8 +864,14 @@ def main() -> None:
         lb = np.full(3 * n + 3, -np.inf)
         ub = np.full(3 * n + 3, np.inf)
         lb[3 * n], ub[3 * n] = 0.88, 1.15
-        lb[3 * n + 1], ub[3 * n + 1] = math.radians(-4.0), math.radians(4.0)
-        lb[3 * n + 2], ub[3 * n + 2] = math.radians(-4.0), math.radians(4.0)
+        if fix_boresight:
+            # Intra-strip ties cannot observe boresight without cross-strip opposing passes;
+            # letting it float pushes northbound and southbound strips in opposite directions!
+            lb[3 * n + 1], ub[3 * n + 1] = -1e-6, 1e-6
+            lb[3 * n + 2], ub[3 * n + 2] = -1e-6, 1e-6
+        else:
+            lb[3 * n + 1], ub[3 * n + 1] = math.radians(-4.0), math.radians(4.0)
+            lb[3 * n + 2], ub[3 * n + 2] = math.radians(-4.0), math.radians(4.0)
         res = least_squares(residuals, init, bounds=(lb, ub), jac_sparsity=sp, loss="soft_l1", f_scale=0.12, max_nfev=30)
         rf = residuals(res.x)[:m_tie]
         return res.x, np.hypot(rf[0::2], rf[1::2])
@@ -886,17 +899,21 @@ def main() -> None:
         intra_mask = strip_id[tie_i] == strip_id[tie_j]
         cross_mask = ~intra_mask
 
-        # Stage A: Rigid along-strip alignment (N-S first on M17, automatic on any site)
+        # Stage A: Rigid along-strip alignment (boresight LOCKED so opposing strips never slide apart!)
         ta0 = time.time()
         if int(intra_mask.sum()) >= 10:
             opt_a, ea = solve_ba(
-                tie_i[intra_mask], tie_j[intra_mask], tie_pi[intra_mask], tie_pj[intra_mask], x0
+                tie_i[intra_mask], tie_j[intra_mask], tie_pi[intra_mask], tie_pj[intra_mask], x0,
+                fix_boresight=True,
             )
             keep_a = ea <= max(0.35, 3.5 * float(np.median(ea)))
             pruned_ties += int((~keep_a).sum())
             if int(keep_a.sum()) >= 10:
                 idx_a = np.where(intra_mask)[0][keep_a]
-                opt_a, _ = solve_ba(tie_i[idx_a], tie_j[idx_a], tie_pi[idx_a], tie_pj[idx_a], opt_a)
+                opt_a, _ = solve_ba(
+                    tie_i[idx_a], tie_j[idx_a], tie_pi[idx_a], tie_pj[idx_a], opt_a,
+                    fix_boresight=True,
+                )
         else:
             opt_a = x0.copy()
         strip_stage_a_s = round(time.time() - ta0, 2)
@@ -964,9 +981,9 @@ def main() -> None:
                 return np.concatenate([r_c, r_p])
 
             sp0 = np.zeros(3 * num_strips, dtype=np.float64)
-            lb_s = np.tile([-3.0, -3.0, math.radians(-2.0)], num_strips)
-            ub_s = np.tile([3.0, 3.0, math.radians(2.0)], num_strips)
-            res_s = least_squares(strip_res, sp0, bounds=(lb_s, ub_s), loss="soft_l1", f_scale=0.15, max_nfev=40)
+            lb_s = np.tile([-6.0, -6.0, math.radians(-2.5)], num_strips)
+            ub_s = np.tile([6.0, 6.0, math.radians(2.5)], num_strips)
+            res_s = least_squares(strip_res, sp0, bounds=(lb_s, ub_s), loss="soft_l1", f_scale=0.15, max_nfev=60)
             de_s = res_s.x[0::3]
             dn_s = res_s.x[1::3]
             dy_s = res_s.x[2::3]
