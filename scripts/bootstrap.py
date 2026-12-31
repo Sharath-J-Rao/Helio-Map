@@ -123,12 +123,15 @@ def main() -> None:
     dji_irp = os.environ.get("DJI_IRP_EXE", "").strip() or configured_sdk
     sdk_status = "Not checked"
     try:
-        from dji_sdk_manager import ensure_dji_sdk
-        sdk_exe, sdk_status = ensure_dji_sdk(ROOT, override=dji_irp)
-        if sdk_exe:
-            dji_irp = str(sdk_exe)
-            saved_settings["dji_irp_exe"] = dji_irp
-            settings_path.write_text(json.dumps(saved_settings, indent=2), encoding="utf-8")
+        if saved_settings.get("dji_sdk_auto_install", True):
+            from dji_sdk_manager import ensure_dji_sdk
+            sdk_exe, sdk_status = ensure_dji_sdk(ROOT, override=dji_irp)
+            if sdk_exe:
+                dji_irp = str(sdk_exe)
+                saved_settings["dji_irp_exe"] = dji_irp
+                settings_path.write_text(json.dumps(saved_settings, indent=2), encoding="utf-8")
+        else:
+            sdk_status = "Automatic SDK installation is disabled in settings."
     except Exception as exc:
         sdk_status = f"Automatic DJI SDK setup failed: {type(exc).__name__}: {exc}"
 
