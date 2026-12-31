@@ -713,6 +713,9 @@ async function loadSettingsAndApis() {
     document.getElementById("set-tiff-scale").value = s.tiff_scale ?? 1.0;
     document.getElementById("set-tiff-offset").value = s.tiff_offset ?? 0.0;
     document.getElementById("set-altitude-fallback").value = s.altitude_agl_fallback_m ?? 0.0;
+    document.getElementById("set-fallback-yaw").value = s.fallback_gimbal_yaw_deg ?? 0.0;
+    document.getElementById("set-fallback-pitch").value = s.fallback_gimbal_pitch_deg ?? -90.0;
+    document.getElementById("set-fallback-roll").value = s.fallback_gimbal_roll_deg ?? 0.0;
     document.getElementById("set-surface-model").value = s.surface_model || "sparse-3d";
     document.getElementById("set-surface-resolution").value = s.surface_resolution_m ?? 2.0;
     document.getElementById("set-surface-support").value = s.surface_support_radius_m ?? 4.0;
@@ -922,6 +925,9 @@ document.getElementById("save-settings-btn").addEventListener("click", async () 
     tiff_scale: parseFloat(document.getElementById("set-tiff-scale").value),
     tiff_offset: parseFloat(document.getElementById("set-tiff-offset").value),
     altitude_agl_fallback_m: parseFloat(document.getElementById("set-altitude-fallback").value),
+    fallback_gimbal_yaw_deg: parseFloat(document.getElementById("set-fallback-yaw").value),
+    fallback_gimbal_pitch_deg: parseFloat(document.getElementById("set-fallback-pitch").value),
+    fallback_gimbal_roll_deg: parseFloat(document.getElementById("set-fallback-roll").value),
     surface_model: document.getElementById("set-surface-model").value || "sparse-3d",
     surface_resolution_m: parseFloat(document.getElementById("set-surface-resolution").value),
     surface_support_radius_m: parseFloat(document.getElementById("set-surface-support").value),
