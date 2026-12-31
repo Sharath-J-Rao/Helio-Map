@@ -275,104 +275,8 @@ def detect_periodic_shift_risk(de_vals: np.ndarray, dn_vals: np.ndarray, min_jum
     return bool(np.percentile(mags, 90) >= min_jump_m and np.median(mags) <= 0.35)
 
 
-def select_balanced_pairs(
-    le: np.ndarray,
-    ln: np.ndarray,
-    yaw: np.ndarray,
-    max_fp: float,
-    max_along: int = 3,
-    max_cross: int = 4,
-) -> tuple[list[tuple[int, int]], set[tuple[int, int]]]:
-    """Reserve explicit along-strip and cross-strip neighbors so parallel strips lock evenly."""
-    coords_en = np.column_stack([le, ln])
-    tree = cKDTree(coords_en)
-    n_frames = len(le)
-    cand_pairs: list[tuple[int, int]] = []
-    cross_pairs: set[tuple[int, int]] = set()
-    seen_p: set[tuple[int, int]] = set()
-    for i in range(n_frames):
-        idxs = [j for j in tree.query_ball_point(coords_en[i], r=max_fp * 1.9) if j > i]
-        along_c: list[int] = []
-        cross_c: list[int] = []
-        for j in idxs:
-            if (j - i) <= 3 and ang_diff_deg(float(yaw[j]), float(yaw[i])) <= 25.0:
-                along_c.append(j)
-            else:
-                cross_c.append(j)
-        along_c.sort(key=lambda j: (0 if j == i + 1 else 1, float(np.hypot(le[j] - le[i], ln[j] - ln[i]))))
-        cross_c.sort(key=lambda j: float(np.hypot(le[j] - le[i], ln[j] - ln[i])))
-        for j in along_c[:max_along]:
-            key = (i, j)
-            if key not in seen_p:
-                seen_p.add(key)
-                cand_pairs.append(key)
-        for j in cross_c[:max_cross]:
-            key = (i, j)
-            if key not in seen_p:
-                seen_p.add(key)
-                cand_pairs.append(key)
-                cross_pairs.add(key)
-    return cand_pairs, cross_pairs
-
-
 def ang_diff_deg(a: float, b: float) -> float:
     return abs(((a - b + 180.0) % 360.0) - 180.0)
-
-
-def segment_flight_strips(
-    le: np.ndarray,
-    ln: np.ndarray,
-    yaw: np.ndarray,
-    max_yaw_jump_deg: float = 20.0,
-    max_gap_m: float = 25.0,
-) -> np.ndarray:
-    """Segment sequential frames into rigid flight strips based on heading & spacing."""
-    n_f = len(yaw)
-    strip_id = np.zeros(n_f, dtype=np.int32)
-    cur = 0
-    for i in range(1, n_f):
-        dy = ang_diff_deg(float(yaw[i]), float(yaw[i - 1]))
-        gap = float(math.hypot(le[i] - le[i - 1], ln[i] - ln[i - 1]))
-        if dy > max_yaw_jump_deg or gap > max_gap_m:
-            cur += 1
-        strip_id[i] = cur
-    return strip_id
-
-
-def compute_edge_energy(raw_f32: np.ndarray) -> np.ndarray:
-    """Symmetric, temperature-blind local gradient magnitude (panel borders, skylights, row edges).
-
-    Strictly invariant to additive temperature offsets (never favors cooler or warmer views).
-    """
-    src = np.where(np.isfinite(raw_f32), raw_f32, 0.0).astype(np.float32, copy=False)
-    gx = cv2.Sobel(src, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(src, cv2.CV_32F, 0, 1, ksize=3)
-    return cv2.magnitude(gx, gy)
-
-
-def select_seam_lock_frame(
-    val1: np.ndarray,
-    val2: np.ndarray,
-    cost1: np.ndarray,
-    cost2: np.ndarray,
-    edge1: np.ndarray,
-    edge2: np.ndarray,
-    collar_rel: float = 0.35,
-) -> np.ndarray:
-    """In the narrow near-equidistant Voronoi transition collar, return True to pick frame 2.
-
-    Uses only symmetric geometric cost, edge energy, and |T1 - T2| agreement — never depends
-    on whether T1 or T2 is hotter or cooler (zero hotspot-suppression bias).
-    """
-    finite_c = np.isfinite(cost1) & np.isfinite(cost2)
-    safe_c1 = np.where(finite_c, np.maximum(cost1, 1.0), 1.0)
-    diff_c = np.full(cost1.shape, np.inf, dtype=np.float64)
-    diff_c[finite_c] = cost2[finite_c] - cost1[finite_c]
-    in_collar = finite_c & ((diff_c / safe_c1) <= collar_rel)
-    # Lower edge energy -> smoother surface (aisle/roof decking) rather than panel border/skylight
-    better_geom_context = (edge2 < edge1) & (np.abs(val2 - val1) < 2.5)
-    # Keep nadir winner outside the transition collar
-    return in_collar & better_geom_context
 
 
 def fill_continuous_narrow(measured: np.ndarray, max_dist_px: int = 6) -> tuple[np.ndarray, np.ndarray]:
@@ -451,8 +355,6 @@ def main() -> None:
     parser.add_argument("--fx", type=float, default=758.33)
     parser.add_argument("--k1", type=float, default=-0.20)
     parser.add_argument("--gps-gate-m", type=float, default=2.2)
-    parser.add_argument("--cross-strip-gate-m", type=float, default=2.2, help="Shift gate for cross-strip pairs (default 2.2m to keep 1 connected component)")
-    parser.add_argument("--geometry-backend", choices=("internal", "colmap"), default="internal", help="Geometry solver: internal 3-DOF+boresight BA or external COLMAP 6-DOF SfM")
     parser.add_argument("--emissivity", type=float, default=0.95)
     parser.add_argument("--reflected-temp", type=float, default=25.0)
     parser.add_argument("--humidity", type=float, default=50.0)
@@ -460,27 +362,12 @@ def main() -> None:
     parser.add_argument("--seam-blend-px", type=int, default=5)
     parser.add_argument("--max-features", type=int, default=450, help="Max SIFT features per frame")
     parser.add_argument("--ties-per-pair", type=int, default=8, help="Max tie points sampled per matched pair for BA")
-    parser.add_argument("--matcher", choices=("hybrid", "sift", "eloftr"), default="sift", help="Feature matcher: sift (default, fastest & crash-proof), hybrid (+eLoFTR fallback), or eloftr")
+    parser.add_argument("--matcher", choices=("hybrid", "sift", "eloftr"), default="hybrid", help="Feature matcher: hybrid runs fast Wallis-SIFT + eLoFTR ONNX fallback on weak/disconnected frames")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--correct-offsets", action="store_true", help="Solve zero-mean per-frame thermal offsets and save separate corrected COG")
     parser.add_argument("--debug-layers", action="store_true", help="Also emit continuous/mask/coverage/source_index layers")
     parser.add_argument("--cache-dir", default="", help="Optional shared decoded raw cache dir (content-hashed)")
-    parser.add_argument("--camera-model", default="M3T", help="Camera model key for self-learning calibration memory")
-    parser.add_argument("--no-calibration-memory", action="store_true", help="Disable loading learned camera priors")
-    parser.add_argument("--approve-run", action="store_true", help="Explicitly approve this run to update calibration memory if all quality gates pass")
     args = parser.parse_args()
-
-    sys.path.insert(0, str(SCRIPT_DIR))
-    import calibration_memory
-
-    learned_profile = None if args.no_calibration_memory else calibration_memory.load_profile(args.camera_model)
-    if learned_profile:
-        print(
-            f"[cal-mem] Loaded learned profile for '{learned_profile['camera_model']}' "
-            f"({learned_profile['runs_learned']} run(s): scale={learned_profile['global_scale']}, "
-            f"pitch={learned_profile['pitch_bias_deg']}°, roll={learned_profile['roll_bias_deg']}°, k1={learned_profile['k1']})",
-            flush=True,
-        )
 
     t_all = time.time()
     timings: dict[str, float] = {}
@@ -605,14 +492,19 @@ def main() -> None:
                 raw_cache_mem[idx_] = raw_opt
                 wallis_cache_mem[idx_] = u8_opt
 
+    coords_en = np.column_stack([le, ln])
     max_fp = float(max(math.hypot((cx / fx) * a, (cy / fx) * a) for a in alt))
-    cand_pairs, cross_pairs = select_balanced_pairs(le, ln, yaw, max_fp, max_along=3, max_cross=4)
-
-    if args.geometry_backend == "colmap":
-        sys.path.insert(0, str(SCRIPT_DIR))
-        import sfm_backend
-        sfm_cams, sfm_poses = sfm_backend.run_colmap_sfm(input_dir, out_dir / "colmap_work")
-        print(f"      COLMAP solved {len(sfm_poses)} 6-DOF poses ({len(sfm_cams)} camera(s))", flush=True)
+    tree = cKDTree(coords_en)
+    cand_pairs = []
+    seen_p = set()
+    for i in range(n):
+        idxs = [j for j in tree.query_ball_point(coords_en[i], r=max_fp * 1.9) if j > i]
+        idxs.sort(key=lambda j: (0 if j == i + 1 else 1, float(np.hypot(le[j] - le[i], ln[j] - ln[i]))))
+        for j in idxs[:6]:
+            key = (i, j)
+            if key not in seen_p:
+                seen_p.add(key)
+                cand_pairs.append(key)
 
     r_c2ws_init = [build_r_c2w(yaw[i], pitch[i], roll[i]) for i in range(n)]
 
@@ -640,8 +532,7 @@ def main() -> None:
         ui, uj = np.array(ui, dtype=np.float64), np.array(uj, dtype=np.float64)
         wi_e, wi_n = _proj_norm_world(i, pi)
         wj_e, wj_n = _proj_norm_world(j, pj)
-        pair_gate = float(args.cross_strip_gate_m) if pair in cross_pairs else float(args.gps_gate_m)
-        gate = np.hypot(wi_e - wj_e, wi_n - wj_n) <= pair_gate
+        gate = np.hypot(wi_e - wj_e, wi_n - wj_n) <= args.gps_gate_m
         if int(gate.sum()) < 10:
             return None
         pi, pj, ui, uj = pi[gate], pj[gate], ui[gate], uj[gate]
@@ -658,7 +549,7 @@ def main() -> None:
         de_m, dn_m = float(np.median(wi_e - wj_e)), float(np.median(wi_n - wj_n))
         mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
         periodic_risk = detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n)
-        if periodic_risk or mad > 0.30 or math.hypot(de_m, dn_m) > pair_gate:
+        if periodic_risk or mad > 0.30 or math.hypot(de_m, dn_m) > args.gps_gate_m:
             return None
         # Compute inter-frame temperature differences at matched tie points (Section 2)
         ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[rows[i]["FileName"]], dtype=np.float32).reshape((fh, fw))
@@ -701,10 +592,7 @@ def main() -> None:
     if weak_pairs:
         try:
             import onnxruntime as ort
-            so = ort.SessionOptions()
-            so.intra_op_num_threads = 1
-            so.inter_op_num_threads = 1
-            sess = ort.InferenceSession(str(eloftr_model), sess_options=so, providers=["CPUExecutionProvider"])
+            sess = ort.InferenceSession(str(eloftr_model), providers=["CPUExecutionProvider"])
             for i, j in weak_pairs[:24]:
                 ui_e = wallis_cache_mem[i] if wallis_cache_mem else None
                 uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
@@ -774,53 +662,32 @@ def main() -> None:
         flush=True,
     )
 
-    # 4. Sparse 3-DOF Pose Graph + shared global scale + shared pitch/roll boresight BA
+    # 4. Sparse 3-DOF Pose Graph + 1 shared global scale BA (uses same R_c2w as renderer)
     t4 = time.time()
-    x0 = np.zeros(3 * n + 3, dtype=np.float64)
+    x0 = np.zeros(3 * n + 1, dtype=np.float64)
     yaw_rad = np.radians(yaw)
     for i in range(n):
         x0[3 * i : 3 * i + 3] = [le[i], ln[i], yaw_rad[i]]
-    x0[3 * n] = float(learned_profile["global_scale"]) if learned_profile else 1.0
-    x0[3 * n + 1] = math.radians(float(learned_profile["pitch_bias_deg"])) if learned_profile else 0.0
-    x0[3 * n + 2] = math.radians(float(learned_profile["roll_bias_deg"])) if learned_profile else 0.0
+    x0[3 * n] = 1.0
 
     w_pos_f = np.where(is_turnaround | (deg <= 2), 2.20, 1.20)
     w_yaw_f = np.where(is_turnaround | (deg <= 2), 5.0, 3.0)
     w_scale_global = 8.0
-    w_boresight = 2.0
     seq_prev = np.array([i - 1 for i in range(1, n) if not is_turnaround[i] and not is_turnaround[i - 1]], dtype=np.int32)
     seq_curr = seq_prev + 1
     w_yaw_smooth = 4.0
 
     m_pr = np.array([build_pitch_roll_matrix(pitch[i], roll[i]) for i in range(n)], dtype=np.float64)
 
-    def solve_ba(
-        ti: np.ndarray,
-        tj: np.ndarray,
-        tpi: np.ndarray,
-        tpj: np.ndarray,
-        init: np.ndarray,
-        fix_boresight: bool = False,
-    ):
+    def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray):
         def proj(params, idx, pts):
-            """Vectorized exact match to `build_r_c2w(yaw, pitch+dp_b, roll+dr_b)` used by renderer."""
+            """Vectorized exact match to `build_r_c2w(yaw, pitch, roll)` used by the renderer."""
             s_g = params[3 * n]
-            dp_b = params[3 * n + 1]
-            dr_b = params[3 * n + 2]
             rx, ry = pts[:, 0], pts[:, 1]
             m = m_pr[idx]
             e2 = m[:, 0, 0] * rx + m[:, 0, 1] * ry + m[:, 0, 2]
             n2 = m[:, 1, 0] * rx + m[:, 1, 1] * ry + m[:, 1, 2]
             u2 = m[:, 2, 0] * rx + m[:, 2, 1] * ry + m[:, 2, 2]
-            # Small shared boresight rotation in nadir frame (eliminates opposing N/S strip shear)
-            if abs(dp_b) > 1e-9 or abs(dr_b) > 1e-9:
-                cpb, spb = math.cos(dp_b), math.sin(dp_b)
-                crb, srb = math.cos(dr_b), math.sin(dr_b)
-                e_b = crb * e2 + srb * u2
-                u_b = -srb * e2 + crb * u2
-                n_b = cpb * n2 - spb * u_b
-                u2 = spb * n2 + cpb * u_b
-                e2, n2 = e_b, n_b
             yaw_i = params[3 * idx + 2]
             cy, sy = np.cos(yaw_i), np.sin(yaw_i)
             de = cy * e2 + sy * n2
@@ -838,11 +705,7 @@ def main() -> None:
             r_pn = w_pos_f * (params[1 : 3 * n : 3] - ln)
             dy = np.arctan2(np.sin(params[2 : 3 * n : 3] - yaw_rad), np.cos(params[2 : 3 * n : 3] - yaw_rad))
             r_yw = w_yaw_f * dy
-            r_sg = np.array([
-                w_scale_global * (params[3 * n] - 1.0),
-                w_boresight * params[3 * n + 1],
-                w_boresight * params[3 * n + 2],
-            ])
+            r_sg = np.array([w_scale_global * (params[3 * n] - 1.0)])
             if len(seq_prev) > 0:
                 d_opt = np.arctan2(
                     np.sin(params[3 * seq_curr + 2] - params[3 * seq_prev + 2]),
@@ -858,53 +721,36 @@ def main() -> None:
 
         m_tie = 2 * len(ti)
         m_ys = len(seq_prev)
-        sp = lil_matrix((m_tie + 3 * n + 3 + m_ys, 3 * n + 3), dtype=np.int8)
+        sp = lil_matrix((m_tie + 3 * n + 1 + m_ys, 3 * n + 1), dtype=np.int8)
         rows_idx = np.arange(len(ti))
         for k in range(3):
             sp[2 * rows_idx, 3 * ti + k] = 1
             sp[2 * rows_idx + 1, 3 * ti + k] = 1
             sp[2 * rows_idx, 3 * tj + k] = 1
             sp[2 * rows_idx + 1, 3 * tj + k] = 1
-        sp[0:m_tie, 3 * n : 3 * n + 3] = 1
+        sp[0:m_tie, 3 * n] = 1
         for i in range(n):
             sp[m_tie + i, 3 * i] = 1
             sp[m_tie + n + i, 3 * i + 1] = 1
             sp[m_tie + 2 * n + i, 3 * i + 2] = 1
         sp[m_tie + 3 * n, 3 * n] = 1
-        sp[m_tie + 3 * n + 1, 3 * n + 1] = 1
-        sp[m_tie + 3 * n + 2, 3 * n + 2] = 1
-        base_ys = m_tie + 3 * n + 3
+        base_ys = m_tie + 3 * n + 1
         for k_s in range(m_ys):
             sp[base_ys + k_s, 3 * seq_prev[k_s] + 2] = 1
             sp[base_ys + k_s, 3 * seq_curr[k_s] + 2] = 1
-        lb = np.full(3 * n + 3, -np.inf)
-        ub = np.full(3 * n + 3, np.inf)
+        lb = np.full(3 * n + 1, -np.inf)
+        ub = np.full(3 * n + 1, np.inf)
         lb[3 * n], ub[3 * n] = 0.88, 1.15
-        if fix_boresight:
-            # Intra-strip ties cannot observe boresight without cross-strip opposing passes;
-            # letting it float pushes northbound and southbound strips in opposite directions!
-            lb[3 * n + 1], ub[3 * n + 1] = -1e-6, 1e-6
-            lb[3 * n + 2], ub[3 * n + 2] = -1e-6, 1e-6
-        else:
-            lb[3 * n + 1], ub[3 * n + 1] = math.radians(-4.0), math.radians(4.0)
-            lb[3 * n + 2], ub[3 * n + 2] = math.radians(-4.0), math.radians(4.0)
         res = least_squares(residuals, init, bounds=(lb, ub), jac_sparsity=sp, loss="soft_l1", f_scale=0.12, max_nfev=30)
         rf = residuals(res.x)[:m_tie]
         return res.x, np.hypot(rf[0::2], rf[1::2])
 
-    strip_id = segment_flight_strips(le, ln, yaw, max_yaw_jump_deg=20.0, max_gap_m=25.0)
-    num_strips = int(strip_id.max()) + 1 if n > 0 else 0
-    strip_stage_a_s = 0.0
-    strip_stage_b_s = 0.0
     opt3 = x0.copy()
     err0 = np.array([0.0])
     err1 = np.array([0.0])
     pruned_ties = 0
     if len(tie_i) >= 10:
-        print(
-            f"[4/6] Joint 3-DOF + shared boresight/scale BA ({len(tie_i)} ties across {num_strips} strips)…",
-            flush=True,
-        )
+        print("[4/6] Running 2-stage 3-DOF + global-scale Bundle Adjustment…", flush=True)
         c0, s0 = np.cos(x0[2 : 3 * n : 3]), np.sin(x0[2 : 3 * n : 3])
         err0 = np.hypot(
             (x0[3 * tie_i] + alt[tie_i] * (c0[tie_i] * tie_pi[:, 0] - s0[tie_i] * tie_pi[:, 1]))
@@ -912,41 +758,23 @@ def main() -> None:
             (x0[3 * tie_i + 1] + alt[tie_i] * (-s0[tie_i] * tie_pi[:, 0] - c0[tie_i] * tie_pi[:, 1]))
             - (x0[3 * tie_j + 1] + alt[tie_j] * (-s0[tie_j] * tie_pj[:, 0] - c0[tie_j] * tie_pj[:, 1])),
         )
-        # Single-stage joint BA optimizes ALL along-strip + cross-strip ties together so
-        # shared pitch/roll boresight and global scale are strongly observable across opposing passes.
-        ta0 = time.time()
-        opt3, err1 = solve_ba(tie_i, tie_j, tie_pi, tie_pj, x0, fix_boresight=False)
-        keep_mask = err1 <= max(0.35, 3.5 * float(np.median(err1)))
-        pruned_ties = int((~keep_mask).sum())
-        if int(keep_mask.sum()) >= 10:
-            opt3, err1 = solve_ba(
-                tie_i[keep_mask], tie_j[keep_mask], tie_pi[keep_mask], tie_pj[keep_mask], opt3,
-                fix_boresight=False,
-            )
-        strip_stage_a_s = round(time.time() - ta0, 2)
+        opt1, e1 = solve_ba(tie_i, tie_j, tie_pi, tie_pj, x0)
+        keep = e1 <= max(0.35, 3.5 * float(np.median(e1)))
+        pruned_ties = int((~keep).sum())
+        if int(keep.sum()) >= 10:
+            opt3, err1 = solve_ba(tie_i[keep], tie_j[keep], tie_pi[keep], tie_pj[keep], opt1)
+        else:
+            opt3, err1 = opt1, e1
     global_scale = float(opt3[3 * n])
-    pitch_bias_rad = float(opt3[3 * n + 1])
-    roll_bias_rad = float(opt3[3 * n + 2])
     centers = np.column_stack([opt3[0 : 3 * n : 3], opt3[1 : 3 * n : 3], alt * global_scale])
     yaws_opt = np.degrees(opt3[2 : 3 * n : 3])
-    cpb, spb = math.cos(pitch_bias_rad), math.sin(pitch_bias_rad)
-    crb, srb = math.cos(roll_bias_rad), math.sin(roll_bias_rad)
-    r_boresight = np.array([[1.0, 0.0, 0.0], [0.0, cpb, -spb], [0.0, spb, cpb]], dtype=np.float64) @ np.array(
-        [[crb, 0.0, srb], [0.0, 1.0, 0.0], [-srb, 0.0, crb]], dtype=np.float64
-    )
-    r_c2ws = []
-    for i in range(n):
-        yr = math.radians(yaws_opt[i])
-        cy, sy = math.cos(yr), math.sin(yr)
-        rz = np.array([[cy, sy, 0.0], [-sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-        r_c2ws.append(rz @ r_boresight @ m_pr[i])
+    r_c2ws = [build_r_c2w(yaws_opt[i], pitch[i], roll[i]) for i in range(n)]
     gps_shift = np.hypot(centers[:, 0] - le, centers[:, 1] - ln)
     timings["bundle_adjust_s"] = round(time.time() - t4, 2)
     print(
         f"      Before: med={np.median(err0)*100:.2f} cm | After: med={np.median(err1)*100:.2f} cm, "
         f"p90={np.percentile(err1, 90)*100:.2f} cm, p99={np.percentile(err1, 99)*100:.2f} cm "
-        f"(scale={global_scale:.4f}, pitch_bias={math.degrees(pitch_bias_rad):.2f}°, "
-        f"roll_bias={math.degrees(roll_bias_rad):.2f}°, pruned={pruned_ties}, {timings['bundle_adjust_s']}s)",
+        f"(scale={global_scale:.4f}, pruned={pruned_ties}, {timings['bundle_adjust_s']}s)",
         flush=True,
     )
 
@@ -1005,16 +833,10 @@ def main() -> None:
     meas_corr = np.full((H_px, W), NODATA, dtype=np.float32) if args.correct_offsets else None
     src_idx = np.full((H_px, W), np.iinfo(np.uint32).max, dtype=np.uint32)
     best_cost = np.full((H_px, W), np.inf, dtype=np.float32)
-    best_edge = np.full((H_px, W), np.inf, dtype=np.float32)
-    best2_cost = np.full((H_px, W), np.inf, dtype=np.float32)
-    best2_val = np.full((H_px, W), NODATA, dtype=np.float32)
-    best2_edge = np.full((H_px, W), np.inf, dtype=np.float32)
-    best2_src = np.full((H_px, W), np.iinfo(np.uint32).max, dtype=np.uint32)
     cov = np.zeros((H_px, W), dtype=np.uint16) if args.debug_layers else None
 
     for i, r in enumerate(rows):
         raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[r["FileName"]], dtype=np.float32).reshape((fh, fw))
-        edge_map = compute_edge_energy(raw)
         b = boxes[i]
         x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
         x1_ = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
@@ -1043,59 +865,21 @@ def main() -> None:
         iu = np.clip(np.floor(u), 0, fw - 1).astype(np.int32)
         iv = np.clip(np.floor(v), 0, fh - 1).astype(np.int32)
         vals = raw[iv, iu]
-        e_vals = edge_map[iv, iu]
         pv = inside & np.isfinite(vals)
         if cov is not None:
             sc = cov[y0_:y1_, x0_:x1_]
             sc[pv] = np.minimum(65535, sc[pv].astype(np.int32) + 1).astype(np.uint16)
 
-        # Pure geometry-only nadir selection with top-2 tracking for Helio Seam-Lock
-        cost = ((u - cx) ** 2 + (v - cy) ** 2).astype(np.float32)
+        # Pure geometry-only nadir selection (NEVER depends on pixel temperature -> preserves hot spots!)
+        cost = (u - cx) ** 2 + (v - cy) ** 2
         sb = best_cost[y0_:y1_, x0_:x1_]
-        sb2 = best2_cost[y0_:y1_, x0_:x1_]
-        sm = meas[y0_:y1_, x0_:x1_]
-        se = best_edge[y0_:y1_, x0_:x1_]
-        ss = src_idx[y0_:y1_, x0_:x1_]
-        sm2 = best2_val[y0_:y1_, x0_:x1_]
-        se2 = best2_edge[y0_:y1_, x0_:x1_]
-        ss2 = best2_src[y0_:y1_, x0_:x1_]
-
-        take1 = pv & (cost < sb)
-        take2 = pv & (~take1) & (cost < sb2)
-        if take1.any():
-            # Demote previous winner to #2 before replacing
-            sb2[take1] = sb[take1]
-            sm2[take1] = sm[take1]
-            se2[take1] = se[take1]
-            ss2[take1] = ss[take1]
-            sm[take1] = vals[take1]
+        take = pv & (cost < sb)
+        if take.any():
+            meas[y0_:y1_, x0_:x1_][take] = vals[take]
             if meas_corr is not None:
-                meas_corr[y0_:y1_, x0_:x1_][take1] = vals[take1] + frame_offsets[i]
-            ss[take1] = i
-            sb[take1] = cost[take1]
-            se[take1] = e_vals[take1]
-        if take2.any():
-            sb2[take2] = cost[take2]
-            sm2[take2] = vals[take2]
-            se2[take2] = e_vals[take2]
-            ss2[take2] = i
-
-    # Helio Seam-Lock: symmetric, temperature-blind edge-avoidance inside Voronoi transition collar
-    # Copies verbatim NEAREST source pixel from winner #2 where #1/#2 are nearly equidistant and
-    # #2 sits on smoother context (aisle/roof decking) rather than a sharp panel edge.
-    has_two = (meas != NODATA) & (best2_val != NODATA) & (best2_src < n)
-    seam_lock_swapped = 0
-    if has_two.any():
-        swap_mask = has_two & select_seam_lock_frame(
-            meas, best2_val, best_cost, best2_cost, best_edge, best2_edge, collar_rel=0.35
-        )
-        seam_lock_swapped = int(swap_mask.sum())
-        if seam_lock_swapped > 0:
-            meas[swap_mask] = best2_val[swap_mask]
-            if meas_corr is not None:
-                meas_corr[swap_mask] = best2_val[swap_mask] + frame_offsets[best2_src[swap_mask]]
-            src_idx[swap_mask] = best2_src[swap_mask]
-    del best_edge, best2_cost, best2_val, best2_edge, best2_src
+                meas_corr[y0_:y1_, x0_:x1_][take] = vals[take] + frame_offsets[i]
+            src_idx[y0_:y1_, x0_:x1_][take] = i
+            sb[take] = cost[take]
 
     # Independent reprojection sample-transfer check (does NOT reuse saved iu/iv!)
     valid_mask = meas != NODATA
@@ -1234,15 +1018,7 @@ def main() -> None:
         "feature_enhancement": "Wallis filter (win=31, target_mean=127, target_std=50)",
         "matcher": args.matcher,
         "eloftr_fallback_pairs": eloftr_fallback_pairs,
-        "geometry_backend": args.geometry_backend,
-        "solver": "Single-stage joint 3-DOF + shared boresight/scale BA",
-        "num_strips": num_strips,
-        "joint_ba_s": strip_stage_a_s,
-        "cross_strip_pairs": len(cross_pairs),
-        "cross_strip_gate_m": args.cross_strip_gate_m,
-        "pitch_boresight_deg": round(math.degrees(pitch_bias_rad), 4),
-        "roll_boresight_deg": round(math.degrees(roll_bias_rad), 4),
-        "seam_lock_swapped_px": seam_lock_swapped,
+        "solver": "3-DOF per frame (e, n, yaw) + 1 shared global scale",
         "radiometry": {
             "emissivity": args.emissivity,
             "reflected_temp_c": args.reflected_temp,
@@ -1302,26 +1078,13 @@ def main() -> None:
     timings["total_s"] = round(time.time() - t_all, 2)
     manifest = json.loads(man_path.read_text(encoding="utf-8"))
     manifest["timings_s"] = timings
-    manifest["camera_model"] = calibration_memory.sanitize_camera_model(args.camera_model)
-    manifest["k1"] = args.k1
-    manifest["calibration_profile_used"] = bool(learned_profile)
-    gate_ok, gate_details = calibration_memory.evaluate_quality_gates(manifest)
-    manifest["quality_gate_passed"] = gate_ok
-    manifest["quality_gate_details"] = gate_details
-    cal_ok, cal_msg, _ = calibration_memory.update_profile_from_manifest(
-        args.camera_model, manifest, approved=args.approve_run, k1=args.k1
-    )
-    manifest["calibration_memory_updated"] = cal_ok
     man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     print(
         f"DONE in {timings['total_s']}s -> {out_dir} | cog_valid=True | "
-        f"quality_gate={'PASS' if gate_ok else 'FAIL'} | "
         f"reproj_consistency_max_err={indep_max_err:.6f}°C ({indep_checked} px checked)",
         flush=True,
     )
-    if args.approve_run:
-        print(f"[cal-mem] {cal_msg}", flush=True)
 
 
 if __name__ == "__main__":

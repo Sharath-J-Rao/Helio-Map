@@ -13,10 +13,7 @@ from heliomap_pipeline import (
     apply_wallis_filter,
     build_pitch_roll_matrix,
     build_r_c2w,
-    compute_edge_energy,
     detect_periodic_shift_risk,
-    select_balanced_pairs,
-    select_seam_lock_frame,
     settings_hash,
     undistort_norm,
 )
@@ -72,16 +69,6 @@ class TestPipelineHelpers(unittest.TestCase):
             p_ba = np.array([de, dn]) * (-50.0 / u2)
             np.testing.assert_allclose(p_ba, p_render, atol=1e-12)
 
-    def test_select_balanced_pairs_reserves_cross_strip(self):
-        # Two parallel flight strips (northbound idx 0..4, southbound idx 5..9)
-        le = np.array([0, 0, 0, 0, 0, 4, 4, 4, 4, 4], dtype=np.float64)
-        ln = np.array([0, 2, 4, 6, 8, 8, 6, 4, 2, 0], dtype=np.float64)
-        yaw = np.array([0, 0, 0, 0, 0, 180, 180, 180, 180, 180], dtype=np.float64)
-        pairs, cross = select_balanced_pairs(le, ln, yaw, max_fp=5.0, max_along=2, max_cross=2)
-        self.assertGreater(len(pairs), 0)
-        self.assertGreater(len(cross), 0)
-        self.assertTrue(any(i < 5 <= j for i, j in cross))
-
     def test_colmap_text_parsers(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
@@ -95,23 +82,6 @@ class TestPipelineHelpers(unittest.TestCase):
             self.assertEqual(cams[1].model, "OPENCV")
             np.testing.assert_allclose(poses["frame001.jpg"].rotation_w2c(), np.eye(3), atol=1e-12)
             np.testing.assert_allclose(poses["frame001.jpg"].camera_center_world(), [-1.0, -2.0, -3.0], atol=1e-12)
-
-    def test_seam_lock_temperature_invariant(self):
-        v1 = np.array([25.0, 40.0, 30.0], dtype=np.float32)
-        v2 = np.array([25.5, 39.5, 30.2], dtype=np.float32)
-        c1 = np.array([100.0, 100.0, 100.0], dtype=np.float32)
-        c2 = np.array([110.0, 120.0, 200.0], dtype=np.float32)
-        e1 = np.array([10.0, 10.0, 10.0], dtype=np.float32)
-        e2 = np.array([2.0, 2.0, 2.0], dtype=np.float32)
-        m_base = select_seam_lock_frame(v1, v2, c1, c2, e1, e2, collar_rel=0.35)
-        # Adding +50°C or negating temperatures must produce the EXACT same decision (zero hotspot bias)
-        m_shift = select_seam_lock_frame(v1 + 50.0, v2 + 50.0, c1, c2, e1, e2, collar_rel=0.35)
-        m_neg = select_seam_lock_frame(-v1, -v2, c1, c2, e1, e2, collar_rel=0.35)
-        np.testing.assert_array_equal(m_base, m_shift)
-        np.testing.assert_array_equal(m_base, m_neg)
-        # Edge energy must also be shift-invariant
-        img = np.linspace(20.0, 50.0, 32 * 32, dtype=np.float32).reshape((32, 32))
-        np.testing.assert_allclose(compute_edge_energy(img), compute_edge_energy(img + 100.0), atol=1e-4)
 
     def test_calibration_memory_gates_and_ema(self):
         import tempfile
