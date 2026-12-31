@@ -319,6 +319,26 @@ def ang_diff_deg(a: float, b: float) -> float:
     return abs(((a - b + 180.0) % 360.0) - 180.0)
 
 
+def segment_flight_strips(
+    le: np.ndarray,
+    ln: np.ndarray,
+    yaw: np.ndarray,
+    max_yaw_jump_deg: float = 20.0,
+    max_gap_m: float = 25.0,
+) -> np.ndarray:
+    """Segment sequential frames into rigid flight strips based on heading & spacing."""
+    n_f = len(yaw)
+    strip_id = np.zeros(n_f, dtype=np.int32)
+    cur = 0
+    for i in range(1, n_f):
+        dy = ang_diff_deg(float(yaw[i]), float(yaw[i - 1]))
+        gap = float(math.hypot(le[i] - le[i - 1], ln[i] - ln[i - 1]))
+        if dy > max_yaw_jump_deg or gap > max_gap_m:
+            cur += 1
+        strip_id[i] = cur
+    return strip_id
+
+
 def compute_edge_energy(raw_f32: np.ndarray) -> np.ndarray:
     """Symmetric, temperature-blind local gradient magnitude (panel borders, skylights, row edges).
 
@@ -346,7 +366,8 @@ def select_seam_lock_frame(
     """
     finite_c = np.isfinite(cost1) & np.isfinite(cost2)
     safe_c1 = np.where(finite_c, np.maximum(cost1, 1.0), 1.0)
-    diff_c = np.where(finite_c, cost2 - cost1, np.inf)
+    diff_c = np.full(cost1.shape, np.inf, dtype=np.float64)
+    diff_c[finite_c] = cost2[finite_c] - cost1[finite_c]
     in_collar = finite_c & ((diff_c / safe_c1) <= collar_rel)
     # Lower edge energy -> smoother surface (aisle/roof decking) rather than panel border/skylight
     better_geom_context = (edge2 < edge1) & (np.abs(val2 - val1) < 2.5)
@@ -430,7 +451,7 @@ def main() -> None:
     parser.add_argument("--fx", type=float, default=758.33)
     parser.add_argument("--k1", type=float, default=-0.20)
     parser.add_argument("--gps-gate-m", type=float, default=2.2)
-    parser.add_argument("--cross-strip-gate-m", type=float, default=1.2, help="Stricter shift gate for cross-strip pairs to prevent repeating-row snapping")
+    parser.add_argument("--cross-strip-gate-m", type=float, default=2.2, help="Shift gate for cross-strip pairs (default 2.2m to keep 1 connected component)")
     parser.add_argument("--geometry-backend", choices=("internal", "colmap"), default="internal", help="Geometry solver: internal 3-DOF+boresight BA or external COLMAP 6-DOF SfM")
     parser.add_argument("--emissivity", type=float, default=0.95)
     parser.add_argument("--reflected-temp", type=float, default=25.0)
@@ -444,7 +465,22 @@ def main() -> None:
     parser.add_argument("--correct-offsets", action="store_true", help="Solve zero-mean per-frame thermal offsets and save separate corrected COG")
     parser.add_argument("--debug-layers", action="store_true", help="Also emit continuous/mask/coverage/source_index layers")
     parser.add_argument("--cache-dir", default="", help="Optional shared decoded raw cache dir (content-hashed)")
+    parser.add_argument("--camera-model", default="M3T", help="Camera model key for self-learning calibration memory")
+    parser.add_argument("--no-calibration-memory", action="store_true", help="Disable loading learned camera priors")
+    parser.add_argument("--approve-run", action="store_true", help="Explicitly approve this run to update calibration memory if all quality gates pass")
     args = parser.parse_args()
+
+    sys.path.insert(0, str(SCRIPT_DIR))
+    import calibration_memory
+
+    learned_profile = None if args.no_calibration_memory else calibration_memory.load_profile(args.camera_model)
+    if learned_profile:
+        print(
+            f"[cal-mem] Loaded learned profile for '{learned_profile['camera_model']}' "
+            f"({learned_profile['runs_learned']} run(s): scale={learned_profile['global_scale']}, "
+            f"pitch={learned_profile['pitch_bias_deg']}°, roll={learned_profile['roll_bias_deg']}°, k1={learned_profile['k1']})",
+            flush=True,
+        )
 
     t_all = time.time()
     timings: dict[str, float] = {}
@@ -744,9 +780,9 @@ def main() -> None:
     yaw_rad = np.radians(yaw)
     for i in range(n):
         x0[3 * i : 3 * i + 3] = [le[i], ln[i], yaw_rad[i]]
-    x0[3 * n] = 1.0      # global scale
-    x0[3 * n + 1] = 0.0  # shared pitch boresight bias (rad)
-    x0[3 * n + 2] = 0.0  # shared roll boresight bias (rad)
+    x0[3 * n] = float(learned_profile["global_scale"]) if learned_profile else 1.0
+    x0[3 * n + 1] = math.radians(float(learned_profile["pitch_bias_deg"])) if learned_profile else 0.0
+    x0[3 * n + 2] = math.radians(float(learned_profile["roll_bias_deg"])) if learned_profile else 0.0
 
     w_pos_f = np.where(is_turnaround | (deg <= 2), 2.20, 1.20)
     w_yaw_f = np.where(is_turnaround | (deg <= 2), 5.0, 3.0)
@@ -758,7 +794,14 @@ def main() -> None:
 
     m_pr = np.array([build_pitch_roll_matrix(pitch[i], roll[i]) for i in range(n)], dtype=np.float64)
 
-    def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray):
+    def solve_ba(
+        ti: np.ndarray,
+        tj: np.ndarray,
+        tpi: np.ndarray,
+        tpj: np.ndarray,
+        init: np.ndarray,
+        fix_boresight: bool = False,
+    ):
         def proj(params, idx, pts):
             """Vectorized exact match to `build_r_c2w(yaw, pitch+dp_b, roll+dr_b)` used by renderer."""
             s_g = params[3 * n]
@@ -837,18 +880,31 @@ def main() -> None:
         lb = np.full(3 * n + 3, -np.inf)
         ub = np.full(3 * n + 3, np.inf)
         lb[3 * n], ub[3 * n] = 0.88, 1.15
-        lb[3 * n + 1], ub[3 * n + 1] = math.radians(-4.0), math.radians(4.0)
-        lb[3 * n + 2], ub[3 * n + 2] = math.radians(-4.0), math.radians(4.0)
+        if fix_boresight:
+            # Intra-strip ties cannot observe boresight without cross-strip opposing passes;
+            # letting it float pushes northbound and southbound strips in opposite directions!
+            lb[3 * n + 1], ub[3 * n + 1] = -1e-6, 1e-6
+            lb[3 * n + 2], ub[3 * n + 2] = -1e-6, 1e-6
+        else:
+            lb[3 * n + 1], ub[3 * n + 1] = math.radians(-4.0), math.radians(4.0)
+            lb[3 * n + 2], ub[3 * n + 2] = math.radians(-4.0), math.radians(4.0)
         res = least_squares(residuals, init, bounds=(lb, ub), jac_sparsity=sp, loss="soft_l1", f_scale=0.12, max_nfev=30)
         rf = residuals(res.x)[:m_tie]
         return res.x, np.hypot(rf[0::2], rf[1::2])
 
+    strip_id = segment_flight_strips(le, ln, yaw, max_yaw_jump_deg=20.0, max_gap_m=25.0)
+    num_strips = int(strip_id.max()) + 1 if n > 0 else 0
+    strip_stage_a_s = 0.0
+    strip_stage_b_s = 0.0
     opt3 = x0.copy()
     err0 = np.array([0.0])
     err1 = np.array([0.0])
     pruned_ties = 0
     if len(tie_i) >= 10:
-        print("[4/6] Running 2-stage 3-DOF + global-scale + boresight Bundle Adjustment…", flush=True)
+        print(
+            f"[4/6] Joint 3-DOF + shared boresight/scale BA ({len(tie_i)} ties across {num_strips} strips)…",
+            flush=True,
+        )
         c0, s0 = np.cos(x0[2 : 3 * n : 3]), np.sin(x0[2 : 3 * n : 3])
         err0 = np.hypot(
             (x0[3 * tie_i] + alt[tie_i] * (c0[tie_i] * tie_pi[:, 0] - s0[tie_i] * tie_pi[:, 1]))
@@ -856,13 +912,18 @@ def main() -> None:
             (x0[3 * tie_i + 1] + alt[tie_i] * (-s0[tie_i] * tie_pi[:, 0] - c0[tie_i] * tie_pi[:, 1]))
             - (x0[3 * tie_j + 1] + alt[tie_j] * (-s0[tie_j] * tie_pj[:, 0] - c0[tie_j] * tie_pj[:, 1])),
         )
-        opt1, e1 = solve_ba(tie_i, tie_j, tie_pi, tie_pj, x0)
-        keep = e1 <= max(0.35, 3.5 * float(np.median(e1)))
-        pruned_ties = int((~keep).sum())
-        if int(keep.sum()) >= 10:
-            opt3, err1 = solve_ba(tie_i[keep], tie_j[keep], tie_pi[keep], tie_pj[keep], opt1)
-        else:
-            opt3, err1 = opt1, e1
+        # Single-stage joint BA optimizes ALL along-strip + cross-strip ties together so
+        # shared pitch/roll boresight and global scale are strongly observable across opposing passes.
+        ta0 = time.time()
+        opt3, err1 = solve_ba(tie_i, tie_j, tie_pi, tie_pj, x0, fix_boresight=False)
+        keep_mask = err1 <= max(0.35, 3.5 * float(np.median(err1)))
+        pruned_ties = int((~keep_mask).sum())
+        if int(keep_mask.sum()) >= 10:
+            opt3, err1 = solve_ba(
+                tie_i[keep_mask], tie_j[keep_mask], tie_pi[keep_mask], tie_pj[keep_mask], opt3,
+                fix_boresight=False,
+            )
+        strip_stage_a_s = round(time.time() - ta0, 2)
     global_scale = float(opt3[3 * n])
     pitch_bias_rad = float(opt3[3 * n + 1])
     roll_bias_rad = float(opt3[3 * n + 2])
@@ -1174,7 +1235,9 @@ def main() -> None:
         "matcher": args.matcher,
         "eloftr_fallback_pairs": eloftr_fallback_pairs,
         "geometry_backend": args.geometry_backend,
-        "solver": "3-DOF per frame (e, n, yaw) + shared global scale + shared pitch/roll boresight",
+        "solver": "Single-stage joint 3-DOF + shared boresight/scale BA",
+        "num_strips": num_strips,
+        "joint_ba_s": strip_stage_a_s,
         "cross_strip_pairs": len(cross_pairs),
         "cross_strip_gate_m": args.cross_strip_gate_m,
         "pitch_boresight_deg": round(math.degrees(pitch_bias_rad), 4),
@@ -1239,13 +1302,26 @@ def main() -> None:
     timings["total_s"] = round(time.time() - t_all, 2)
     manifest = json.loads(man_path.read_text(encoding="utf-8"))
     manifest["timings_s"] = timings
+    manifest["camera_model"] = calibration_memory.sanitize_camera_model(args.camera_model)
+    manifest["k1"] = args.k1
+    manifest["calibration_profile_used"] = bool(learned_profile)
+    gate_ok, gate_details = calibration_memory.evaluate_quality_gates(manifest)
+    manifest["quality_gate_passed"] = gate_ok
+    manifest["quality_gate_details"] = gate_details
+    cal_ok, cal_msg, _ = calibration_memory.update_profile_from_manifest(
+        args.camera_model, manifest, approved=args.approve_run, k1=args.k1
+    )
+    manifest["calibration_memory_updated"] = cal_ok
     man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     print(
         f"DONE in {timings['total_s']}s -> {out_dir} | cog_valid=True | "
+        f"quality_gate={'PASS' if gate_ok else 'FAIL'} | "
         f"reproj_consistency_max_err={indep_max_err:.6f}°C ({indep_checked} px checked)",
         flush=True,
     )
+    if args.approve_run:
+        print(f"[cal-mem] {cal_msg}", flush=True)
 
 
 if __name__ == "__main__":
