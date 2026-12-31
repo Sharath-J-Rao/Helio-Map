@@ -50,8 +50,14 @@ from scipy.spatial import cKDTree
 
 try:
     from .camera_profiles import normalize_model, PROFILES as CAMERA_PROFILES, nominal_fx_px
+    from .radiometric_decoder import (
+        inspect_file_metadata, decode_flir_jpeg, decode_tiff, write_float32_cache,
+    )
 except ImportError:  # direct Windows script execution
     from camera_profiles import normalize_model, PROFILES as CAMERA_PROFILES, nominal_fx_px
+    from radiometric_decoder import (
+        inspect_file_metadata, decode_flir_jpeg, decode_tiff, write_float32_cache,
+    )
 
 try:
     from .diagnostics_report import generate_quality_report, refresh_debug_bundle
@@ -120,9 +126,17 @@ def decoded_frame_path(row: dict, raw_paths: dict[str, Path]) -> Path:
         ) from exc
 
 
-def settings_hash(emissivity: float, reflected_temp: float, humidity: float, distance: float) -> str:
-    payload = f"e={emissivity:.4f}|r={reflected_temp:.2f}|h={humidity:.2f}|d={distance:.2f}|fmt=float32"
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+def settings_hash(
+    emissivity: float, reflected_temp: float, humidity: float, distance: float,
+    sensor_vendor: str = "auto", tiff_unit: str = "auto",
+    tiff_scale: float = 1.0, tiff_offset: float = 0.0,
+) -> str:
+    payload = (
+        f"e={emissivity:.6f}|r={reflected_temp:.4f}|h={humidity:.4f}|d={distance:.4f}|"
+        f"vendor={sensor_vendor}|tiff_unit={tiff_unit}|tiff_scale={tiff_scale:.9g}|"
+        f"tiff_offset={tiff_offset:.9g}|fmt=float32-celsius"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
 def apply_wallis_filter(
@@ -153,72 +167,47 @@ def get_xmp_value(xmp: str, tag: str) -> str:
     return m.group(1) if m else ""
 
 
-def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
+def _read_one_xmp(
+    fp: Path,
+    sensor_vendor: str = "auto",
+    altitude_agl_fallback_m: float = 0.0,
+    fallback_yaw_deg: float = 0.0,
+    fallback_pitch_deg: float = -90.0,
+    fallback_roll_deg: float = 0.0,
+) -> tuple[dict | None, dict | None]:
+    """Compatibility name for the unified DJI/FLIR/TIFF metadata reader."""
     try:
-        with fp.open("rb") as stream:
-            head = stream.read(262144)
-    except OSError as exc:
-        return None, {"file_name": fp.name, "reason": f"read_error: {exc}"}
-    m = re.search(rb"<x:xmpmeta.*?</x:xmpmeta>", head, re.DOTALL)
-    if not m:
-        return None, {"file_name": fp.name, "reason": "missing_dji_xmp_metadata"}
-    xmp = m.group(0).decode("utf-8", errors="replace")
-    try:
-        lat = float(get_xmp_value(xmp, "drone-dji:GpsLatitude"))
-        lon = float(get_xmp_value(xmp, "drone-dji:GpsLongitude"))
-        rel_alt = float(get_xmp_value(xmp, "drone-dji:RelativeAltitude"))
-        gimbal_yaw = get_xmp_value(xmp, "drone-dji:GimbalYawDegree")
-        flight_yaw = get_xmp_value(xmp, "drone-dji:FlightYawDegree")
-        yaw = float(gimbal_yaw if gimbal_yaw else flight_yaw)
-        pitch = float(get_xmp_value(xmp, "drone-dji:GimbalPitchDegree") or -90.0)
-        roll = float(get_xmp_value(xmp, "drone-dji:GimbalRollDegree") or 0.0)
-    except ValueError:
-        return None, {"file_name": fp.name, "reason": "non_numeric_gps_or_attitude"}
-    if not all(math.isfinite(v) for v in (lat, lon, rel_alt, yaw, pitch, roll)):
-        return None, {"file_name": fp.name, "reason": "non_finite_gps_or_attitude"}
-    if not (-80.0 <= lat <= 84.0 and -180.0 <= lon <= 180.0):
-        return None, {"file_name": fp.name, "reason": f"out_of_utm_domain: {lat},{lon}"}
-    if rel_alt <= 1.0:
-        return None, {"file_name": fp.name, "reason": f"low_altitude={rel_alt:.2f}m"}
-    if pitch > -85.0:
-        return None, {"file_name": fp.name, "reason": f"oblique_pitch={pitch:.2f}deg, rel_alt={rel_alt:.2f}m"}
-    model_raw = (get_xmp_value(xmp, "tiff:Model") or get_xmp_value(xmp, "drone-dji:Model")
-                 or get_xmp_value(xmp, "exif:Model") or get_xmp_value(xmp, "Camera:Model"))
-    model = normalize_model(model_raw)
-    profile = CAMERA_PROFILES.get(model, {})
-    width_raw = (get_xmp_value(xmp, "tiff:ImageWidth") or get_xmp_value(xmp, "exif:PixelXDimension")
-                 or get_xmp_value(xmp, "drone-dji:ImageWidth"))
-    height_raw = (get_xmp_value(xmp, "tiff:ImageLength") or get_xmp_value(xmp, "exif:PixelYDimension")
-                  or get_xmp_value(xmp, "drone-dji:ImageHeight"))
-    try:
-        image_width = int(width_raw) if width_raw else int(profile.get("width") or 0)
-        image_height = int(height_raw) if height_raw else int(profile.get("height") or 0)
-    except (TypeError, ValueError):
-        image_width, image_height = int(profile.get("width") or 0), int(profile.get("height") or 0)
-    return {
-        "SourceFile": str(fp).replace("\\", "/"),
-        "FileName": fp.name,
-        "GPSLatitude": lat,
-        "GPSLongitude": lon,
-        "RelativeAltitude": rel_alt,
-        "GimbalYawDegree": yaw,
-        "FlightYawDegree": float(get_xmp_value(xmp, "drone-dji:FlightYawDegree") or yaw),
-        "GimbalPitchDegree": pitch,
-        "GimbalRollDegree": roll,
-        "Model": model,
-        "ModelRaw": model_raw or "unknown",
-        "ImageWidth": image_width,
-        "ImageHeight": image_height,
-    }, None
+        row = inspect_file_metadata(
+            fp,
+            sensor_vendor=sensor_vendor,
+            altitude_agl_fallback_m=altitude_agl_fallback_m,
+            fallback_yaw_deg=fallback_yaw_deg,
+            fallback_pitch_deg=fallback_pitch_deg,
+            fallback_roll_deg=fallback_roll_deg,
+        )
+        return row, None
+    except Exception as exc:
+        return None, {
+            "file_name": fp.name,
+            "source_file": str(fp).replace("\\", "/"),
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
 
 
-def extract_metadata(input_dir: Path, start: int, limit: int, workers: int) -> tuple[list[dict], list[dict]]:
+def extract_metadata(
+    input_dir: Path, start: int, limit: int, workers: int,
+    sensor_vendor: str = "auto",
+    altitude_agl_fallback_m: float = 0.0,
+    fallback_yaw_deg: float = 0.0,
+    fallback_pitch_deg: float = -90.0,
+    fallback_roll_deg: float = 0.0,
+) -> tuple[list[dict], list[dict]]:
     files = sorted(
         p for p in input_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg") and (
-            "_T." in p.name.upper() or "_T_" in p.name.upper() or not any(
-                s in p.name.upper() for s in ("_V.", "_W.", "_Z.", "_S.")
-            )
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff") and (
+            p.suffix.lower() in (".tif", ".tiff") or
+            "_T." in p.name.upper() or "_T_" in p.name.upper() or
+            not any(s in p.name.upper() for s in ("_V.", "_W.", "_Z.", "_S."))
         )
     )
     if start > 0:
@@ -227,42 +216,82 @@ def extract_metadata(input_dir: Path, start: int, limit: int, workers: int) -> t
         files = files[:limit]
     valid_rows, quarantine = [], []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        for row, q in pool.map(_read_one_xmp, files):
+        futures = [
+            pool.submit(
+                _read_one_xmp, path, sensor_vendor, altitude_agl_fallback_m,
+                fallback_yaw_deg, fallback_pitch_deg, fallback_roll_deg,
+            )
+            for path in files
+        ]
+        for future in futures:
+            row, reason = future.result()
             if row is not None:
                 valid_rows.append(row)
-            elif q is not None:
-                quarantine.append(q)
+            elif reason is not None:
+                quarantine.append(reason)
     return valid_rows, quarantine
 
 
-def decode_one(
+def decode_frame(
     sdk_exe: Path | None,
-    src: Path,
+    row: dict,
     cache_dir: Path,
     set_hash: str,
     emissivity: float,
     reflected_temp: float,
     humidity: float,
     distance: float,
-) -> tuple[bool, Path, int]:
+    tiff_unit: str,
+    tiff_scale: float,
+    tiff_offset: float,
+) -> tuple[bool, Path, int, int, int, str | None]:
+    """Decode one image into the shared float32 Celsius cache."""
+    src = Path(row["SourceFile"])
+    vendor = str(row.get("SensorVendor", "DJI")).upper()
+    width, height = int(row.get("ImageWidth") or 0), int(row.get("ImageHeight") or 0)
     digest = file_sha256_short(src)
     dst = cache_dir / f"{digest}_{set_hash}.raw"
-    if dst.exists() and dst.stat().st_size in (640 * 512 * 4, 1280 * 1024 * 4):
-        return True, dst, dst.stat().st_size
-    if sdk_exe is None or not sdk_exe.exists():
-        return False, dst, 0
-    cmd = [
-        str(sdk_exe), "-s", str(src), "-a", "measure", "-o", str(dst),
-        "--measurefmt", "float32",
-        "--emissivity", f"{emissivity:.4f}",
-        "--reflection", f"{reflected_temp:.2f}",
-        "--humidity", f"{humidity:.2f}",
-        "--distance", f"{distance:.2f}",
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if res.returncode == 0 and dst.exists() and dst.stat().st_size in (640 * 512 * 4, 1280 * 1024 * 4):
-        return True, dst, dst.stat().st_size
-    return False, dst, 0
+
+    if width > 0 and height > 0 and dst.exists() and dst.stat().st_size == width * height * 4:
+        return True, dst, dst.stat().st_size, width, height, None
+
+    try:
+        if vendor == "DJI":
+            ok, decoded, nbytes = decode_one(
+                sdk_exe, src, cache_dir, set_hash,
+                emissivity, reflected_temp, humidity, distance,
+            )
+            if not ok:
+                return False, decoded, 0, width, height, "DJI Thermal SDK decode failed or SDK executable is missing."
+            if width <= 0 or height <= 0 or width * height * 4 != nbytes:
+                if nbytes == 640 * 512 * 4:
+                    width, height = 640, 512
+                elif nbytes == 1280 * 1024 * 4:
+                    width, height = 1280, 1024
+                else:
+                    return False, decoded, nbytes, width, height, f"DJI decoder returned unexpected float32 byte count: {nbytes}."
+            return True, decoded, nbytes, width, height, None
+
+        if vendor == "FLIR":
+            array = decode_flir_jpeg(
+                src, emissivity=emissivity, reflected_temp_c=reflected_temp,
+                humidity_pct=humidity, distance_m=distance,
+            )
+        elif vendor == "TIFF":
+            array = decode_tiff(
+                src, unit=tiff_unit, scale=tiff_scale, offset=tiff_offset,
+                emissivity=emissivity, reflected_temp_c=reflected_temp,
+                humidity_pct=humidity, distance_m=distance,
+            )
+        else:
+            return False, dst, 0, width, height, f"Unsupported sensor vendor: {vendor}"
+        if array.shape != (height, width):
+            height, width = int(array.shape[0]), int(array.shape[1])
+        decoded, width, height = write_float32_cache(array, dst)
+        return True, decoded, decoded.stat().st_size, width, height, None
+    except Exception as exc:
+        return False, dst, 0, width, height, f"{type(exc).__name__}: {exc}"
+
 
 
 def build_pitch_roll_matrix(pitch_deg: float = -90.0, roll_deg: float = 0.0) -> np.ndarray:
