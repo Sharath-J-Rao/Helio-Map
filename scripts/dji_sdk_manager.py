@@ -20,6 +20,11 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 DJI_SDK_PAGE = "https://www.dji.com/downloads/softwares/dji-thermal-sdk"
+# Official DJI CDN archive currently exposed by the DJI download page.
+# Keep this as a fallback because DJI frequently renders its download card client-side.
+DJI_SDK_FALLBACKS = (
+    ("https://terra-1-g.djicdn.com/2640963bcd8e45c0a4f0cb9829739d6b/TSDK/v1.9/dji_thermal_sdk_v1.9_20260526.zip", "1.9"),
+)
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 TRUSTED_HOST_SUFFIXES = ("dji.com", "djicdn.com", "dji.net", "amazonaws.com")
 
@@ -139,6 +144,11 @@ def ensure_dji_sdk(root: Path, override: str = "", force: bool = False) -> tuple
         if not _is_trusted_url(url_override):
             raise RuntimeError("HELIOMAP_DJI_SDK_URL must be an HTTPS DJI/CDN/S3 URL.")
         candidates.insert(0, (url_override, "override"))
+    # Prefer the live page's newest link, then the current official CDN archive.
+    # Duplicate URLs are removed while preserving order.
+    candidates.extend(DJI_SDK_FALLBACKS)
+    seen_urls = set()
+    candidates = [item for item in candidates if not (item[0] in seen_urls or seen_urls.add(item[0]))]
     if not candidates:
         raise RuntimeError(
             "DJI's official page loaded, but no Windows Thermal SDK ZIP URL could be resolved. "
