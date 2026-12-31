@@ -1,0 +1,364 @@
+"""Pix4D-style quality reporting and LLM/debug evidence packaging.
+
+Uses only the standard library plus Matplotlib already required by Helio Map.
+Never includes source thermal frames or full-size GeoTIFFs in the debug bundle.
+"""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import html
+import importlib.metadata
+import json
+import platform
+import sys
+import zipfile
+from pathlib import Path
+from typing import Iterable
+
+
+def _json_default(value):
+    try:
+        return value.item()
+    except Exception:
+        return str(value)
+
+
+def _package_versions() -> dict:
+    versions = {}
+    for package in ("numpy", "scipy", "opencv-python", "rasterio", "pyproj", "matplotlib"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = "not-installed"
+    return versions
+
+
+def _fmt(value, suffix="", digits=2):
+    if value is None:
+        return "Not measured"
+    try:
+        return f"{float(value):,.{digits}f}{suffix}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _recommendations(manifest: dict) -> list[dict]:
+    findings = []
+    if manifest.get("connected_components") != 1:
+        findings.append({"level": "critical", "title": "Disconnected matching graph",
+                         "detail": f"Found {manifest.get('connected_components')} connected component(s); inspect weak frames and missing cross-strip matches."})
+    p90 = manifest.get("residual_after_p90_cm")
+    if p90 is None:
+        findings.append({"level": "warning", "title": "Bundle-adjustment residual unavailable",
+                         "detail": "Too few valid ties or BA did not produce residual statistics. Do not treat the alignment as verified."})
+    elif float(p90) > 30.0:
+        findings.append({"level": "warning", "title": "High upper-tail alignment residual",
+                         "detail": f"P90 residual is {_fmt(p90, ' cm')}; inspect the tie-network CSV and frames with weak cross-strip support."})
+    med = manifest.get("residual_after_median_cm")
+    if med is not None and float(med) > 12.0:
+        findings.append({"level": "warning", "title": "Median alignment residual exceeds gate",
+                         "detail": f"Median residual is {_fmt(med, ' cm')}; review camera calibration and tie geometry."})
+    shift = manifest.get("gps_shift_p90_m")
+    if shift is not None and float(shift) > 2.5:
+        findings.append({"level": "warning", "title": "Large camera-position corrections",
+                         "detail": f"P90 horizontal GPS correction is {_fmt(shift, ' m')}; verify GPS/shutter timing and telemetry."})
+    surface = manifest.get("surface_3d") or {}
+    if surface.get("status") != "active":
+        findings.append({"level": "warning", "title": "Sparse 3D surface not active",
+                         "detail": f"Surface mode status: {surface.get('status', 'not recorded')}. Flat-ground projection was used."})
+    elif int(surface.get("supported_cells") or 0) == 0:
+        findings.append({"level": "warning", "title": "No supported 3D surface cells",
+                         "detail": "The triangulation stage produced no usable surface support."})
+    radiometry = manifest.get("radiometry") or {}
+    if not radiometry.get("temperature_accuracy_verified_vs_reference_targets", False):
+        findings.append({"level": "warning", "title": "Absolute temperature accuracy not verified",
+                         "detail": "Tie-point temperature consistency is not a substitute for calibrated reference-target validation."})
+    if not (manifest.get("cog_validated_externally") and manifest.get("rio_cogeo_valid")):
+        findings.append({"level": "warning", "title": "COG validation evidence incomplete",
+                         "detail": "The report does not have both independent validation flags set to true."})
+    transfer = manifest.get("sample_transfer") or {}
+    if not transfer.get("reproj_consistency_checked_px"):
+        findings.append({"level": "warning", "title": "Sample-transfer check unavailable",
+                         "detail": "No independent sample-transfer pixels were checked."})
+    if not findings:
+        findings.append({"level": "info", "title": "No automated warning rules were triggered",
+                         "detail": "This is not proof of absolute geospatial or radiometric accuracy; review the evidence and reference checks."})
+    return findings
+
+
+def _write_csv(path: Path, rows: list[dict], columns: list[str]) -> None:
+    with path.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def generate_quality_report(
+    run_dir: Path,
+    manifest: dict,
+    frame_records: list[dict] | None = None,
+    tie_records: list[dict] | None = None,
+    log_path: Path | None = None,
+) -> dict:
+    """Write HTML/PDF report, diagnostics JSON/CSVs, and a compact debug ZIP."""
+    run_dir = Path(run_dir)
+    frame_records = frame_records or []
+    tie_records = tie_records or []
+    findings = _recommendations(manifest)
+    timings = manifest.get("timings_s") or {}
+    transfer = manifest.get("sample_transfer") or {}
+    radiometry = manifest.get("radiometry") or {}
+    geo = {}
+    geo_path = run_dir / "grid_georef.json"
+    if geo_path.exists():
+        try:
+            geo = json.loads(geo_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            geo = {"read_error": True}
+
+    total_pixels = int(geo.get("width") or 0) * int(geo.get("height") or 0)
+    valid_pixels = int(transfer.get("measured_valid_pixels") or 0)
+    valid_pct = (100.0 * valid_pixels / total_pixels) if total_pixels else None
+    surface = manifest.get("surface_3d") or {}
+    environment = {
+        "python": sys.version,
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "processor": platform.processor(),
+        "cpu_count": __import__("os").cpu_count(),
+        "packages": _package_versions(),
+        "report_created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    artifacts = []
+    for path in sorted(run_dir.iterdir()):
+        if path.is_file() and path.name not in ("debug_bundle.zip",):
+            try:
+                artifacts.append({"name": path.name, "bytes": path.stat().st_size})
+            except OSError:
+                pass
+
+    diagnostics = {
+        "schema_version": "1.0",
+        "run_id": manifest.get("run_id", run_dir.name),
+        "report_created_utc": environment["report_created_utc"],
+        "manifest": manifest,
+        "grid_georeference": geo,
+        "environment": environment,
+        "frame_records": {"count": len(frame_records), "csv": "frame_diagnostics.csv"},
+        "tie_network": {"edge_count": len(tie_records), "csv": "tie_network.csv"},
+        "findings": findings,
+        "valid_pixel_percent": valid_pct,
+        "artifacts": artifacts,
+        "log_file_present": bool(log_path and Path(log_path).exists()),
+        "debug_bundle_contents": [
+            "diagnostics.json", "run_manifest.json", "grid_georef.json",
+            "frame_diagnostics.csv", "camera_poses.csv", "tie_network.csv",
+            "quality_report.html", "quality_report.pdf", "pipeline.log (when available)",
+            "preview_measured.png (when available)", "preview_blend.png (when available)",
+        ],
+    }
+    (run_dir / "diagnostics.json").write_text(
+        json.dumps(diagnostics, indent=2, default=_json_default), encoding="utf-8"
+    )
+    (run_dir / "run_manifest.json").write_text(
+        json.dumps(manifest, indent=2, default=_json_default), encoding="utf-8"
+    )
+
+    frame_columns = [
+        "frame_index", "file_name", "latitude", "longitude", "relative_altitude_m",
+        "gps_easting_m", "gps_northing_m", "optimized_easting_m", "optimized_northing_m",
+        "optimized_altitude_m", "yaw_deg", "optimized_yaw_deg", "pitch_deg", "roll_deg",
+        "gps_shift_m", "keypoint_count", "matched_pair_degree", "accepted_tie_count", "rendered",
+    ]
+    _write_csv(run_dir / "frame_diagnostics.csv", frame_records, frame_columns)
+    _write_csv(run_dir / "camera_poses.csv", frame_records, [
+        "frame_index", "file_name", "latitude", "longitude", "gps_easting_m",
+        "gps_northing_m", "optimized_easting_m", "optimized_northing_m",
+        "optimized_altitude_m", "yaw_deg", "optimized_yaw_deg", "pitch_deg",
+        "roll_deg", "gps_shift_m",
+    ])
+    tie_columns = [
+        "frame_i", "file_i", "frame_j", "file_j", "accepted_ties",
+        "residual_median_cm", "residual_p90_cm", "residual_max_cm",
+    ]
+    _write_csv(run_dir / "tie_network.csv", tie_records, tie_columns)
+
+    esc = html.escape
+    finding_html = "".join(
+        f'<article class="finding {esc(item["level"])}"><b>{esc(item["level"].upper())}: {esc(item["title"])}</b><p>{esc(item["detail"])}</p></article>'
+        for item in findings
+    )
+    timing_rows = "".join(
+        f"<tr><td>{esc(k)}</td><td>{_fmt(v, ' s')}</td></tr>" for k, v in sorted(timings.items())
+    )
+    summary_rows = [
+        ("Frames ingested", manifest.get("frames_ingested")),
+        ("Frames quarantined", manifest.get("frames_quarantined")),
+        ("Connected components", manifest.get("connected_components")),
+        ("Accepted tie observations", manifest.get("tie_observations")),
+        ("Outlier ties pruned", manifest.get("pruned_outlier_ties")),
+        ("Median residual", _fmt(manifest.get("residual_after_median_cm"), " cm")),
+        ("P90 residual", _fmt(manifest.get("residual_after_p90_cm"), " cm")),
+        ("P99 residual", _fmt(manifest.get("residual_after_p99_cm"), " cm")),
+        ("GPS correction P90", _fmt(manifest.get("gps_shift_p90_m"), " m")),
+        ("Global scale", manifest.get("global_scale")),
+        ("Measured valid pixels", f"{valid_pixels:,}"),
+        ("Measured raster valid coverage", _fmt(valid_pct, "%")),
+        ("EPSG", manifest.get("epsg")),
+        ("GSD", _fmt(manifest.get("gsd_m"), " m/px", 3)),
+        ("Sparse 3D status", surface.get("status", "not recorded")),
+        ("3D triangulated ties", surface.get("accepted_points", 0)),
+        ("3D supported cells", surface.get("supported_cells", 0)),
+        ("Absolute temperature validation", "Verified" if radiometry.get("temperature_accuracy_verified_vs_reference_targets") else "Not verified"),
+    ]
+    rows_html = "".join(f"<tr><th>{esc(k)}</th><td>{esc(str(v if v is not None else 'Not measured'))}</td></tr>" for k, v in summary_rows)
+    html_doc = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Helio Map Quality Report - {esc(str(manifest.get('run_id', run_dir.name)))}</title>
+<style>
+:root{{font-family:Segoe UI,Arial,sans-serif;color:#172033;background:#f4f6fa}}
+body{{max-width:1120px;margin:28px auto;padding:0 24px}}header{{background:#172b4d;color:white;padding:28px;border-radius:12px}}
+h1{{margin:0 0 6px}}h2{{margin:28px 0 10px;color:#172b4d}}.muted{{color:#cbd5e1}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}}
+.card,section{{background:white;padding:18px;border-radius:10px;box-shadow:0 1px 4px #14213d16}}table{{border-collapse:collapse;width:100%}}td,th{{padding:8px 10px;border-bottom:1px solid #e5eaf1;text-align:left;vertical-align:top}}th{{width:38%;color:#475569}}
+.finding{{background:white;border-left:5px solid #64748b;padding:12px 15px;margin:9px 0;border-radius:6px}}.critical{{border-color:#b42318}}.warning{{border-color:#d97706}}.info{{border-color:#2563eb}}
+img{{max-width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px}}a{{color:#1457a6}}code{{overflow-wrap:anywhere}}
+@media print{{:root{{background:white}}body{{margin:0;max-width:none}}header,.card,section{{box-shadow:none;break-inside:avoid}}a{{color:inherit;text-decoration:none}}}}
+</style></head><body>
+<header><h1>Helio Map - Calibration &amp; Quality Report</h1>
+<div class="muted">Run: {esc(str(manifest.get('run_id', run_dir.name)))} · Generated {esc(environment['report_created_utc'])}</div>
+<p>Technical quality evidence and automated findings. This report does not certify absolute geospatial or radiometric accuracy.</p></header>
+<h2>Executive summary</h2><section><table>{rows_html}</table></section>
+<h2>Automated findings and recommended actions</h2>{finding_html}
+<h2>Orthomosaic previews</h2><div class="grid">
+<section><b>Measured temperatures - authoritative raster</b><p><img src="preview_measured.png" alt="Measured thermal orthomosaic preview"></p></section>
+<section><b>Display seam blend - visualization only</b><p><img src="preview_blend.png" alt="Display-only seam blend preview"></p></section></div>
+<h2>Processing time by stage</h2><section><table><thead><tr><th>Stage</th><th>Seconds</th></tr></thead><tbody>{timing_rows}</tbody></table></section>
+<h2>Geometry and calibration</h2><section><table>
+<tr><th>Surface diagnostics</th><td><code>{esc(json.dumps(surface, sort_keys=True, default=_json_default))}</code></td></tr>
+<tr><th>Radiometry diagnostics</th><td><code>{esc(json.dumps(radiometry, sort_keys=True, default=_json_default))}</code></td></tr>
+<tr><th>Sample-transfer diagnostics</th><td><code>{esc(json.dumps(transfer, sort_keys=True, default=_json_default))}</code></td></tr>
+</table></section>
+<h2>Developer / LLM evidence</h2><section><p>Use the included <code>diagnostics.json</code>, <code>frame_diagnostics.csv</code>, <code>camera_poses.csv</code>, <code>tie_network.csv</code>, and <code>pipeline.log</code> to trace failures and identify affected frames/pairs. The debug bundle excludes source images and full-size raster products.</p>
+<p>Runtime: {esc(environment['python'].split()[0])} · {esc(environment['platform'])}</p>
+<p>Dependency versions: <code>{esc(json.dumps(environment['packages'], sort_keys=True))}</code></p></section>
+</body></html>"""
+    (run_dir / "quality_report.html").write_text(html_doc, encoding="utf-8")
+
+    pdf_path = run_dir / "quality_report.pdf"
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_pdf import PdfPages
+
+        with PdfPages(pdf_path) as pdf:
+            fig = plt.figure(figsize=(11.7, 8.3))
+            fig.suptitle(f"Helio Map - Calibration & Quality Report\nRun: {manifest.get('run_id', run_dir.name)}",
+                         fontsize=17, fontweight="bold", y=0.96)
+            ax = fig.add_axes([0.06, 0.08, 0.88, 0.80])
+            ax.axis("off")
+            lines = [
+                f"Generated: {environment['report_created_utc']}",
+                f"Frames: {manifest.get('frames_ingested')} ingested / {manifest.get('frames_quarantined')} quarantined",
+                f"Match graph: {manifest.get('connected_components')} component(s), {manifest.get('tie_observations')} tie observations",
+                f"BA residuals: median {_fmt(manifest.get('residual_after_median_cm'), ' cm')}; P90 {_fmt(manifest.get('residual_after_p90_cm'), ' cm')}; P99 {_fmt(manifest.get('residual_after_p99_cm'), ' cm')}",
+                f"GPS correction: median {_fmt(manifest.get('gps_shift_median_m'), ' m')}; P90 {_fmt(manifest.get('gps_shift_p90_m'), ' m')}; max {_fmt(manifest.get('gps_shift_max_m'), ' m')}",
+                f"Global scale: {manifest.get('global_scale')}; CRS EPSG:{manifest.get('epsg')}; GSD {_fmt(manifest.get('gsd_m'), ' m/px', 3)}",
+                f"Measured valid raster coverage: {_fmt(valid_pct, '%')}; valid pixels {valid_pixels:,} / {total_pixels:,}",
+                f"Sparse 3D: {surface.get('status', 'not recorded')}; {surface.get('accepted_points', 0)} points; {surface.get('supported_cells', 0)} supported cells",
+                f"Absolute temperature reference validation: {'VERIFIED' if radiometry.get('temperature_accuracy_verified_vs_reference_targets') else 'NOT VERIFIED'}",
+                "",
+                "Automated findings:",
+            ] + [f"- {item['level'].upper()}: {item['title']} - {item['detail']}" for item in findings]
+            ax.text(0.01, 0.99, "\n".join(lines), va="top", fontsize=10, family="DejaVu Sans",
+                    transform=ax.transAxes, wrap=True)
+            pdf.savefig(fig); plt.close(fig)
+
+            fig, ax = plt.subplots(figsize=(11.7, 8.3))
+            ax.set_title("Processing performance")
+            stage_names = list(timings)
+            stage_vals = [float(timings[k]) for k in stage_names if isinstance(timings[k], (int, float))]
+            stage_names = [k for k in stage_names if isinstance(timings[k], (int, float))]
+            if stage_vals:
+                ax.barh(stage_names, stage_vals)
+                ax.set_xlabel("Seconds")
+                ax.invert_yaxis()
+            else:
+                ax.text(0.5, 0.5, "No stage timings recorded", ha="center", va="center")
+            fig.tight_layout()
+            pdf.savefig(fig); plt.close(fig)
+
+            fig = plt.figure(figsize=(11.7, 8.3))
+            fig.suptitle("Developer diagnostics and data provenance", fontsize=15, fontweight="bold")
+            ax = fig.add_axes([0.06, 0.08, 0.88, 0.82]); ax.axis("off")
+            text_lines = [
+                f"Python: {sys.version}",
+                f"OS: {environment['platform']}",
+                f"CPU: {environment['processor']} ({environment['cpu_count']} logical cores)",
+                f"Packages: {json.dumps(environment['packages'], sort_keys=True)}",
+                f"Per-frame evidence rows: {len(frame_records)}; tie-network edge rows: {len(tie_records)}",
+                f"Log available: {bool(log_path and Path(log_path).exists())}",
+                "",
+                "Interpretation guardrails:",
+                "- Bundle-adjustment residual is a relative tie consistency metric, not absolute georeferencing accuracy.",
+                "- Tie temperature differences are not reference-target radiometric validation.",
+                "- Display blend is visualization only; use measured COG for quantitative analysis.",
+                "- Sparse 3D heights are used only inside observed support; unsupported regions use flat-ground fallback.",
+            ]
+            ax.text(0.01, 0.99, "\n".join(text_lines), va="top", fontsize=9, family="DejaVu Sans",
+                    transform=ax.transAxes, wrap=True)
+            pdf.savefig(fig); plt.close(fig)
+    except Exception as exc:
+        pdf_path.unlink(missing_ok=True)
+        diagnostics["pdf_report_error"] = f"{type(exc).__name__}: {exc}"
+        (run_dir / "diagnostics.json").write_text(json.dumps(diagnostics, indent=2, default=_json_default), encoding="utf-8")
+
+    # Compact, shareable evidence only: no source frames or large rasters.
+    bundle_path = run_dir / "debug_bundle.zip"
+    include = [
+        "diagnostics.json", "run_manifest.json", "grid_georef.json",
+        "frame_diagnostics.csv", "camera_poses.csv", "tie_network.csv",
+        "quality_report.html", "quality_report.pdf", "pipeline.log",
+        "quarantined_frames.json", "preview_measured.png", "preview_blend.png",
+    ]
+    if log_path and Path(log_path).exists():
+        include.append(str(Path(log_path)))
+    with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
+        for name in include:
+            candidate = Path(name)
+            if candidate.is_absolute():
+                if candidate.exists():
+                    archive.write(candidate, "pipeline.log")
+                continue
+            source = run_dir / candidate
+            if source.exists() and source.is_file():
+                archive.write(source, candidate.name)
+    return {
+        "report_html": "quality_report.html",
+        "report_pdf": "quality_report.pdf" if pdf_path.exists() else None,
+        "diagnostics_json": "diagnostics.json",
+        "debug_bundle": "debug_bundle.zip",
+        "frame_rows": len(frame_records),
+        "tie_edges": len(tie_records),
+    }
+
+
+def write_failure_bundle(run_dir: Path, run_id: str, return_code: int, log_path: Path | None = None) -> None:
+    """Preserve failure context even when the processing pipeline exits early."""
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    failure = {
+        "run_id": run_id, "status": "failed", "return_code": return_code,
+        "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "environment": {"python": sys.version, "platform": platform.platform(), "packages": _package_versions()},
+        "log_file": str(log_path) if log_path else None,
+    }
+    (run_dir / "failure_diagnostics.json").write_text(json.dumps(failure, indent=2), encoding="utf-8")
+    with zipfile.ZipFile(run_dir / "debug_bundle.zip", "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
+        archive.write(run_dir / "failure_diagnostics.json", "failure_diagnostics.json")
+        if log_path and Path(log_path).exists():
+            archive.write(log_path, "pipeline.log")
+        quarantine = run_dir / "quarantined_frames.json"
+        if quarantine.exists():
+            archive.write(quarantine, "quarantined_frames.json")
