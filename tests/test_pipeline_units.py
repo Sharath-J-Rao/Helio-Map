@@ -40,7 +40,7 @@ class TestPipelineHelpers(unittest.TestCase):
                         [2.2, 0.2, 1.5], [0.1, -2.1, 1.1], [0.2, -2.2, 1.2]])
         surface = build_sparse_height_grid(xyz, resolution_m=2.0, support_radius_m=3.0)
         self.assertIsNotNone(surface)
-        z = sample_surface_height(surface, np.array([0.0]), np.array([0.2]))
+        z = sample_surface_height(surface, np.array([surface["min_e"]]), np.array([surface["max_n"]]))
         self.assertAlmostEqual(float(z[0]), 1.25, places=2)
         self.assertEqual(float(sample_surface_height(None, np.array([0.0]), np.array([0.0]))[0]), 0.0)
         self.assertEqual(float(sample_surface_height(surface, np.array([100.0]), np.array([100.0]))[0]), 0.0)
