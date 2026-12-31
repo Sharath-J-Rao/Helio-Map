@@ -319,6 +319,41 @@ def ang_diff_deg(a: float, b: float) -> float:
     return abs(((a - b + 180.0) % 360.0) - 180.0)
 
 
+def compute_edge_energy(raw_f32: np.ndarray) -> np.ndarray:
+    """Symmetric, temperature-blind local gradient magnitude (panel borders, skylights, row edges).
+
+    Strictly invariant to additive temperature offsets (never favors cooler or warmer views).
+    """
+    src = np.where(np.isfinite(raw_f32), raw_f32, 0.0).astype(np.float32, copy=False)
+    gx = cv2.Sobel(src, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(src, cv2.CV_32F, 0, 1, ksize=3)
+    return cv2.magnitude(gx, gy)
+
+
+def select_seam_lock_frame(
+    val1: np.ndarray,
+    val2: np.ndarray,
+    cost1: np.ndarray,
+    cost2: np.ndarray,
+    edge1: np.ndarray,
+    edge2: np.ndarray,
+    collar_rel: float = 0.35,
+) -> np.ndarray:
+    """In the narrow near-equidistant Voronoi transition collar, return True to pick frame 2.
+
+    Uses only symmetric geometric cost, edge energy, and |T1 - T2| agreement — never depends
+    on whether T1 or T2 is hotter or cooler (zero hotspot-suppression bias).
+    """
+    finite_c = np.isfinite(cost1) & np.isfinite(cost2)
+    safe_c1 = np.where(finite_c, np.maximum(cost1, 1.0), 1.0)
+    diff_c = np.where(finite_c, cost2 - cost1, np.inf)
+    in_collar = finite_c & ((diff_c / safe_c1) <= collar_rel)
+    # Lower edge energy -> smoother surface (aisle/roof decking) rather than panel border/skylight
+    better_geom_context = (edge2 < edge1) & (np.abs(val2 - val1) < 2.5)
+    # Keep nadir winner outside the transition collar
+    return in_collar & better_geom_context
+
+
 def fill_continuous_narrow(measured: np.ndarray, max_dist_px: int = 6) -> tuple[np.ndarray, np.ndarray]:
     valid = measured != NODATA
     cont = measured.copy()
@@ -404,7 +439,7 @@ def main() -> None:
     parser.add_argument("--seam-blend-px", type=int, default=5)
     parser.add_argument("--max-features", type=int, default=450, help="Max SIFT features per frame")
     parser.add_argument("--ties-per-pair", type=int, default=8, help="Max tie points sampled per matched pair for BA")
-    parser.add_argument("--matcher", choices=("hybrid", "sift", "eloftr"), default="hybrid", help="Feature matcher: hybrid runs fast Wallis-SIFT + eLoFTR ONNX fallback on weak/disconnected frames")
+    parser.add_argument("--matcher", choices=("hybrid", "sift", "eloftr"), default="sift", help="Feature matcher: sift (default, fastest & crash-proof), hybrid (+eLoFTR fallback), or eloftr")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--correct-offsets", action="store_true", help="Solve zero-mean per-frame thermal offsets and save separate corrected COG")
     parser.add_argument("--debug-layers", action="store_true", help="Also emit continuous/mask/coverage/source_index layers")
@@ -630,7 +665,10 @@ def main() -> None:
     if weak_pairs:
         try:
             import onnxruntime as ort
-            sess = ort.InferenceSession(str(eloftr_model), providers=["CPUExecutionProvider"])
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 1
+            so.inter_op_num_threads = 1
+            sess = ort.InferenceSession(str(eloftr_model), sess_options=so, providers=["CPUExecutionProvider"])
             for i, j in weak_pairs[:24]:
                 ui_e = wallis_cache_mem[i] if wallis_cache_mem else None
                 uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
@@ -906,10 +944,16 @@ def main() -> None:
     meas_corr = np.full((H_px, W), NODATA, dtype=np.float32) if args.correct_offsets else None
     src_idx = np.full((H_px, W), np.iinfo(np.uint32).max, dtype=np.uint32)
     best_cost = np.full((H_px, W), np.inf, dtype=np.float32)
+    best_edge = np.full((H_px, W), np.inf, dtype=np.float32)
+    best2_cost = np.full((H_px, W), np.inf, dtype=np.float32)
+    best2_val = np.full((H_px, W), NODATA, dtype=np.float32)
+    best2_edge = np.full((H_px, W), np.inf, dtype=np.float32)
+    best2_src = np.full((H_px, W), np.iinfo(np.uint32).max, dtype=np.uint32)
     cov = np.zeros((H_px, W), dtype=np.uint16) if args.debug_layers else None
 
     for i, r in enumerate(rows):
         raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[r["FileName"]], dtype=np.float32).reshape((fh, fw))
+        edge_map = compute_edge_energy(raw)
         b = boxes[i]
         x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
         x1_ = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
@@ -938,21 +982,59 @@ def main() -> None:
         iu = np.clip(np.floor(u), 0, fw - 1).astype(np.int32)
         iv = np.clip(np.floor(v), 0, fh - 1).astype(np.int32)
         vals = raw[iv, iu]
+        e_vals = edge_map[iv, iu]
         pv = inside & np.isfinite(vals)
         if cov is not None:
             sc = cov[y0_:y1_, x0_:x1_]
             sc[pv] = np.minimum(65535, sc[pv].astype(np.int32) + 1).astype(np.uint16)
 
-        # Pure geometry-only nadir selection (NEVER depends on pixel temperature -> preserves hot spots!)
-        cost = (u - cx) ** 2 + (v - cy) ** 2
+        # Pure geometry-only nadir selection with top-2 tracking for Helio Seam-Lock
+        cost = ((u - cx) ** 2 + (v - cy) ** 2).astype(np.float32)
         sb = best_cost[y0_:y1_, x0_:x1_]
-        take = pv & (cost < sb)
-        if take.any():
-            meas[y0_:y1_, x0_:x1_][take] = vals[take]
+        sb2 = best2_cost[y0_:y1_, x0_:x1_]
+        sm = meas[y0_:y1_, x0_:x1_]
+        se = best_edge[y0_:y1_, x0_:x1_]
+        ss = src_idx[y0_:y1_, x0_:x1_]
+        sm2 = best2_val[y0_:y1_, x0_:x1_]
+        se2 = best2_edge[y0_:y1_, x0_:x1_]
+        ss2 = best2_src[y0_:y1_, x0_:x1_]
+
+        take1 = pv & (cost < sb)
+        take2 = pv & (~take1) & (cost < sb2)
+        if take1.any():
+            # Demote previous winner to #2 before replacing
+            sb2[take1] = sb[take1]
+            sm2[take1] = sm[take1]
+            se2[take1] = se[take1]
+            ss2[take1] = ss[take1]
+            sm[take1] = vals[take1]
             if meas_corr is not None:
-                meas_corr[y0_:y1_, x0_:x1_][take] = vals[take] + frame_offsets[i]
-            src_idx[y0_:y1_, x0_:x1_][take] = i
-            sb[take] = cost[take]
+                meas_corr[y0_:y1_, x0_:x1_][take1] = vals[take1] + frame_offsets[i]
+            ss[take1] = i
+            sb[take1] = cost[take1]
+            se[take1] = e_vals[take1]
+        if take2.any():
+            sb2[take2] = cost[take2]
+            sm2[take2] = vals[take2]
+            se2[take2] = e_vals[take2]
+            ss2[take2] = i
+
+    # Helio Seam-Lock: symmetric, temperature-blind edge-avoidance inside Voronoi transition collar
+    # Copies verbatim NEAREST source pixel from winner #2 where #1/#2 are nearly equidistant and
+    # #2 sits on smoother context (aisle/roof decking) rather than a sharp panel edge.
+    has_two = (meas != NODATA) & (best2_val != NODATA) & (best2_src < n)
+    seam_lock_swapped = 0
+    if has_two.any():
+        swap_mask = has_two & select_seam_lock_frame(
+            meas, best2_val, best_cost, best2_cost, best_edge, best2_edge, collar_rel=0.35
+        )
+        seam_lock_swapped = int(swap_mask.sum())
+        if seam_lock_swapped > 0:
+            meas[swap_mask] = best2_val[swap_mask]
+            if meas_corr is not None:
+                meas_corr[swap_mask] = best2_val[swap_mask] + frame_offsets[best2_src[swap_mask]]
+            src_idx[swap_mask] = best2_src[swap_mask]
+    del best_edge, best2_cost, best2_val, best2_edge, best2_src
 
     # Independent reprojection sample-transfer check (does NOT reuse saved iu/iv!)
     valid_mask = meas != NODATA
@@ -1097,6 +1179,7 @@ def main() -> None:
         "cross_strip_gate_m": args.cross_strip_gate_m,
         "pitch_boresight_deg": round(math.degrees(pitch_bias_rad), 4),
         "roll_boresight_deg": round(math.degrees(roll_bias_rad), 4),
+        "seam_lock_swapped_px": seam_lock_swapped,
         "radiometry": {
             "emissivity": args.emissivity,
             "reflected_temp_c": args.reflected_temp,
