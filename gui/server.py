@@ -429,7 +429,7 @@ def _write_failure_diagnostics(run_id: str, return_code: int) -> None:
         return
     candidates = []
     if OUTPUTS_DIR.exists():
-        candidates = [p for p in OUTPUTS_DIR.iterdir() if p.is_dir() and (p.name == run_id or p.name.startswith(run_id + "-"))]
+        candidates = [p for p in OUTPUTS_DIR.iterdir() if p.is_dir() and (p.name == run_id or p.name.startswith(run_id + "_") or p.name.startswith(run_id + "-"))]
     run_dir = max(candidates, key=lambda p: p.stat().st_mtime) if candidates else (OUTPUTS_DIR / run_id)
     log_path = run_dir / "pipeline.log"
     try:
