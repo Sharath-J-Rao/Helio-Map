@@ -48,6 +48,12 @@ DEFAULT_SETTINGS = {
     "seam_blend_px": 5,
     "gsd_default": 0.10,
     "dji_irp_exe": "",
+    "dji_sdk_auto_install": True,
+    "sensor_vendor": "auto",
+    "tiff_unit": "auto",
+    "tiff_scale": 1.0,
+    "tiff_offset": 0.0,
+    "altitude_agl_fallback_m": 0.0,
     "input_dir": "files/inputs",
     "output_dir": "files/outputs",
     "cache_dir": "files/cache/decoded_hashed",
@@ -119,47 +125,84 @@ def _save_settings(incoming: dict) -> dict:
     for k in DEFAULT_SETTINGS:
         if k in incoming:
             s[k] = incoming[k]
-    s["emissivity"] = max(0.10, min(1.00, float(s["emissivity"])))
-    s["reflected_temp_c"] = max(-40.0, min(500.0, float(s["reflected_temp_c"])))
-    s["humidity_pct"] = max(20.0, min(100.0, float(s["humidity_pct"])))
-    s["distance_m"] = max(1.0, min(25.0, float(s["distance_m"])))
+
+    def finite_number(key: str) -> float:
+        value = float(s[key])
+        if not math.isfinite(value):
+            raise ValueError(f"{key} must be a finite number")
+        return value
+
+    # Defaults are starting points, not locked values. Validate domains and
+    # preserve accepted operator values rather than silently clipping them.
+    s["emissivity"] = finite_number("emissivity")
+    if not 0.0 < s["emissivity"] <= 1.0:
+        raise ValueError("emissivity must be greater than 0 and at most 1")
+    s["reflected_temp_c"] = finite_number("reflected_temp_c")
+    s["humidity_pct"] = finite_number("humidity_pct")
+    if not 0.0 <= s["humidity_pct"] <= 100.0:
+        raise ValueError("humidity_pct must be between 0 and 100")
+    s["distance_m"] = finite_number("distance_m")
+    if s["distance_m"] <= 0:
+        raise ValueError("distance_m must be positive")
     s["correct_offsets"] = bool(s["correct_offsets"])
-    s["fx_nominal"] = max(100.0, min(5000.0, float(s["fx_nominal"])))
-    s["k1"] = max(-1.0, min(1.0, float(s["k1"])))
-    s["gps_gate_m"] = max(0.3, min(20.0, float(s["gps_gate_m"])))
-    s["workers"] = max(1, min(32, int(s["workers"])))
-    s["seam_blend_px"] = max(0, min(32, int(s["seam_blend_px"])))
-    s["gsd_default"] = max(0.02, min(1.0, float(s["gsd_default"])))
+    s["fx_nominal"] = finite_number("fx_nominal")
+    if s["fx_nominal"] <= 0:
+        raise ValueError("fx_nominal must be positive")
+    s["k1"] = finite_number("k1")
+    s["gps_gate_m"] = finite_number("gps_gate_m")
+    if s["gps_gate_m"] <= 0:
+        raise ValueError("gps_gate_m must be positive")
+    s["workers"] = int(s["workers"])
+    if s["workers"] < 1:
+        raise ValueError("workers must be at least 1")
+    s["seam_blend_px"] = int(s["seam_blend_px"])
+    if s["seam_blend_px"] < 0:
+        raise ValueError("seam_blend_px cannot be negative")
+    s["gsd_default"] = finite_number("gsd_default")
+    if s["gsd_default"] <= 0:
+        raise ValueError("gsd_default must be positive")
     s["dji_irp_exe"] = str(s["dji_irp_exe"]).strip()
+    s["dji_sdk_auto_install"] = bool(s.get("dji_sdk_auto_install", True))
     for fk in ("input_dir", "output_dir", "cache_dir", "profiles_dir", "models_dir", "parity_samples_dir"):
         s[fk] = str(s.get(fk, DEFAULT_SETTINGS[fk])).strip() or DEFAULT_SETTINGS[fk]
     s["developer_mode"] = bool(s.get("developer_mode", False))
-    s["cross_strip_gate_m"] = max(0.5, min(10.0, float(s.get("cross_strip_gate_m", 2.2))))
-    s["max_features"] = max(150, min(2000, int(s.get("max_features", 450))))
-    s["ties_per_pair"] = max(3, min(32, int(s.get("ties_per_pair", 8))))
+    for key in ("cross_strip_gate_m", "surface_resolution_m", "surface_support_radius_m",
+                "surface_min_ray_angle_deg", "surface_max_ray_gap_m"):
+        s[key] = finite_number(key)
+        if s[key] <= 0:
+            raise ValueError(f"{key} must be positive")
+    s["max_features"] = int(s["max_features"])
+    s["ties_per_pair"] = int(s["ties_per_pair"])
+    s["surface_max_ties"] = int(s["surface_max_ties"])
+    if min(s["max_features"], s["ties_per_pair"], s["surface_max_ties"]) <= 0:
+        raise ValueError("Feature, tie, and surface caps must be positive integers")
     s["matcher"] = str(s.get("matcher", "sift")).strip().lower()
     if s["matcher"] not in ("sift", "hybrid", "eloftr"):
-        s["matcher"] = "sift"
+        raise ValueError("matcher must be sift, hybrid, or eloftr")
     s["geometry_backend"] = str(s.get("geometry_backend", "internal")).strip().lower()
     if s["geometry_backend"] not in ("internal", "colmap"):
-        s["geometry_backend"] = "internal"
+        raise ValueError("geometry_backend must be internal or colmap")
     s["camera_model"] = str(s.get("camera_model", "auto")).strip() or "auto"
-    if s["camera_model"].lower() != "auto":
-        s["camera_model"] = re.sub(r"[^A-Za-z0-9 _.-]", "", s["camera_model"]).strip().upper()
+    s["camera_model"] = re.sub(r"[^A-Za-z0-9 _.-]", "", s["camera_model"]).strip() or "auto"
+    s["sensor_vendor"] = str(s.get("sensor_vendor", "auto")).strip().lower()
+    if s["sensor_vendor"] not in ("auto", "dji", "flir", "tiff"):
+        raise ValueError("sensor_vendor must be auto, dji, flir, or tiff")
+    s["tiff_unit"] = str(s.get("tiff_unit", "auto")).strip().lower()
+    if s["tiff_unit"] not in ("auto", "celsius", "kelvin", "raw"):
+        raise ValueError("tiff_unit must be auto, celsius, kelvin, or raw")
+    s["tiff_scale"] = finite_number("tiff_scale")
+    s["tiff_offset"] = finite_number("tiff_offset")
+    s["altitude_agl_fallback_m"] = finite_number("altitude_agl_fallback_m")
+    if s["altitude_agl_fallback_m"] < 0:
+        raise ValueError("altitude_agl_fallback_m cannot be negative")
     s["fx_source"] = str(s.get("fx_source", "auto")).strip().lower()
     if s["fx_source"] not in ("auto", "spec", "manual"):
-        s["fx_source"] = "auto"
+        raise ValueError("fx_source must be auto, spec, or manual")
     s["surface_model"] = str(s.get("surface_model", "sparse-3d")).strip().lower()
     if s["surface_model"] not in ("sparse-3d", "flat"):
-        s["surface_model"] = "sparse-3d"
-    s["surface_resolution_m"] = max(0.5, min(20.0, float(s.get("surface_resolution_m", 2.0))))
-    s["surface_support_radius_m"] = max(0.5, min(20.0, float(s.get("surface_support_radius_m", 4.0))))
-    s["surface_min_ray_angle_deg"] = max(0.5, min(30.0, float(s.get("surface_min_ray_angle_deg", 2.0))))
-    s["surface_max_ray_gap_m"] = max(0.01, min(5.0, float(s.get("surface_max_ray_gap_m", 0.75))))
-    s["surface_max_ties"] = max(100, min(50000, int(s.get("surface_max_ties", 12000))))
-    s["debug_layers"] = bool(s.get("debug_layers", False))
-    s["use_calibration_memory"] = bool(s.get("use_calibration_memory", True))
-    s["auto_tune_enabled"] = bool(s.get("auto_tune_enabled", True))
+        raise ValueError("surface_model must be sparse-3d or flat")
+    for key in ("debug_layers", "use_calibration_memory", "auto_tune_enabled"):
+        s[key] = bool(s.get(key, DEFAULT_SETTINGS[key]))
     s["allowed_origins"] = str(s["allowed_origins"]).strip()
     s["webhook_url"] = str(s["webhook_url"]).strip()
     s["default_run_mode"] = str(s["default_run_mode"]).strip().lower()
@@ -261,7 +304,7 @@ def _count_jpegs(folder: Path) -> int:
         return 0
     return sum(
         1 for p in folder.rglob("*")
-        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
     )
 
 
@@ -288,7 +331,7 @@ def _discover_datasets() -> list[dict]:
                 })
         direct_n = sum(
             1 for p in INPUTS_DIR.iterdir()
-            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")
+            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
         )
         if direct_n > 0:
             items.append({
@@ -978,8 +1021,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": "Invalid relative file path"}, 400)
             if any(":" in part or part.startswith(".") for part in rel.parts):
                 return self._send_json({"error": "Invalid path component"}, 400)
-            if rel.suffix.lower() not in (".jpg", ".jpeg"):
-                return self._send_json({"error": f"Only DJI R-JPEG/JPEG thermal frames are currently supported by the production decoder; unsupported extension: {rel.suffix}"}, 415)
+            if rel.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff"):
+                return self._send_json({"error": f"Unsupported thermal image extension: {rel.suffix}"}, 415)
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 return self._send_json({"error": "Empty upload file"}, 400)
@@ -1023,7 +1066,7 @@ class Handler(BaseHTTPRequestHandler):
             flight_dir = (INPUTS_DIR / upload_id).resolve()
             if INPUTS_DIR.resolve() not in flight_dir.parents or not flight_dir.is_dir():
                 return self._send_json({"error": "Upload folder not found"}, 404)
-            valid_files = [p for p in flight_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")]
+            valid_files = [p for p in flight_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")]
             total_bytes = sum(p.stat().st_size for p in valid_files)
             session_meta = flight_dir / ".upload_session.json"
             if session_meta.exists():
@@ -1044,7 +1087,7 @@ class Handler(BaseHTTPRequestHandler):
                 sys.path.insert(0, str(ROOT / "sidecars"))
                 from camera_profiles import inspect_image_metadata, normalize_model
                 folder = Path(dataset["path"])
-                all_image_paths = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"))
+                all_image_paths = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff"))
                 stride = max(1, (len(all_image_paths) + 127) // 128)
                 image_paths = all_image_paths[::stride][:128]
                 if all_image_paths and image_paths[-1] != all_image_paths[-1] and len(image_paths) < 128:
