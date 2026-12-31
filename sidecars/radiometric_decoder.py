@@ -73,6 +73,7 @@ def _base_row(path: Path, width: int, height: int, model: str,
         "SensorVendor": vendor,
         "ImageWidth": int(width),
         "ImageHeight": int(height),
+        "PoseMetadata": {},
     }
 
 
@@ -119,6 +120,7 @@ def _tiff_pose(path: Path, altitude_fallback_m: float,
         model = next((tags[k] for k in ("model", "cameramodel", "cameramake", "make") if tags.get(k)), "UNKNOWN")
         lat = _tag_float(tags, "GPSLatitude", "Latitude", "GpsLatitude")
         lon = _tag_float(tags, "GPSLongitude", "Longitude", "GpsLongitude")
+        gps_tagged = lat is not None and lon is not None
         if lat is None or lon is None:
             if ds.crs and ds.transform:
                 x, y = ds.transform * (width / 2.0, height / 2.0)
@@ -131,6 +133,7 @@ def _tiff_pose(path: Path, altitude_fallback_m: float,
             else:
                 raise ValueError(f"{path.name}: TIFF has no GPS coordinates or geographic raster transform.")
         agl = _tag_float(tags, "RelativeAltitude", "RelativeAltitudeAGL", "AltitudeAGL", "FlightAltitudeAGL")
+        agl_tagged = agl is not None
         if agl is None:
             agl = altitude_fallback_m if altitude_fallback_m > 0 else None
         if agl is None:
@@ -149,7 +152,11 @@ def _tiff_pose(path: Path, altitude_fallback_m: float,
             pitch if pitch is not None else fallback_pitch_deg,
             roll if roll is not None else fallback_roll_deg,
         )
-        row["TiffTags"] = tags
+        row["PoseMetadata"] = {
+            "gps_tags": gps_tagged, "relative_altitude_tag": agl_tagged,
+            "yaw_tag": yaw is not None, "pitch_tag": pitch is not None, "roll_tag": roll is not None,
+            "gps_from_geotransform": not gps_tagged,
+        }
         row["TiffCount"] = int(ds.count)
     return _validate_pose(row, path, require_agl=require_agl)
 
@@ -176,6 +183,7 @@ def _flir_pose(path: Path, altitude_fallback_m: float,
             )
         agl = 0.0
     yaw = cm.gps_image_direction
+    yaw_tagged = yaw is not None
     if yaw is None:
         yaw = fallback_yaw_deg
     arr = np.asarray(thermogram.celsius)
@@ -188,6 +196,11 @@ def _flir_pose(path: Path, altitude_fallback_m: float,
     )
     row["CaptureDateTime"] = str(cm.date_time) if cm.date_time else ""
     row["GpsAltitudeAbsolute"] = cm.gps_altitude
+    row["PoseMetadata"] = {
+        "gps_tags": True, "relative_altitude_tag": False,
+        "yaw_tag": yaw_tagged, "pitch_tag": False, "roll_tag": False,
+        "gps_altitude_is_absolute_only": cm.gps_altitude is not None,
+    }
     return _validate_pose(row, path, require_agl=require_agl)
 
 
@@ -219,11 +232,14 @@ def inspect_file_metadata(path: str | Path, *, sensor_vendor: str = "auto",
         lat = _finite(_xmp_value(xmp, "GpsLatitude"))
         lon = _finite(_xmp_value(xmp, "GpsLongitude"))
         agl = _finite(_xmp_value(xmp, "RelativeAltitude"))
+        agl_tagged = agl is not None
         if agl is None:
             agl = altitude_agl_fallback_m if altitude_agl_fallback_m > 0 else None
         yaw = _finite(_xmp_value(xmp, "GimbalYawDegree")) or _finite(_xmp_value(xmp, "FlightYawDegree"))
+        yaw_tagged = yaw is not None
         pitch = _finite(_xmp_value(xmp, "GimbalPitchDegree"))
         roll = _finite(_xmp_value(xmp, "GimbalRollDegree"))
+        pitch_tagged, roll_tagged = pitch is not None, roll is not None
         model = (_xmp_value(xmp, "Model") or _xmp_value(xmp, "CameraModel") or
                  _xmp_value(xmp, "ModelName") or "UNKNOWN")
         width = _finite(_xmp_value(xmp, "ImageWidth"))
@@ -245,6 +261,11 @@ def inspect_file_metadata(path: str | Path, *, sensor_vendor: str = "auto",
             pitch if pitch is not None else fallback_pitch_deg,
             roll if roll is not None else fallback_roll_deg,
         )
+        row["PoseMetadata"] = {
+            "gps_tags": lat is not None and lon is not None,
+            "relative_altitude_tag": agl_tagged,
+            "yaw_tag": yaw_tagged, "pitch_tag": pitch_tagged, "roll_tag": roll_tagged,
+        }
         return _validate_pose(row, path, require_agl=require_agl)
 
     if vendor == "flir" or (vendor == "auto" and is_flir):
