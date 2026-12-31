@@ -149,6 +149,12 @@
           <p id="preview-empty" class="empty-msg" hidden>No preview generated yet. Run <strong>Build Orthomosaic</strong> or select a completed run.</p>
         </div>
 
+        <div class="tool-row artifact-actions" id="artifact-actions" hidden aria-label="Run report and debugging downloads">
+          <a id="quality-report-pdf" class="btn btn-primary btn-small" download="quality_report.pdf" hidden>Quality Report PDF</a>
+          <a id="quality-report-html" class="btn btn-ghost btn-small" download="quality_report.html" hidden>HTML Report</a>
+          <a id="debug-bundle" class="btn btn-ghost btn-small" download="debug_bundle.zip" hidden>LLM Debug Bundle</a>
+          <a id="diagnostics-json" class="btn btn-ghost btn-small" download="diagnostics.json" hidden>Diagnostics JSON</a>
+        </div>
         <div class="file-chips" id="file-chips" aria-label="Downloadable output artifacts"></div>
       </section>
     </main>
