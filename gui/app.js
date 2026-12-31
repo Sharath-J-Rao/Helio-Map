@@ -640,7 +640,12 @@ async function uploadFiles(fileList) {
     const finished = await postJson("/api/upload/finish", { upload_id: uploadId });
     await fetchState();
     if (finished.count > 0) {
-      await detectUploadedCamera(`upload_${finished.folder_name}`);
+      const uploadedDatasetId = `upload_${finished.folder_name}`;
+      if (Array.from(datasetSelect.options).some((option) => option.value === uploadedDatasetId)) {
+        datasetSelect.value = uploadedDatasetId;
+        render();
+      }
+      await detectUploadedCamera(uploadedDatasetId);
     }
     uploadProgressBar.value = 100;
     uploadProgressLabel.textContent = failures.length ? "Upload completed with errors" : "Upload complete";
