@@ -520,16 +520,46 @@ img{{max-width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px}}a{{c
         diagnostics["pdf_report_error"] = f"{type(exc).__name__}: {exc}"
         (run_dir / "diagnostics.json").write_text(json.dumps(diagnostics, indent=2, default=_json_default), encoding="utf-8")
 
+    # Build copy/paste text first. This is the default LLM handoff and does not require a ZIP upload.
+    triage_score = _triage_score(findings, quality_gate_details, failed=False)
+    diagnostics["triage_score"] = triage_score
+    diagnostics["quality_gate_failed_count"] = sum(
+        1 for item in quality_gate_details.values()
+        if isinstance(item, dict) and item.get("passed") is False
+    )
+    handoff_text = _write_llm_handoff(
+        run_dir, manifest, diagnostics, findings, quality_gate_details,
+        log_path=log_path, status="completed", return_code=0,
+    )
+    (run_dir / "llm_handoff.txt").write_text(handoff_text, encoding="utf-8")
+    worst_record = {
+        "run_id": str(manifest.get("run_id", run_dir.name)),
+        "status": "completed", "triage_score": triage_score,
+        "created_utc": diagnostics["report_created_utc"],
+        "commit_sha": manifest.get("commit_sha"),
+        "frames_ingested": manifest.get("frames_ingested"),
+        "connected_components": manifest.get("connected_components"),
+        "residual_after_p90_cm": manifest.get("residual_after_p90_cm"),
+        "top_findings": [f"{item.get('level')}: {item.get('title')}" for item in findings[:5]],
+        "error_lines": log_signals[-5:],
+    }
+    worst_path = _update_worst_runs_index(run_dir, worst_record)
+    (run_dir / "worst_runs_copy.txt").write_text(worst_path.read_text(encoding="utf-8"), encoding="utf-8")
+    diagnostics["llm_handoff_file"] = "llm_handoff.txt"
+    diagnostics["worst_runs_copy_file"] = "worst_runs_copy.txt"
+    (run_dir / "diagnostics.json").write_text(json.dumps(diagnostics, indent=2, default=_json_default), encoding="utf-8")
+
     # Compact, shareable evidence only: no source frames or large rasters.
     bundle_path = run_dir / "debug_bundle.zip"
     include = [
         "diagnostics.json", "run_manifest.json", "grid_georef.json",
         "frame_diagnostics.csv", "camera_poses.csv", "tie_network.csv",
         "quality_report.html", "quality_report.pdf", "pipeline.log",
+        "llm_handoff.txt", "worst_runs_copy.txt",
         "quarantined_frames.json", "preview_measured.png", "preview_blend.png",
     ]
     include.extend(path.name for path in run_dir.iterdir()
-                   if path.is_file() and path.suffix.lower() in (".json", ".csv", ".log", ".png", ".html", ".pdf"))
+                   if path.is_file() and path.suffix.lower() in (".json", ".csv", ".log", ".png", ".html", ".pdf", ".txt"))
     with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
         for name in sorted(set(include)):
             source = run_dir / name
@@ -540,6 +570,9 @@ img{{max-width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px}}a{{c
         "report_pdf": "quality_report.pdf" if pdf_path.exists() else None,
         "diagnostics_json": "diagnostics.json",
         "debug_bundle": "debug_bundle.zip",
+        "llm_handoff": "llm_handoff.txt",
+        "worst_runs_copy": "worst_runs_copy.txt",
+        "triage_score": triage_score,
         "frame_rows": len(frame_records),
         "tie_edges": len(tie_records),
     }
