@@ -98,3 +98,16 @@ These changes were pushed individually to the same PR branch so one consolidated
 - Sparse 3D support does not imply dense terrain reconstruction or surveyed accuracy.
 - Temperature overlap consistency does not imply absolute radiometric accuracy.
 - A green CI run verifies the tested code paths only; it does not replace a real M17/FLIR/TIFF flight validation.
+
+
+## 2027-01-01 - Dataset-independent production roadmap
+
+- **PR:** [#3](https://github.com/Sharath-J-Rao/Helio-Map/pull/3), consolidated multiformat production work.
+- **Status:** Roadmap added to the PR branch; main-branch delivery remains subject to the PR's final checks and merge.
+- **Paths:** `docs/PRODUCTION_ROADMAP.md`, `README.md`, `docs/LLM_HANDOFF_PLAYBOOK.md`.
+- **Problem/evidence:** A single site/camera benchmark must not become the product's global operating configuration. M17 is a useful large DJI dataset, but the saved M17 manifest describes a 643-frame run using flat-plane geometry; the Box source folder contains 2,950 JPEG frames. This is not evidence that the whole product should be configured for M17 or that the 2,950-frame flight has passed full production acceptance.
+- **Change/why:** Added a gated, multi-phase production roadmap covering baseline evidence, ingestion, profile/configuration architecture, geometry, bounded sparse 3D, radiometric integrity, performance, diagnostics, GUI, packaging and release qualification. The roadmap separates global defaults, exact camera profiles, project settings and immutable run snapshots. Added a multi-dataset validation matrix for independent DJI, FLIR radiometric JPEG and calibrated TIFF sources.
+- **M17 policy:** M17 remains one regression/performance benchmark only. Its camera model, resolution, focal parameters, altitude, GSD, CRS, emissivity, reflected temperature, flight geometry, worker count and frame limit must never become generic application defaults.
+- **Expected effect:** Keep future product decisions and tuning dataset-independent while preserving M17 as a repeatable workload for regression and performance comparisons.
+- **Validation:** Documentation link/read-order and repository paths reviewed. This is a planning document; it does not claim that the production phases have been implemented or that all datasets have passed validation.
+- **Deferred:** PDF export is not part of this roadmap change; the committed Markdown file is the canonical source for contributors and LLM agents.
