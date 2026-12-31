@@ -338,7 +338,7 @@ def estimate_along_track_lag_m(
     sel = np.concatenate([pos_sel, neg_sel])
 
     frames_raw = {
-        int(i): np.fromfile(raw_paths[rows[int(i)]["FileName"]], dtype=np.float32).reshape((fh, fw))
+        int(i): np.fromfile(raw_paths[rows[int(i)]["SourceFile"]], dtype=np.float32).reshape((fh, fw))  # avoid collisions
         for i in sel
     }
     frames_r = {int(i): build_r_c2w(yaw[int(i)], pitch[int(i)], roll[int(i)]) for i in sel}
@@ -568,7 +568,7 @@ def main() -> None:
             ok, dst, nbytes = fut.result()
             if ok:
                 r["ImageWidth"], r["ImageHeight"] = (1280, 1024) if nbytes == 1280 * 1024 * 4 else (640, 512)
-                raw_paths[r["FileName"]] = dst
+                raw_paths[r["SourceFile"]] = dst  # avoid collisions
                 kept_rows.append(r)
             else:
                 quar_entries.append({"file_name": r["FileName"], "reason": "dji_sdk_decode_failed_or_missing"})
@@ -631,7 +631,7 @@ def main() -> None:
 
     def _extract_one(idx_r):
         idx_, r_ = idx_r
-        raw = np.fromfile(raw_paths[r_["FileName"]], dtype=np.float32).reshape((fh, fw))
+        raw = np.fromfile(raw_paths[r_["SourceFile"]], dtype=np.float32).reshape((fh, fw))
         p2, p98 = np.percentile(raw, [2, 98])
         lin_f32 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
         u8 = apply_wallis_filter(lin_f32, win=31, target_mean=127.0, target_std=50.0, c=0.85, b=0.75)
@@ -763,11 +763,11 @@ def main() -> None:
                 ui_e = wallis_cache_mem[i] if wallis_cache_mem else None
                 uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
                 if ui_e is None:
-                    r_tmp = np.fromfile(raw_paths[rows[i]["FileName"]], dtype=np.float32).reshape((fh, fw))
+                    r_tmp = np.fromfile(raw_paths[rows[i]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
                     p2, p98 = np.percentile(r_tmp, [2, 98])
                     ui_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 if uj_e is None:
-                    r_tmp = np.fromfile(raw_paths[rows[j]["FileName"]], dtype=np.float32).reshape((fh, fw))
+                    r_tmp = np.fromfile(raw_paths[rows[j]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
                     p2, p98 = np.percentile(r_tmp, [2, 98])
                     uj_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 mk0, mk1 = match_pair_eloftr(sess, ui_e, uj_e, max_matches=128)
@@ -795,8 +795,8 @@ def main() -> None:
                 mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
                 if detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n) or mad > 0.30:
                     continue
-                ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[rows[i]["FileName"]], dtype=np.float32).reshape((fh, fw))
-                rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(raw_paths[rows[j]["FileName"]], dtype=np.float32).reshape((fh, fw))
+                ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[rows[i]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+                rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(raw_paths[rows[j]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
                 ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
@@ -912,8 +912,8 @@ def main() -> None:
         return res.x, np.hypot(rf[0::2], rf[1::2])
 
     opt3 = x0.copy()
-    err0 = np.array([0.0])
-    err1 = np.array([0.0])
+    err0 = np.array([], dtype=np.float64)
+    err1 = np.array([], dtype=np.float64)
     pruned_ties = 0
     if len(tie_i) >= 10:
         print("[4/6] Running 2-stage 3-DOF + global-scale Bundle Adjustment…", flush=True)
@@ -931,18 +931,21 @@ def main() -> None:
             opt3, err1 = solve_ba(tie_i[keep], tie_j[keep], tie_pi[keep], tie_pj[keep], opt1)
         else:
             opt3, err1 = opt1, e1
+    else:
+        print(f"[warn] Only {len(tie_i)} tie point(s) (< 10); skipping BA — alignment error not measured.", flush=True)  # no false accuracy
     global_scale = float(opt3[3 * n])
     centers = np.column_stack([opt3[0 : 3 * n : 3], opt3[1 : 3 * n : 3], alt * global_scale])
     yaws_opt = np.degrees(opt3[2 : 3 * n : 3])
     r_c2ws = [build_r_c2w(yaws_opt[i], pitch[i], roll[i]) for i in range(n)]
     gps_shift = np.hypot(centers[:, 0] - le, centers[:, 1] - ln)
     timings["bundle_adjust_s"] = round(time.time() - t4, 2)
-    print(
-        f"      Before: med={np.median(err0)*100:.2f} cm | After: med={np.median(err1)*100:.2f} cm, "
-        f"p90={np.percentile(err1, 90)*100:.2f} cm, p99={np.percentile(err1, 99)*100:.2f} cm "
-        f"(scale={global_scale:.4f}, pruned={pruned_ties}, {timings['bundle_adjust_s']}s)",
-        flush=True,
-    )
+    if len(err1) > 0:
+        print(
+            f"      Before: med={np.median(err0)*100:.2f} cm | After: med={np.median(err1)*100:.2f} cm, "
+            f"p90={np.percentile(err1, 90)*100:.2f} cm, p99={np.percentile(err1, 99)*100:.2f} cm "
+            f"(scale={global_scale:.4f}, pruned={pruned_ties}, {timings['bundle_adjust_s']}s)",
+            flush=True,
+        )
 
     # Optional zero-mean per-frame thermal offset solver (never alters uncorrected output)
     frame_offsets = np.zeros(n, dtype=np.float32)
@@ -1008,7 +1011,7 @@ def main() -> None:
 
     for i in render_indices:
         r = rows[i]
-        raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[r["FileName"]], dtype=np.float32).reshape((fh, fw))
+        raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[r["SourceFile"]], dtype=np.float32).reshape((fh, fw))
         b = boxes[i]
         x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
         x1_ = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
@@ -1089,7 +1092,7 @@ def main() -> None:
             iv = np.floor(cy + yu * f * fx).astype(np.int32)
             ok_b = (iu >= 0) & (iv >= 0) & (iu < fw) & (iv < fh)
             if ok_b.any():
-                raw = raw_cache_mem[fi_int] if raw_cache_mem else np.fromfile(raw_paths[rows[fi_int]["FileName"]], dtype=np.float32).reshape((fh, fw))
+                raw = raw_cache_mem[fi_int] if raw_cache_mem else np.fromfile(raw_paths[rows[fi_int]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
                 errs = np.abs(meas[yk[ok_b], xk[ok_b]] - raw[iv[ok_b], iu[ok_b]])
                 indep_max_err = max(indep_max_err, float(errs.max()))
                 indep_checked += int(ok_b.sum())
@@ -1109,7 +1112,8 @@ def main() -> None:
     if in_collar.any():
         b_num = np.zeros((H_px, W), dtype=np.float64)
         b_den = np.zeros((H_px, W), dtype=np.float64)
-        for i, r in enumerate(rows):
+        for i in render_indices:  # same frames as render
+            r = rows[i]
             b = boxes[i]
             x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
             x1_ = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
@@ -1117,7 +1121,7 @@ def main() -> None:
             y1_ = min(H_px, int(math.ceil((max_n - b[:, 1].min()) / gsd)))
             if x1_ <= x0_ or y1_ <= y0_ or not in_collar[y0_:y1_, x0_:x1_].any():
                 continue
-            raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[r["FileName"]], dtype=np.float32).reshape((fh, fw))
+            raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[r["SourceFile"]], dtype=np.float32).reshape((fh, fw))
             gx, gy = np.meshgrid(np.arange(x0_, x1_), np.arange(y0_, y1_))
             we = (min_e + (gx + 0.5) * gsd).astype(np.float32)
             wn = (max_n - (gy + 0.5) * gsd).astype(np.float32)
@@ -1220,10 +1224,10 @@ def main() -> None:
         "tie_observations": int(len(tie_i)),
         "pruned_outlier_ties": pruned_ties,
         "global_scale": round(global_scale, 5),
-        "residual_before_median_cm": round(float(np.median(err0) * 100), 2),
-        "residual_after_median_cm": round(float(np.median(err1) * 100), 2),
-        "residual_after_p90_cm": round(float(np.percentile(err1, 90) * 100), 2),
-        "residual_after_p99_cm": round(float(np.percentile(err1, 99) * 100), 2),
+        "residual_before_median_cm": round(float(np.median(err0) * 100), 2) if len(err0) > 0 else None,
+        "residual_after_median_cm": round(float(np.median(err1) * 100), 2) if len(err1) > 0 else None,
+        "residual_after_p90_cm": round(float(np.percentile(err1, 90) * 100), 2) if len(err1) > 0 else None,
+        "residual_after_p99_cm": round(float(np.percentile(err1, 99) * 100), 2) if len(err1) > 0 else None,
         "gps_shift_median_m": round(float(np.median(gps_shift)), 3),
         "gps_shift_max_m": round(float(gps_shift.max()), 3),
         "cog_validated_externally": False,

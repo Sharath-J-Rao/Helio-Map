@@ -152,10 +152,10 @@ function updateStepper(stage, running) {
   for (const el of Object.values(nodes)) el.classList.remove("is-active", "is-done");
   if (!running && s === "done") {
     for (const el of Object.values(nodes)) el.classList.add("is-done");
-  } else if (s.includes("align")) {
+  } else if (s.includes("match") || s.includes("bundle") || s.includes("align")) { // sync stage names
     nodes.ingest.classList.add("is-done");
     nodes.align.classList.add("is-active");
-  } else if (s.includes("warp") || s.includes("cog")) {
+  } else if (s.includes("render") || s.includes("validat") || s.includes("warp") || s.includes("cog")) {
     nodes.ingest.classList.add("is-done");
     nodes.align.classList.add("is-done");
     nodes.cog.classList.add("is-active");

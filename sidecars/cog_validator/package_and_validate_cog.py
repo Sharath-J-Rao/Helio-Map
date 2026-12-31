@@ -70,13 +70,9 @@ def package_and_validate(
 
     rio_ok = False
     try:
-        rc = subprocess.run(
-            [sys.executable, "-m", "rio_cogeo.scripts.cli", "validate", str(dst)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-        ).returncode
-        rio_ok = rc == 0
+        from rio_cogeo.cogeo import cog_validate
+        # real validation (calling cog_validate directly catches junk files reliably)
+        rio_ok, _errors, _warnings = cog_validate(str(dst), quiet=True)
     except Exception:
         rio_ok = False
 

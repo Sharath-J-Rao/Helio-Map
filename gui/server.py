@@ -459,27 +459,21 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
             "--fx", str(s["fx_nominal"]),
             f"--k1={s['k1']}",
             "--gps-gate-m", str(s["gps_gate_m"]),
-            "--cross-strip-gate-m", str(s["cross_strip_gate_m"]),
             "--max-features", str(s["max_features"]),
             "--ties-per-pair", str(s["ties_per_pair"]),
-            "--matcher", str(s["matcher"]),
-            "--geometry-backend", str(s["geometry_backend"]),
-            "--camera-model", str(s["camera_model"]),
             "--emissivity", str(s["emissivity"]),
             "--reflected-temp", str(s["reflected_temp_c"]),
             "--humidity", str(s["humidity_pct"]),
             "--distance", str(s["distance_m"]),
             "--seam-blend-px", str(s["seam_blend_px"]),
             "--workers", str(s["workers"]),
-        ]
+        ]  # match pipeline CLI
         if s.get("cache_dir"):
             cmd += ["--cache-dir", str(ROOT / s["cache_dir"]) if not Path(s["cache_dir"]).is_absolute() else s["cache_dir"]]
         if s.get("correct_offsets"):
             cmd.append("--correct-offsets")
         if s.get("debug_layers"):
             cmd.append("--debug-layers")
-        if not s.get("use_calibration_memory", True):
-            cmd.append("--no-calibration-memory")
         if s.get("dji_irp_exe"):
             os.environ["DJI_IRP_EXE"] = str(s["dji_irp_exe"])
 
