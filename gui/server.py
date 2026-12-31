@@ -570,6 +570,14 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
             "--workers", str(s["workers"]),
             "--matcher", str(s["matcher"]),
             "--camera-model", str(s.get("camera_model", "auto")),
+            "--sensor-vendor", str(s.get("sensor_vendor", "auto")),
+            "--tiff-unit", str(s.get("tiff_unit", "auto")),
+            "--tiff-scale", str(s.get("tiff_scale", 1.0)),
+            "--tiff-offset", str(s.get("tiff_offset", 0.0)),
+            "--altitude-agl-fallback-m", str(s.get("altitude_agl_fallback_m", 0.0)),
+            "--fallback-gimbal-yaw-deg", str(s.get("fallback_gimbal_yaw_deg", 0.0)),
+            "--fallback-gimbal-pitch-deg", str(s.get("fallback_gimbal_pitch_deg", -90.0)),
+            "--fallback-gimbal-roll-deg", str(s.get("fallback_gimbal_roll_deg", 0.0)),
             "--fx-source", str(s.get("fx_source", "auto")),
             "--surface-model", str(s.get("surface_model", "sparse-3d")),
             "--surface-resolution-m", str(s.get("surface_resolution_m", 2.0)),
@@ -1164,37 +1172,71 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": f"Dataset not found: {dataset_id}"}, 404)
             try:
                 sys.path.insert(0, str(ROOT / "sidecars"))
-                from camera_profiles import inspect_image_metadata, normalize_model
+                from radiometric_decoder import inspect_file_metadata
+                settings = _load_settings()
                 folder = Path(dataset["path"])
-                all_image_paths = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff"))
-                stride = max(1, (len(all_image_paths) + 127) // 128)
-                image_paths = all_image_paths[::stride][:128]
-                if all_image_paths and image_paths[-1] != all_image_paths[-1] and len(image_paths) < 128:
-                    image_paths.append(all_image_paths[-1])
-                inspected = [inspect_image_metadata(p) for p in image_paths]
-                model_counts = {}
-                dimensions = {}
-                gps_count = attitude_count = 0
+                all_paths = sorted(
+                    p for p in folder.rglob("*")
+                    if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
+                )
+                # Spread samples across the flight rather than inspecting only the first run of frames.
+                sample_count = min(32, len(all_paths))
+                indices = sorted({round(i * (len(all_paths) - 1) / max(1, sample_count - 1)) for i in range(sample_count)})
+                image_paths = [all_paths[i] for i in indices]
+                inspected, errors = [], []
+                for image_path in image_paths:
+                    try:
+                        inspected.append(inspect_file_metadata(
+                            image_path,
+                            sensor_vendor=settings.get("sensor_vendor", "auto"),
+                            altitude_agl_fallback_m=float(settings.get("altitude_agl_fallback_m", 0.0)),
+                            fallback_yaw_deg=float(settings.get("fallback_gimbal_yaw_deg", 0.0)),
+                            fallback_pitch_deg=float(settings.get("fallback_gimbal_pitch_deg", -90.0)),
+                            fallback_roll_deg=float(settings.get("fallback_gimbal_roll_deg", 0.0)),
+                            require_agl=False,
+                        ))
+                    except Exception as exc:
+                        errors.append({"file": image_path.name, "reason": f"{type(exc).__name__}: {exc}"})
+                model_counts, dimensions, vendor_counts = {}, {}, {}
+                gps_count = attitude_count = agl_count = 0
                 representative = []
                 for item in inspected:
-                    model = normalize_model(item.get("model"))
+                    raw_model = str(item.get("ModelRaw") or item.get("Model") or "UNKNOWN")
+                    model = raw_model.strip() or "UNKNOWN"
+                    vendor = str(item.get("SensorVendor") or "UNKNOWN").upper()
                     model_counts[model] = model_counts.get(model, 0) + 1
-                    if item.get("width") and item.get("height"):
-                        key = f"{item['width']}x{item['height']}"
-                        dimensions[key] = dimensions.get(key, 0) + 1
-                    gps_count += int(item.get("latitude") is not None and item.get("longitude") is not None)
-                    attitude_count += int(item.get("gimbal_yaw_deg") is not None and item.get("gimbal_pitch_deg") is not None)
+                    vendor_counts[vendor] = vendor_counts.get(vendor, 0) + 1
+                    if item.get("ImageWidth") and item.get("ImageHeight"):
+                        size = f"{item['ImageWidth']}x{item['ImageHeight']}"
+                        dimensions[size] = dimensions.get(size, 0) + 1
+                    gps_count += int(item.get("GPSLatitude") is not None and item.get("GPSLongitude") is not None)
+                    attitude_count += int(item.get("GimbalYawDegree") is not None and item.get("GimbalPitchDegree") is not None)
+                    agl_count += int(float(item.get("RelativeAltitude") or 0) > 0)
                     if len(representative) < 5:
-                        representative.append({k: item.get(k) for k in ("file", "model", "width", "height", "latitude", "longitude", "relative_altitude_m", "gimbal_yaw_deg", "gimbal_pitch_deg", "gimbal_roll_deg")})
-                known_models = {k: v for k, v in model_counts.items() if k != "UNKNOWN"}
+                        representative.append({
+                            "file": item.get("FileName"), "model": raw_model, "vendor": vendor,
+                            "width": item.get("ImageWidth"), "height": item.get("ImageHeight"),
+                            "latitude": item.get("GPSLatitude"), "longitude": item.get("GPSLongitude"),
+                            "relative_altitude_m": item.get("RelativeAltitude"),
+                            "gimbal_yaw_deg": item.get("GimbalYawDegree"),
+                            "gimbal_pitch_deg": item.get("GimbalPitchDegree"),
+                            "gimbal_roll_deg": item.get("GimbalRollDegree"),
+                        })
+                known_models = {key: value for key, value in model_counts.items() if key.upper() not in ("UNKNOWN", "FLIR UNKNOWN")}
                 return self._send_json({
                     "dataset_id": dataset_id, "folder": dataset["path"],
-                    "sampled_files": len(inspected), "model_counts": model_counts,
-                    "dimensions": dimensions, "unknown_model_count": model_counts.get("UNKNOWN", 0),
-                    "mixed_camera_models": len(known_models) > 1,
+                    "sampled_files": len(image_paths), "inspected_files": len(inspected),
+                    "model_counts": model_counts, "sensor_vendor_counts": vendor_counts,
+                    "dimensions": dimensions, "unknown_model_count": max(0, len(image_paths) - len(known_models)),
+                    "mixed_camera_models": len(known_models) > 1 or len(vendor_counts) > 1 or len(dimensions) > 1,
                     "gps_tagged_files": gps_count, "attitude_tagged_files": attitude_count,
+                    "agl_tagged_files": agl_count, "metadata_errors": errors[:8],
                     "representative_frames": representative,
-                    "recommendation": next(iter(known_models)) if len(known_models) == 1 else ("Choose a camera override; dataset contains multiple/unknown models." if known_models or model_counts else "No thermal JPEG XMP metadata found.")
+                    "recommendation": next(iter(known_models)) if len(known_models) == 1 else (
+                        "Mixed sensor/model/resolution metadata: split this flight before processing."
+                        if len(known_models) > 1 or len(vendor_counts) > 1 or len(dimensions) > 1
+                        else ("Unknown camera model; set model and optics manually." if inspected else "No supported thermal camera metadata was identified.")
+                    ),
                 })
             except Exception as exc:
                 return self._send_json({"error": f"Camera metadata inspection failed: {type(exc).__name__}: {exc}"}, 500)
