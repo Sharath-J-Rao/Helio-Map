@@ -45,6 +45,24 @@ impl FlirCalibrationParams {
                 value: self.planck_b,
             });
         }
+        if !self.planck_f.is_finite() {
+            return Err(SensorIoError::InvalidCalibrationParam {
+                name: "planck_f",
+                value: self.planck_f,
+            });
+        }
+        if !self.planck_o.is_finite() {
+            return Err(SensorIoError::InvalidCalibrationParam {
+                name: "planck_o",
+                value: self.planck_o,
+            });
+        }
+        if !self.reflected_temp_c.is_finite() || self.reflected_temp_c <= -KELVIN_ZERO_C {
+            return Err(SensorIoError::InvalidCalibrationParam {
+                name: "reflected_temp_c",
+                value: self.reflected_temp_c,
+            });
+        }
         Ok(())
     }
 
@@ -54,18 +72,37 @@ impl FlirCalibrationParams {
         self.validate()?;
         let t_refl_k = self.reflected_temp_c + KELVIN_ZERO_C;
         let denom_refl = self.planck_r2 * ((self.planck_b / t_refl_k).exp() - self.planck_f);
+        if denom_refl == 0.0 || !denom_refl.is_finite() {
+            return Err(SensorIoError::InvalidCalibrationParam {
+                name: "reflected_radiance_denom",
+                value: denom_refl,
+            });
+        }
         let raw_refl = self.planck_r1 / denom_refl - self.planck_o;
 
         let raw_obj = (f64::from(dn.0) - (1.0 - self.emissivity) * raw_refl) / self.emissivity;
-        let inside_ln =
-            self.planck_r1 / (self.planck_r2 * (raw_obj + self.planck_o)) + self.planck_f;
+        let obj_denom = self.planck_r2 * (raw_obj + self.planck_o);
+        if obj_denom == 0.0 || !obj_denom.is_finite() {
+            return Err(SensorIoError::InvalidCalibrationParam {
+                name: "object_radiance_denom",
+                value: obj_denom,
+            });
+        }
+        let inside_ln = self.planck_r1 / obj_denom + self.planck_f;
         if inside_ln <= 0.0 || !inside_ln.is_finite() {
             return Err(SensorIoError::InvalidCalibrationParam {
                 name: "radiance_log_arg",
                 value: inside_ln,
             });
         }
-        let temp_k = self.planck_b / inside_ln.ln();
+        let ln_val = inside_ln.ln();
+        if ln_val <= 0.0 || !ln_val.is_finite() {
+            return Err(SensorIoError::InvalidCalibrationParam {
+                name: "radiance_ln",
+                value: ln_val,
+            });
+        }
+        let temp_k = self.planck_b / ln_val;
         Ok(Celsius((temp_k - KELVIN_ZERO_C) as f32))
     }
 

@@ -60,7 +60,8 @@ impl DualMosaicOutput {
         for y in 0..h {
             for x in 0..w {
                 let idx = y * w + x;
-                if (self.measured_f32[idx] - MEASURED_NODATA_F32).abs() >= 1e-3 {
+                let v = self.measured_f32[idx];
+                if v.is_finite() && (v - MEASURED_NODATA_F32).abs() >= 1e-3 {
                     self.estimated_fill_mask_u8[idx] = 0;
                     continue;
                 }

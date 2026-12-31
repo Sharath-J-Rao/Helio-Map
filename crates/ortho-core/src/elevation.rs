@@ -66,7 +66,14 @@ impl ExternalDem {
         values: Vec<f32>,
         datum: VerticalDatum,
     ) -> Result<Self, OrthoError> {
-        if width == 0 || height == 0 || values.len() != width.saturating_mul(height) {
+        if width == 0
+            || height == 0
+            || values.len() != width.saturating_mul(height)
+            || !pixel_size_x.is_finite()
+            || !pixel_size_y.is_finite()
+            || pixel_size_x <= 0.0
+            || pixel_size_y <= 0.0
+        {
             return Err(OrthoError::InvalidGridDimensions { width, height });
         }
         Ok(Self {

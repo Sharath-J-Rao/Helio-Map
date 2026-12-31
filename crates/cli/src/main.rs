@@ -43,7 +43,7 @@ fn main() -> Result<()> {
             args.k1,
         )?;
         println!(
-            "Helio Map v17.3 real M3T mosaic complete -> {:?} (ingested={}, quarantined={}, comps={}, valid={}, filled={}, peak_delta={:+.3}°C)",
+            "Helio Map v1.0 real M3T mosaic complete -> {:?} (ingested={}, quarantined={}, comps={}, valid={}, filled={}, peak_delta={:+.3}°C)",
             run_dir,
             manifest.frames_ingested,
             manifest.frames_quarantined,
@@ -69,12 +69,38 @@ fn main() -> Result<()> {
     let (output, manifest) = if mode == RuntimeMode::Test {
         run_synthetic_vertical_slice(&args.run_id, &run_dir)?
     } else {
-        quarantine.write_json(&quarantine_path)?;
-        bail!(
-            "Found {} frame(s) in {:?}. Pass `--metadata-csv` to run the Phase 2 aerial M3T pipeline.",
-            input_frames.len(),
-            layout.inputs_dir
-        );
+        // Automatically invoke the unified sidecar pipeline on `files/inputs/`.
+        let pipeline = args
+            .workspace_root
+            .join("sidecars")
+            .join("heliomap_pipeline.py");
+        if !pipeline.exists() {
+            quarantine.write_json(&quarantine_path)?;
+            bail!(
+                "Found {} frame(s) in {:?}, but {:?} is missing. Pass `--metadata-csv` or restore sidecars/heliomap_pipeline.py.",
+                input_frames.len(),
+                layout.inputs_dir,
+                pipeline
+            );
+        }
+        let status = std::process::Command::new("python")
+            .arg(&pipeline)
+            .arg("--input-dir")
+            .arg(&layout.inputs_dir)
+            .arg("--run-id")
+            .arg(&args.run_id)
+            .arg("--gsd")
+            .arg(args.gsd.to_string())
+            .status()?;
+        if !status.success() {
+            bail!(
+                "Automatic pipeline exited with status {:?} on {} frame(s) in {:?}.",
+                status.code(),
+                input_frames.len(),
+                layout.inputs_dir
+            );
+        }
+        return Ok(());
     };
 
     write_dual_bundle(&run_dir, &output)?;
@@ -82,7 +108,7 @@ fn main() -> Result<()> {
     manifest.write_json(&run_dir.join("run_manifest.json"))?;
 
     println!(
-        "Helio Map v17.3 vertical slice complete -> {:?} (valid={}, filled={}, peak_delta={:+.3}°C)",
+        "Helio Map v1.0 vertical slice complete -> {:?} (valid={}, filled={}, peak_delta={:+.3}°C)",
         run_dir,
         manifest.sample_transfer.measured_valid_pixels,
         manifest.sample_transfer.continuous_filled_pixels,

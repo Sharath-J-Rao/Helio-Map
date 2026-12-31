@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Parser)]
 #[command(
     name = "heliomap",
-    about = "Helio Map v17.3 Thermal Orthomosaic Engine"
+    about = "Helio Map v1.0 Thermal Orthomosaic Engine"
 )]
 pub struct CliArgs {
     /// Workspace root containing the automatic `files/` folder.

@@ -1,13 +1,16 @@
 """Lightweight zero-dependency local HTTP server for the Helio Map GUI.
 
-Serves static files from `gui/` and exposes JSON/image APIs backed directly
-by `files/` (outputs, inputs, quarantine, cache) and `target/release/heliomap.exe`.
+Fixed for Python 3.10–3.14+ (no deprecated `cgi`), streaming downloads (no RAM spikes
+on large COGs), dataset discovery (`files/inputs/`, `Data/M17/PTCYNp9nn1`, `Data/IR`),
+and full wiring to the unified v17.3 pipeline (`sidecars/heliomap_pipeline.py`).
 """
 
-import cgi
 import json
 import mimetypes
+import re
+import shutil
 import subprocess
+import sys
 import threading
 import urllib.parse
 from http import HTTPStatus
@@ -15,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+WORKSPACE_PARENT = ROOT.parent
 GUI_DIR = ROOT / "gui"
 FILES_DIR = ROOT / "files"
 OUTPUTS_DIR = FILES_DIR / "outputs"
@@ -22,6 +26,7 @@ INPUTS_DIR = FILES_DIR / "inputs"
 QUAR_FILE = FILES_DIR / "quarantine" / "quarantined_frames.json"
 CACHE_DIR = FILES_DIR / "cache"
 HELIOMAP_EXE = ROOT / "target" / "release" / "heliomap.exe"
+PIPELINE_PY = ROOT / "sidecars" / "heliomap_pipeline.py"
 
 STATE_LOCK = threading.Lock()
 ACTIVE_PROC: subprocess.Popen | None = None
@@ -35,7 +40,7 @@ JOB_STATE = {
 }
 
 SENSOR_REGISTRY = [
-    ("DJI", "M3T", "640x512", "DJI Thermal SDK v1.7", "Verified (Bench + 354 Real Frames)"),
+    ("DJI", "M3T", "640x512", "DJI Thermal SDK v1.7", "Verified (Bench + IR + M17 Real Frames)"),
     ("DJI", "M3TD", "640x512", "DJI Thermal SDK v1.7", "Candidate (Awaiting Parity)"),
     ("DJI", "M30T", "640x512", "DJI Thermal SDK v1.7", "Candidate (Awaiting Parity)"),
     ("DJI", "M4T", "640x512", "DJI Thermal SDK v1.7", "Candidate (Awaiting Parity)"),
@@ -55,22 +60,86 @@ SENSOR_REGISTRY = [
 
 def _append_log(msg: str, stage: str | None = None, progress: int | None = None) -> None:
     with STATE_LOCK:
-        JOB_STATE["log"].append(msg)
-        JOB_STATE["log"] = JOB_STATE["log"][-80:]
+        for line in msg.splitlines():
+            clean = line.strip()
+            if clean:
+                JOB_STATE["log"].append(clean)
+        JOB_STATE["log"] = JOB_STATE["log"][-100:]
         if stage is not None:
             JOB_STATE["stage"] = stage
         if progress is not None:
             JOB_STATE["progress"] = progress
 
 
-def _render_preview_if_missing(run_dir: Path) -> Path | None:
-    preview = run_dir / "preview_measured.png"
+def _count_jpegs(folder: Path) -> int:
+    if not folder.exists() or not folder.is_dir():
+        return 0
+    return sum(1 for p in folder.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff"))
+
+
+def _discover_datasets() -> list[dict]:
+    items = []
+    uploads_n = _count_jpegs(INPUTS_DIR)
+    items.append({
+        "id": "uploads",
+        "label": f"Uploaded Frames — files/inputs/ ({uploads_n})",
+        "path": str(INPUTS_DIR),
+        "count": uploads_n,
+        "cache_dir": "",
+    })
+    m17_dir = WORKSPACE_PARENT / "Data" / "M17" / "PTCYNp9nn1"
+    if m17_dir.exists():
+        n = _count_jpegs(m17_dir)
+        m17_cache = CACHE_DIR / "decoded_m17_0_300"
+        items.append({
+            "id": "m17",
+            "label": f"M17 Solar Plant — Data/M17/PTCYNp9nn1 ({n} frames)",
+            "path": str(m17_dir),
+            "count": n,
+            "cache_dir": str(m17_cache) if m17_cache.exists() else "",
+        })
+    ir_dir = WORKSPACE_PARENT / "Data" / "IR"
+    if ir_dir.exists():
+        n = _count_jpegs(ir_dir)
+        items.append({
+            "id": "ir",
+            "label": f"IR Rooftop — Data/IR ({n} frames)",
+            "path": str(ir_dir),
+            "count": n,
+            "cache_dir": "",
+        })
+    return items
+
+
+def _find_compare_image(run_dir: Path) -> Path | None:
+    for name in (
+        "before_after_compare.png",
+        "m17_compare_3way.png",
+        "compare_3way.png",
+        "before_after_sfm_dsm.png",
+        "before_after_ba_zoom.png",
+        "before_after_sift_zoom.png",
+    ):
+        p = run_dir / name
+        if p.exists():
+            return p
+    return None
+
+
+def _render_preview_if_missing(run_dir: Path, layer: str = "measured") -> Path | None:
+    if layer == "blend":
+        preview = run_dir / "preview_blend.png"
+        candidates = ["orthomosaic_visual_blend_cog.tif", "orthomosaic_visual_blend_f32.tif"]
+        label_suffix = "display blend, isolated"
+    else:
+        preview = run_dir / "preview_measured.png"
+        candidates = ["orthomosaic_measured_cog.tif", "orthomosaic_measured_f32.tif"]
+        label_suffix = "measured, NEAREST"
+
     if preview.exists():
         return preview
-    tif = run_dir / "orthomosaic_measured_cog.tif"
-    if not tif.exists():
-        tif = run_dir / "orthomosaic_measured_f32.tif"
-    if not tif.exists():
+    tif = next((run_dir / c for c in candidates if (run_dir / c).exists()), None)
+    if tif is None:
         return None
     try:
         import matplotlib
@@ -86,12 +155,17 @@ def _render_preview_if_missing(run_dir: Path) -> Path | None:
         if valid.size == 0:
             return None
         p2, p98 = np.percentile(valid, [2, 98])
-        fig, ax = plt.subplots(figsize=(8, 7), dpi=130)
-        cmap = plt.cm.inferno.copy()
+        fig, ax = plt.subplots(figsize=(8.5, 7), dpi=130)
+        fig.patch.set_facecolor("#151821")
+        ax.set_facecolor("#151821")
+        cmap = plt.get_cmap("inferno").copy()
         cmap.set_bad(color="#151821")
         im = ax.imshow(vis, cmap=cmap, vmin=p2, vmax=p98)
-        plt.colorbar(im, ax=ax, shrink=0.78, label="Temperature (°C, p2–p98 stretch)")
-        ax.set_title(f"Helio Map — {run_dir.name} (measured, NEAREST)")
+        cb = plt.colorbar(im, ax=ax, shrink=0.78)
+        cb.set_label("Temperature (°C, p2–p98 stretch)", color="#edf1f7")
+        cb.ax.yaxis.set_tick_params(color="#edf1f7")
+        plt.setp(plt.getp(cb.ax.axes, "yticklabels"), color="#edf1f7")
+        ax.set_title(f"Helio Map v1.0 — {run_dir.name} ({label_suffix})", color="#edf1f7")
         ax.axis("off")
         plt.tight_layout()
         plt.savefig(preview, bbox_inches="tight", facecolor="#151821")
@@ -101,93 +175,130 @@ def _render_preview_if_missing(run_dir: Path) -> Path | None:
         return None
 
 
-def _run_subprocess(cmd: list[str], cwd: str) -> tuple[int, str, str]:
+def _parse_multipart_files(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
+    """Minimal stdlib RFC 2046 multipart/form-data parser (replaces deprecated `cgi`)."""
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type)
+    if not m:
+        return []
+    boundary = (m.group(1) or m.group(2)).encode("latin-1")
+    parts = body.split(b"--" + boundary)
+    saved = []
+    for part in parts[1:]:
+        if part.startswith(b"--"):
+            break
+        part = part.lstrip(b"\r\n")
+        if b"\r\n\r\n" not in part:
+            continue
+        header_raw, content = part.split(b"\r\n\r\n", 1)
+        if content.endswith(b"\r\n"):
+            content = content[:-2]
+        headers = header_raw.decode("utf-8", errors="replace")
+        fn_m = re.search(r'filename="([^"]+)"', headers)
+        if fn_m:
+            safe_name = Path(fn_m.group(1)).name
+            if safe_name:
+                saved.append((safe_name, content))
+    return saved
+
+
+def _run_subprocess_stream(cmd: list[str], cwd: str) -> int:
     global ACTIVE_PROC
     with STATE_LOCK:
         if CANCEL_REQUESTED:
-            return (-1, "", "Cancelled")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)
+            return -1
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            cwd=cwd,
+            bufsize=1,
+        )
         ACTIVE_PROC = proc
-    out, err = proc.communicate()
+
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        clean = line.strip()
+        if not clean:
+            continue
+        stage = None
+        pct = None
+        if "[1/6]" in clean:
+            stage, pct = "Ingesting metadata", 10
+        elif "[2/6]" in clean:
+            stage, pct = "Decoding thermal SDK", 25
+        elif "[3/6]" in clean:
+            stage, pct = "Matching features", 45
+        elif "[4/6]" in clean:
+            stage, pct = "Bundle adjusting", 65
+        elif "[5/6]" in clean:
+            stage, pct = "Rendering mosaics", 80
+        elif "[6/6]" in clean:
+            stage, pct = "Validating COGs", 92
+        _append_log(clean, stage, pct)
+
+    rc = proc.wait()
     with STATE_LOCK:
         if ACTIVE_PROC is proc:
             ACTIVE_PROC = None
-    return (proc.returncode, out, err)
+    return rc
 
 
-def _run_job(kind: str, gsd: float) -> None:
+def _run_job(kind: str, gsd: float, dataset_id: str, limit: int, use_dsm: bool) -> None:
+    rc = 1
     try:
         if kind == "test":
             _append_log("Running synthetic vertical-slice check…", "Synthetic Test", 25)
-            cmd = [str(HELIOMAP_EXE), "--workspace-root", str(ROOT), "--mode", "test", "--run-id", "latest"]
-            rc, out, err = _run_subprocess(cmd, str(ROOT))
-            with STATE_LOCK:
-                cancelled = CANCEL_REQUESTED
-            if cancelled:
-                _append_log("Job cancelled by user.", "Cancelled", 0)
-            else:
-                _append_log(out.strip() or err.strip(), "Done" if rc == 0 else "Failed", 100)
-            with STATE_LOCK:
-                JOB_STATE["last_exit"] = rc
-            return
-
-        if kind == "stitch_cached":
-            run_id = f"ir_k1_{int(round(gsd * 100)):02d}cm"
-            solved = CACHE_DIR / "ir_poses_k1.csv"
-            if not solved.exists():
-                _append_log("Solving 4-DOF + k1 bundle adjustment…", "Aligning", 20)
-                rc, out, err = _run_subprocess(
-                    [
-                        "python", str(ROOT / "sidecars" / "bundle_adjust_4dof.py"),
-                        "--metadata-csv", str(CACHE_DIR / "ir_metadata.csv"),
-                        "--cache-dir", str(CACHE_DIR / "decoded_ir"),
-                        "--out-csv", str(solved),
-                        "--k1", "-0.20",
-                    ],
-                    str(ROOT),
-                )
-                if rc != 0:
-                    _append_log(err.strip() or "Alignment cancelled/failed.", "Cancelled" if CANCEL_REQUESTED else "Failed", 0)
-                    return
-            _append_log(f"Running heliomap.exe (k1=-0.20) at {gsd:.2f} m/px GSD…", "Warping", 55)
-            rc, out, err = _run_subprocess(
-                [
-                    str(HELIOMAP_EXE), "--workspace-root", str(ROOT), "--mode", "production",
-                    "--run-id", run_id, "--metadata-csv", str(solved), "--gsd", str(gsd),
-                    "--fx", "819.25", "--k1", "-0.20",
-                ],
+            rc = _run_subprocess_stream(
+                [str(HELIOMAP_EXE), "--workspace-root", str(ROOT), "--mode", "test", "--run-id", "latest"],
                 str(ROOT),
             )
             with STATE_LOCK:
                 cancelled = CANCEL_REQUESTED
-            if cancelled:
-                _append_log("Job cancelled by user.", "Cancelled", 0)
-                return
-            _append_log(out.strip() or err.strip(), "Packaging COG", 80)
-            if rc == 0:
-                out_dir = OUTPUTS_DIR / run_id
-                rc2, _, err2 = _run_subprocess(
-                    [
-                        "python", str(ROOT / "sidecars" / "cog_validator" / "package_and_validate_cog.py"),
-                        str(out_dir / "orthomosaic_measured_f32.tif"),
-                        str(out_dir / "orthomosaic_measured_cog.tif"),
-                        "--georef", str(out_dir / "grid_georef.json"),
-                    ],
-                    str(ROOT),
-                )
-                if rc2 != 0:
-                    _append_log(err2.strip() or "COG step cancelled/failed.", "Cancelled" if CANCEL_REQUESTED else "Failed", 0)
-                    return
-                _render_preview_if_missing(out_dir)
-                _append_log(f"Complete -> files/outputs/{run_id}/", "Done", 100)
-            with STATE_LOCK:
-                JOB_STATE["last_exit"] = rc
+            _append_log(
+                "Job cancelled by user." if cancelled else ("Synthetic self-test passed." if rc == 0 else f"Failed (exit {rc})."),
+                "Cancelled" if cancelled else ("Done" if rc == 0 else "Failed"),
+                0 if cancelled else 100,
+            )
+            return
+
+        datasets = {d["id"]: d for d in _discover_datasets()}
+        ds = datasets.get(dataset_id) or datasets.get("uploads")
+        if ds is None or ds["count"] == 0:
+            _append_log(f"No frames found in dataset '{dataset_id}'. Upload frames to files/inputs/ first.", "Failed", 0)
+            return
+
+        lim_tag = f"{limit}" if limit > 0 else "all"
+        dsm_tag = "_dsm" if use_dsm else ""
+        run_id = f"{ds['id']}_{lim_tag}_{int(round(gsd * 100)):02d}cm{dsm_tag}"
+        cmd = [
+            sys.executable, str(PIPELINE_PY),
+            "--input-dir", ds["path"],
+            "--run-id", run_id,
+            "--gsd", str(gsd),
+            "--limit", str(max(0, limit)),
+        ]
+        if ds["cache_dir"] and limit > 0 and limit <= 300:
+            cmd += ["--cache-dir", ds["cache_dir"]]
+        if use_dsm:
+            cmd.append("--use-dsm")
+
+        _append_log(f"Starting unified pipeline -> run_id={run_id}", "Ingesting metadata", 5)
+        rc = _run_subprocess_stream(cmd, str(ROOT))
+        with STATE_LOCK:
+            cancelled = CANCEL_REQUESTED
+        if cancelled:
+            _append_log("Job cancelled by user.", "Cancelled", 0)
+        elif rc == 0:
+            _append_log(f"Complete -> files/outputs/{run_id}/", "Done", 100)
+        else:
+            _append_log(f"Pipeline exited with code {rc}.", "Failed", 0)
     except Exception as exc:
         _append_log(f"Error: {exc}", "Failed", 0)
-        with STATE_LOCK:
-            JOB_STATE["last_exit"] = 1
+        rc = 1
     finally:
         with STATE_LOCK:
+            JOB_STATE["last_exit"] = rc
             JOB_STATE["running"] = False
 
 
@@ -219,13 +330,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         mime, _ = mimetypes.guess_type(str(path))
-        data = path.read_bytes()
+        size = path.stat().st_size
         self.send_response(200)
         self.send_header("Content-Type", mime or "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(size))
         self._cors_headers()
         self.end_headers()
-        self.wfile.write(data)
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, length=1024 * 1024)
 
     def _connector_runs_payload(self) -> list[dict]:
         runs = []
@@ -247,7 +359,9 @@ class Handler(BaseHTTPRequestHandler):
                 "nodata": georef.get("nodata", -9999.0) if georef else -9999.0,
                 "primary_measurement_url": files.get("orthomosaic_measured_cog.tif"),
                 "continuous_display_url": files.get("orthomosaic_continuous_cog.tif"),
+                "visual_blend_display_url": files.get("orthomosaic_visual_blend_cog.tif"),
                 "estimated_fill_mask_url": files.get("estimated_fill_mask_u8.tif"),
+                "dsm_metric_url": files.get("dsm_metric_f32.tif"),
                 "manifest": manifest,
                 "artifacts": files,
             })
@@ -262,12 +376,13 @@ class Handler(BaseHTTPRequestHandler):
                 running = JOB_STATE["running"]
             return self._send_json({
                 "service": "helio-map",
-                "connector_version": "1.0",
-                "spec_version": "v17.3",
-                "engine_ready": HELIOMAP_EXE.exists(),
+                "version": "1.0",
+                "connector_version": "1.1",
+                "spec_revision": "v17.3",
+                "engine_ready": HELIOMAP_EXE.exists() and PIPELINE_PY.exists(),
                 "supported_sensors": len(SENSOR_REGISTRY),
                 "job_running": running,
-                "stats_policy": "Use primary_measurement_url (true NoData) or mask estimated_fill_mask_u8 == 0",
+                "stats_policy": "Use primary_measurement_url (true NoData) or mask estimated_fill_mask_u8 == 0. Never run radiometric stats on visual_blend_display_url.",
             })
 
         if path == "/api/v1/heliorise/runs":
@@ -293,20 +408,23 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     man_p = d / "run_manifest.json"
                     manifest = json.loads(man_p.read_text(encoding="utf-8")) if man_p.exists() else None
-                    has_zoom = (d / "before_after_ba_zoom.png").exists() or (d / "before_after_sift_zoom.png").exists()
+                    has_blend = (d / "preview_blend.png").exists() or (d / "orthomosaic_visual_blend_cog.tif").exists() or (d / "orthomosaic_visual_blend_f32.tif").exists()
                     runs.append({
                         "id": d.name,
                         "manifest": manifest,
-                        "has_preview": (d / "preview_measured.png").exists() or (d / "orthomosaic_measured_cog.tif").exists(),
-                        "has_zoom": has_zoom,
+                        "has_preview": (d / "preview_measured.png").exists() or (d / "orthomosaic_measured_cog.tif").exists() or (d / "orthomosaic_measured_f32.tif").exists(),
+                        "has_blend": has_blend,
+                        "has_zoom": _find_compare_image(d) is not None,
                         "files": sorted(f.name for f in d.iterdir() if f.is_file()),
                     })
             inputs = sorted(f.name for f in INPUTS_DIR.glob("*") if f.is_file()) if INPUTS_DIR.exists() else []
             quar = json.loads(QUAR_FILE.read_text(encoding="utf-8")) if QUAR_FILE.exists() else {"entries": []}
+            datasets = _discover_datasets()
             with STATE_LOCK:
                 job = dict(JOB_STATE)
             return self._send_json({
                 "runs": runs,
+                "datasets": datasets,
                 "inputs_count": len(inputs),
                 "inputs_sample": inputs[:12],
                 "quarantine": quar,
@@ -315,7 +433,7 @@ class Handler(BaseHTTPRequestHandler):
                     for v, m, r, d, s in SENSOR_REGISTRY
                 ],
                 "job": job,
-                "has_cached_ir": (CACHE_DIR / "ir_metadata.csv").exists(),
+                "has_runnable_data": any(d["count"] > 0 for d in datasets),
             })
 
         if path.startswith("/api/preview/"):
@@ -327,9 +445,12 @@ class Handler(BaseHTTPRequestHandler):
                 if OUTPUTS_DIR.resolve() not in run_dir.parents:
                     return self.send_error(HTTPStatus.FORBIDDEN)
                 if kind == "zoom":
-                    ba_zoom = run_dir / "before_after_ba_zoom.png"
-                    return self._send_file(ba_zoom if ba_zoom.exists() else run_dir / "before_after_sift_zoom.png")
-                img = _render_preview_if_missing(run_dir)
+                    cmp_p = _find_compare_image(run_dir)
+                    return self._send_file(cmp_p) if cmp_p else self.send_error(HTTPStatus.NOT_FOUND)
+                if kind == "blend":
+                    img = _render_preview_if_missing(run_dir, layer="blend")
+                    return self._send_file(img) if img else self.send_error(HTTPStatus.NOT_FOUND)
+                img = _render_preview_if_missing(run_dir, layer="measured")
                 return self._send_file(img) if img else self.send_error(HTTPStatus.NOT_FOUND)
 
         if path == "/" or path == "/index.html":
@@ -357,31 +478,29 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length) or b"{}")
             kind = body.get("kind", "test")
-            gsd = float(body.get("gsd", 0.10))
+            gsd = max(0.02, min(1.0, float(body.get("gsd", 0.10))))
+            dataset_id = str(body.get("dataset", "m17"))
+            limit = int(body.get("limit", 300))
+            use_dsm = bool(body.get("use_dsm", False))
             with STATE_LOCK:
                 if JOB_STATE["running"]:
                     return self._send_json({"error": "A job is already running"}, 409)
                 CANCEL_REQUESTED = False
                 JOB_STATE.update({"running": True, "stage": "Starting", "progress": 5, "log": [], "last_exit": None})
-            threading.Thread(target=_run_job, args=(kind, gsd), daemon=True).start()
-            return self._send_json({"started": True, "kind": kind, "gsd": gsd})
+            threading.Thread(target=_run_job, args=(kind, gsd, dataset_id, limit, use_dsm), daemon=True).start()
+            return self._send_json({"started": True, "kind": kind, "gsd": gsd, "dataset": dataset_id, "limit": limit})
 
         if parsed.path == "/api/upload":
             INPUTS_DIR.mkdir(parents=True, exist_ok=True)
-            form = cgi.FieldStorage(
-                fp=self.rfile,
-                headers=self.headers,
-                environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": self.headers.get("Content-Type", "")},
-            )
+            length = int(self.headers.get("Content-Length", "0"))
+            max_upload = 512 * 1024 * 1024
+            if length <= 0 or length > max_upload:
+                return self._send_json({"error": "Invalid or oversized upload payload"}, 400)
+            body = self.rfile.read(length)
             saved = []
-            items = form["files"] if "files" in form else []
-            if not isinstance(items, list):
-                items = [items]
-            for item in items:
-                if getattr(item, "filename", None):
-                    safe_name = Path(item.filename).name
-                    (INPUTS_DIR / safe_name).write_bytes(item.file.read())
-                    saved.append(safe_name)
+            for safe_name, content in _parse_multipart_files(self.headers.get("Content-Type", ""), body):
+                (INPUTS_DIR / safe_name).write_bytes(content)
+                saved.append(safe_name)
             return self._send_json({"saved": saved, "count": len(saved)})
 
         self.send_error(HTTPStatus.NOT_FOUND)
@@ -392,7 +511,7 @@ def main() -> None:
         (FILES_DIR / sub).mkdir(parents=True, exist_ok=True)
     port = 8765
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"Helio Map GUI running at http://127.0.0.1:{port}/")
+    print(f"Helio Map GUI running at http://127.0.0.1:{port}/", flush=True)
     server.serve_forever()
 
 

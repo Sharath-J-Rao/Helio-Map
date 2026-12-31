@@ -236,6 +236,18 @@ body { margin: 0; background: var(--bg); color: var(--text); min-block-size: 100
   border: 1px solid var(--border);
   border-radius: 0.5rem;
 }
+.segmented-3 {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-block-start: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  cursor: pointer;
+}
 .seg-btn {
   padding: 0.36rem 0.5rem;
   border: 1px solid transparent;

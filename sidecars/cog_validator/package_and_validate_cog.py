@@ -25,7 +25,13 @@ def resolve_proj_env() -> dict:
     return env
 
 
-def package_and_validate(src_tif: str, dst_cog: str, georef_json: str | None = None) -> dict:
+def package_and_validate(
+    src_tif: str,
+    dst_cog: str,
+    georef_json: str | None = None,
+    overview_resampling: str = "NEAREST",
+    update_manifest: str | None = None,
+) -> dict:
     env = resolve_proj_env()
     src = Path(src_tif)
     dst = Path(dst_cog)
@@ -46,7 +52,7 @@ def package_and_validate(src_tif: str, dst_cog: str, georef_json: str | None = N
     cmd += [
         "-co", "COMPRESS=ZSTD",
         "-co", "BLOCKSIZE=256",
-        "-co", "OVERVIEW_RESAMPLING=NEAREST",
+        "-co", f"OVERVIEW_RESAMPLING={overview_resampling}",
         str(src),
         str(dst),
     ]
@@ -60,6 +66,28 @@ def package_and_validate(src_tif: str, dst_cog: str, georef_json: str | None = N
     info = json.loads(info_raw)
     img_struct = info.get("metadata", {}).get("IMAGE_STRUCTURE", {})
     band0 = info.get("bands", [{}])[0]
+    cog_ok = img_struct.get("LAYOUT") == "COG"
+
+    rio_ok = False
+    try:
+        rc = subprocess.run(
+            [sys.executable, "-m", "rio_cogeo.scripts.cli", "validate", str(dst)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        ).returncode
+        rio_ok = rc == 0
+    except Exception:
+        rio_ok = False
+
+    validated = bool(cog_ok and rio_ok)
+    if update_manifest and Path(update_manifest).exists():
+        mp = Path(update_manifest)
+        man = json.loads(mp.read_text(encoding="utf-8"))
+        man["cog_validated_externally"] = validated
+        man["rio_cogeo_valid"] = rio_ok
+        mp.write_text(json.dumps(man, indent=2), encoding="utf-8")
+
     return {
         "path": str(dst),
         "layout": img_struct.get("LAYOUT"),
@@ -67,7 +95,9 @@ def package_and_validate(src_tif: str, dst_cog: str, georef_json: str | None = N
         "size": info.get("size"),
         "nodata": band0.get("noDataValue"),
         "overviews": len(band0.get("overviews", [])),
-        "cog_valid": img_struct.get("LAYOUT") == "COG",
+        "gdal_cog_valid": cog_ok,
+        "rio_cogeo_valid": rio_ok,
+        "cog_valid": validated,
     }
 
 
@@ -76,7 +106,15 @@ if __name__ == "__main__":
     p.add_argument("src_tif")
     p.add_argument("dst_cog")
     p.add_argument("--georef", default=None)
+    p.add_argument("--overview-resampling", default="NEAREST")
+    p.add_argument("--update-manifest", default=None)
     args = p.parse_args()
-    result = package_and_validate(args.src_tif, args.dst_cog, args.georef)
+    result = package_and_validate(
+        args.src_tif,
+        args.dst_cog,
+        args.georef,
+        args.overview_resampling,
+        args.update_manifest,
+    )
     print(json.dumps(result, indent=2))
     sys.exit(0 if result["cog_valid"] else 1)

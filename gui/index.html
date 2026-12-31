@@ -14,7 +14,7 @@
         <span class="brand-mark" aria-hidden="true">HM</span>
         <div>
           <h1>Helio Map</h1>
-          <p class="subtitle">Radiometric Thermal Orthomosaic Studio · v17.3</p>
+          <p class="subtitle">Radiometric Thermal Orthomosaic Studio · v1.0</p>
         </div>
       </div>
 
@@ -53,12 +53,23 @@
 
       <section class="panel">
         <h2><span class="step-num">2</span> Configure &amp; Stitch</h2>
-        <label class="field-label" for="gsd-select">Output GSD</label>
+        <label class="field-label" for="dataset-select">Dataset</label>
+        <select id="dataset-select" class="input"></select>
+        <label class="field-label" for="limit-select" style="margin-block-start:0.45rem;">Frame Limit</label>
+        <select id="limit-select" class="input">
+          <option value="300" selected>First 300 frames (Fast test)</option>
+          <option value="0">All frames (Full flight)</option>
+        </select>
+        <label class="field-label" for="gsd-select" style="margin-block-start:0.45rem;">Output GSD</label>
         <select id="gsd-select" class="input">
           <option value="0.10" selected>0.10 m/px (Fast overview)</option>
           <option value="0.05">0.05 m/px (High detail)</option>
           <option value="0.03">0.03 m/px (Native M3T)</option>
         </select>
+        <label class="check-row">
+          <input type="checkbox" id="use-dsm-check">
+          <span>Use triangulated metric DSM</span>
+        </label>
         <div class="btn-stack">
           <button type="button" id="run-sift-btn" class="btn btn-primary">
             Build Orthomosaic
@@ -85,15 +96,18 @@
         <h2><span class="step-num">3</span> Inspect Runs</h2>
         <label class="sr-only" for="run-select">Select orthomosaic run</label>
         <select id="run-select" class="input"></select>
-        <div class="segmented" role="group" aria-label="Preview layer">
+        <div class="segmented segmented-3" role="group" aria-label="Preview layer">
           <button type="button" class="seg-btn active" data-view="measured" title="Shortcut: 1">
             Measured
           </button>
-          <button type="button" class="seg-btn" data-view="zoom" id="zoom-btn" title="Shortcut: 2">
-            Before / After
+          <button type="button" class="seg-btn" data-view="blend" id="blend-btn" title="Shortcut: 2">
+            Blend
+          </button>
+          <button type="button" class="seg-btn" data-view="zoom" id="zoom-btn" title="Shortcut: 3">
+            Compare
           </button>
         </div>
-        <p class="hint-keys">Keys: <kbd>1</kbd> Measured · <kbd>2</kbd> Compare · <kbd>F</kbd> Fit · Scroll Zoom</p>
+        <p class="hint-keys">Keys: <kbd>1</kbd> Measured · <kbd>2</kbd> Blend · <kbd>3</kbd> Compare · <kbd>F</kbd> Fit</p>
       </section>
     </aside>
 

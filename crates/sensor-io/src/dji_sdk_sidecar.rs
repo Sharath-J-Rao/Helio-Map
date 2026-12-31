@@ -16,26 +16,33 @@ pub struct DecodedThermalFrame {
     pub raw_cache_path: PathBuf,
 }
 
+/// Resolves `dji_irp.exe` from explicit arg, `DJI_IRP_EXE` env var, or verified default path.
+pub fn resolve_dji_irp_path(sdk_exe: Option<&Path>) -> PathBuf {
+    if let Some(p) = sdk_exe {
+        return PathBuf::from(p);
+    }
+    if let Ok(env_p) = std::env::var("DJI_IRP_EXE") {
+        if !env_p.trim().is_empty() {
+            return PathBuf::from(env_p);
+        }
+    }
+    PathBuf::from(DEFAULT_DJI_IRP_PATH)
+}
+
 /// Decodes a DJI R-JPEG frame using the isolated DJI Thermal SDK oracle (`dji_irp.exe`).
-/// In `Production` mode, fails explicitly if the SDK binary is missing (no silent fallback).
+/// Fails explicitly if the SDK binary is missing (no silent mock fallback).
 pub fn decode_m3t_via_sdk(
     rjpeg_path: &Path,
     cache_dir: &Path,
     sdk_exe: Option<&Path>,
     width: usize,
     height: usize,
-    mode: RuntimeMode,
+    _mode: RuntimeMode,
 ) -> Result<DecodedThermalFrame, SensorIoError> {
-    let exe = sdk_exe
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DJI_IRP_PATH));
+    let exe = resolve_dji_irp_path(sdk_exe);
 
     if !exe.exists() {
-        return match mode {
-            RuntimeMode::Production | RuntimeMode::Test => {
-                Err(SensorIoError::MissingDjiSdk { path: exe })
-            }
-        };
+        return Err(SensorIoError::MissingDjiSdk { path: exe });
     }
 
     fs::create_dir_all(cache_dir)?;

@@ -12,6 +12,8 @@ let dragStartX = 0;
 let dragStartY = 0;
 
 const runSelect = document.getElementById("run-select");
+const datasetSelect = document.getElementById("dataset-select");
+const blendBtn = document.getElementById("blend-btn");
 const zoomBtn = document.getElementById("zoom-btn");
 const previewImg = document.getElementById("preview-img");
 const previewEmpty = document.getElementById("preview-empty");
@@ -112,11 +114,12 @@ themeToggle.addEventListener("click", () => {
   themeToggle.textContent = next === "dark" ? "Light" : "Dark";
 });
 
-// Keyboard shortcuts: 1/2 layer toggle, F fit, +/- zoom
+// Keyboard shortcuts: 1/2/3 layer toggle, F fit, +/- zoom
 document.addEventListener("keydown", (e) => {
   if (e.target.matches("input, select, textarea")) return;
   if (e.key === "1") switchView("measured");
-  if (e.key === "2" && !zoomBtn.disabled) switchView("zoom");
+  if (e.key === "2" && !blendBtn.disabled) switchView("blend");
+  if (e.key === "3" && !zoomBtn.disabled) switchView("zoom");
   if (e.key.toLowerCase() === "f") resetView();
   if (e.key === "+" || e.key === "=") zoomBy(1.2);
   if (e.key === "-") zoomBy(0.8);
@@ -188,6 +191,22 @@ function renderTableRows(tbody, rows, emptyMsg) {
 
 function render() {
   if (!appState) return;
+
+  // Populate datasets selector safely
+  const prevDs = datasetSelect.value;
+  datasetSelect.innerHTML = "";
+  for (const ds of appState.datasets || []) {
+    const opt = document.createElement("option");
+    opt.value = ds.id;
+    opt.textContent = ds.label;
+    datasetSelect.appendChild(opt);
+  }
+  if (prevDs && (appState.datasets || []).some((d) => d.id === prevDs)) {
+    datasetSelect.value = prevDs;
+  } else if ((appState.datasets || []).some((d) => d.id === "m17")) {
+    datasetSelect.value = "m17";
+  }
+
   const prevRun = runSelect.value;
   runSelect.innerHTML = "";
   for (const r of appState.runs) {
@@ -203,27 +222,30 @@ function render() {
   const run = appState.runs.find((r) => r.id === runSelect.value);
   if (run) {
     const m = run.manifest;
-    const quarCount = m ? m.frames_quarantined : 0;
-    const fillCount = m ? m.sample_transfer.continuous_filled_pixels : 0;
-    document.getElementById("kpi-ingested").textContent = m ? fmtNum(m.frames_ingested) : "—";
+    const st = m && m.sample_transfer ? m.sample_transfer : null;
+    const quarCount = m && typeof m.frames_quarantined === "number" ? m.frames_quarantined : 0;
+    const validCount = st ? st.measured_valid_pixels : (m && typeof m.measured_valid_pixels === "number" ? m.measured_valid_pixels : null);
+    const fillCount = st ? st.continuous_filled_pixels : 0;
+    document.getElementById("kpi-ingested").textContent = m && typeof m.frames_ingested === "number" ? fmtNum(m.frames_ingested) : "—";
     document.getElementById("kpi-quarantined").textContent = m ? fmtNum(quarCount) : "—";
-    document.getElementById("kpi-epsg").textContent = m ? `EPSG:${m.epsg}` : "—";
-    document.getElementById("kpi-valid").textContent = m ? fmtNum(m.sample_transfer.measured_valid_pixels) : "—";
-    document.getElementById("kpi-filled").textContent = m ? fmtNum(fillCount) : "—";
-    document.getElementById("kpi-resampling").textContent = m ? m.resampling_measured.toUpperCase() : "NEAREST";
+    document.getElementById("kpi-epsg").textContent = m && m.epsg ? `EPSG:${m.epsg}` : "—";
+    document.getElementById("kpi-valid").textContent = validCount !== null ? fmtNum(validCount) : "—";
+    document.getElementById("kpi-filled").textContent = st ? fmtNum(fillCount) : "—";
+    document.getElementById("kpi-resampling").textContent = m && m.resampling_measured ? m.resampling_measured.toUpperCase() : "NEAREST";
     document.getElementById("metric-quar").classList.toggle("is-warn", quarCount > 0);
     document.getElementById("metric-fill").classList.toggle("is-warn", fillCount > 0);
     document.getElementById("manifest-pre").textContent = m ? JSON.stringify(m, null, 2) : "No manifest found.";
 
+    blendBtn.disabled = !run.has_blend;
     zoomBtn.disabled = !run.has_zoom;
-    if (activeView === "zoom" && !run.has_zoom) {
+    if ((activeView === "zoom" && !run.has_zoom) || (activeView === "blend" && !run.has_blend)) {
       activeView = "measured";
       for (const b of document.querySelectorAll("[data-view]")) {
         b.classList.toggle("active", b.dataset.view === "measured");
       }
     }
 
-    const showPreview = activeView === "zoom" ? run.has_zoom : run.has_preview;
+    const showPreview = activeView === "zoom" ? run.has_zoom : (activeView === "blend" ? run.has_blend : run.has_preview);
     if (showPreview) {
       previewImg.hidden = false;
       previewEmpty.hidden = true;
@@ -233,12 +255,16 @@ function render() {
         lastPreviewKey = key;
         previewImg.src = `/api/preview/${encodeURIComponent(run.id)}/${activeView}`;
       }
-      viewerTitle.textContent = activeView === "zoom"
-        ? `${run.id} — Alignment Comparison`
-        : `${run.id} — Measured Orthomosaic`;
-      viewerPill.textContent = activeView === "zoom"
-        ? "4-DOF Bundle Adj / SIFT Verification"
-        : "Measured · True NoData (-9999)";
+      if (activeView === "zoom") {
+        viewerTitle.textContent = `${run.id} — Alignment Comparison`;
+        viewerPill.textContent = "Telemetry · Measured · Display Blend";
+      } else if (activeView === "blend") {
+        viewerTitle.textContent = `${run.id} — Display-Only Seam Blend`;
+        viewerPill.textContent = "DISPLAY ONLY · Do NOT run stats";
+      } else {
+        viewerTitle.textContent = `${run.id} — Measured Orthomosaic`;
+        viewerPill.textContent = "Measured · True NoData (-9999)";
+      }
     } else {
       previewImg.hidden = true;
       previewEmpty.hidden = false;
@@ -292,12 +318,14 @@ function render() {
   const buildBtn = document.getElementById("run-sift-btn");
   const cancelBtn = document.getElementById("cancel-job-btn");
   const buildHint = document.getElementById("build-hint");
-  buildBtn.disabled = job.running || !appState.has_cached_ir;
+  const selectedDs = (appState.datasets || []).find((d) => d.id === datasetSelect.value);
+  const canRun = !!(selectedDs && selectedDs.count > 0);
+  buildBtn.disabled = job.running || !canRun;
   cancelBtn.hidden = !job.running;
   cancelBtn.disabled = !job.running || job.stage === "Cancelling";
-  if (!appState.has_cached_ir) {
+  if (!canRun) {
     buildHint.hidden = false;
-    buildHint.textContent = "Add a decoded flight strip first.";
+    buildHint.textContent = "Add frames to files/inputs/ or choose a dataset.";
   } else {
     buildHint.hidden = true;
   }
@@ -323,15 +351,24 @@ for (const btn of document.querySelectorAll("[data-view]")) {
 
 async function startJob(kind) {
   const gsd = parseFloat(document.getElementById("gsd-select").value);
-  await fetch("/api/run", {
+  const dataset = datasetSelect.value || "m17";
+  const limit = parseInt(document.getElementById("limit-select").value, 10) || 0;
+  const use_dsm = document.getElementById("use-dsm-check").checked;
+  const res = await fetch("/api/run", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ kind, gsd }),
+    body: JSON.stringify({ kind, gsd, dataset, limit, use_dsm }),
   });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    jobStatus.textContent = err.error || `Failed to start job (HTTP ${res.status})`;
+    return;
+  }
   await fetchState();
 }
 
-document.getElementById("run-sift-btn").addEventListener("click", () => startJob("stitch_cached"));
+datasetSelect.addEventListener("change", () => render());
+document.getElementById("run-sift-btn").addEventListener("click", () => startJob("stitch"));
 document.getElementById("run-test-btn").addEventListener("click", () => startJob("test"));
 document.getElementById("cancel-job-btn").addEventListener("click", async () => {
   await fetch("/api/cancel", { method: "POST" });

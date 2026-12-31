@@ -38,14 +38,25 @@ pub fn run_real_aerial_m3t(
     fx_px: f64,
     k1: f64,
 ) -> Result<RunManifest> {
+    let mut quarantine = QuarantineReport::default();
     let all_rows = parse_metadata_csv(csv_path)?;
     if all_rows.is_empty() {
+        quarantine.write_json(quarantine_path)?;
         bail!("No rows found in metadata CSV {csv_path:?}");
     }
 
-    let mut quarantine = QuarantineReport::default();
     let mut nadir_rows = Vec::new();
     for r in all_rows {
+        if !r.lat_deg.is_finite()
+            || !r.lon_deg.is_finite()
+            || !r.rel_alt_m.is_finite()
+            || r.rel_alt_m <= 1.0
+            || r.width == 0
+            || r.height == 0
+        {
+            quarantine.push(&r.file_name, "invalid_metadata_or_dimensions");
+            continue;
+        }
         if r.pitch_deg > -85.0 {
             quarantine.push(
                 &r.file_name,
@@ -95,7 +106,15 @@ pub fn run_real_aerial_m3t(
             pitch_deg: r.pitch_deg,
             roll_deg: r.roll_deg,
         };
-        let bb = compute_footprint_bbox(&intr, &pose, &plane)?;
+        let mut bb = compute_footprint_bbox(&intr, &pose, &plane)?;
+        // Pad bounding box slightly when radial distortion widens corner FOV (k1 < 0).
+        if k1 < 0.0 {
+            let pad = (bb.max_e - bb.min_e).max(bb.max_n - bb.min_n) * (-k1 * 0.25).min(0.25);
+            bb.min_e -= pad;
+            bb.max_e += pad;
+            bb.min_n -= pad;
+            bb.max_n += pad;
+        }
         min_e = min_e.min(bb.min_e);
         max_e = max_e.max(bb.max_e);
         min_n = min_n.min(bb.min_n);
@@ -293,6 +312,10 @@ fn warp_frame_nearest_nadir(
 ) {
     let yaw = pose.yaw_deg.to_radians();
     let (cy, sy) = (yaw.cos(), yaw.sin());
+    let dp = (pose.pitch_deg + 90.0).to_radians();
+    let (cp, sp) = (dp.cos(), dp.sin());
+    let dr = pose.roll_deg.to_radians();
+    let (cr, sr) = (dr.cos(), dr.sin());
     let alt = pose.elevation_m.max(1.0);
 
     let x0 = ((bb.min_e - spec.origin_easting) / spec.gsd_m)
@@ -315,11 +338,25 @@ fn warp_frame_nearest_nadir(
         for gx in x0..x1 {
             let e = spec.origin_easting + (gx as f64 + 0.5) * spec.gsd_m;
             let de = e - pose.easting;
-            // Inverse yaw clockwise rotation: ENU -> camera normalized plane (xn, yn).
-            let e0 = de * cy - dn * sy;
-            let n0 = de * sy + dn * cy;
-            let xn = e0 / alt;
-            let yn = -n0 / alt;
+            let du = -alt;
+            // Exact inverse of `rotate_cam_to_enu`: yaw -> pitch -> roll -> base nadir.
+            let e2 = de * cy - dn * sy;
+            let n2 = de * sy + dn * cy;
+            let u2 = du;
+            let n1 = n2 * cp + u2 * sp;
+            let u1 = -n2 * sp + u2 * cp;
+            let e1 = e2;
+            let e0 = e1 * cr - u1 * sr;
+            let u0 = e1 * sr + u1 * cr;
+            let n0 = n1;
+            let rx = e0;
+            let ry = -n0;
+            let rz = -u0;
+            if rz <= 1e-3 {
+                continue;
+            }
+            let xn = rx / rz;
+            let yn = ry / rz;
             let r2 = xn * xn + yn * yn;
             let dist_factor = 1.0 + k1 * r2;
             let u = intr.cx + xn * dist_factor * intr.fx;
@@ -347,15 +384,43 @@ fn warp_frame_nearest_nadir(
     }
 }
 
+/// Minimal RFC-4180 CSV line splitter supporting quoted fields containing commas.
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                fields.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
+}
+
 fn parse_metadata_csv(path: &Path) -> Result<Vec<AerialFrameRow>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {path:?}"))?;
     let trimmed = text.trim_start_matches('\u{feff}');
     let mut lines = trimmed.lines();
     let header_line = lines.next().context("empty CSV metadata")?;
-    let col_idx: HashMap<&str, usize> = header_line
-        .split(',')
+    let headers = split_csv_line(header_line);
+    let col_idx: HashMap<&str, usize> = headers
+        .iter()
         .enumerate()
-        .map(|(i, h)| (h.trim().trim_matches('"'), i))
+        .map(|(i, h)| (h.as_str(), i))
         .collect();
 
     let need = |name: &str| -> Result<usize> {
@@ -379,10 +444,7 @@ fn parse_metadata_csv(path: &Path) -> Result<Vec<AerialFrameRow>> {
         if line.trim().is_empty() {
             continue;
         }
-        let cols: Vec<&str> = line
-            .split(',')
-            .map(|c| c.trim().trim_matches('"'))
-            .collect();
+        let cols = split_csv_line(line);
         let parse_f = |idx: usize| -> Result<f64> {
             cols.get(idx)
                 .context("short CSV row")?
@@ -396,15 +458,15 @@ fn parse_metadata_csv(path: &Path) -> Result<Vec<AerialFrameRow>> {
                 .context("invalid int in CSV")
         };
         rows.push(AerialFrameRow {
-            file_name: cols.get(i_fn).context("missing FileName")?.to_string(),
+            file_name: cols.get(i_fn).context("missing FileName")?.clone(),
             lat_deg: parse_f(i_lat)?,
             lon_deg: parse_f(i_lon)?,
             rel_alt_m: parse_f(i_alt)?,
             yaw_deg: parse_f(i_yaw)?,
             pitch_deg: parse_f(i_pitch)?,
             roll_deg: parse_f(i_roll)?,
-            width: parse_u(i_w)?,
-            height: parse_u(i_h)?,
+            width: parse_u(i_w).unwrap_or(640),
+            height: parse_u(i_h).unwrap_or(512),
         });
     }
     Ok(rows)
