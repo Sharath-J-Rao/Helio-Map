@@ -581,9 +581,13 @@ def main() -> None:
     safe_run_id, out_dir = resolve_unique_run_dir(files_dir / "outputs", args.run_id, args.overwrite)
     quar_path = out_dir / "quarantined_frames.json"
     log_handle = (out_dir / "pipeline.log").open("a", encoding="utf-8", buffering=1)
-    sys.stdout = _TeeStream(sys.stdout, log_handle)
-    sys.stderr = _TeeStream(sys.stderr, log_handle)
-    atexit.register(log_handle.close)
+    console_stdout, console_stderr = sys.stdout, sys.stderr
+    sys.stdout = _TeeStream(console_stdout, log_handle)
+    sys.stderr = _TeeStream(console_stderr, log_handle)
+    def _restore_run_log():
+        sys.stdout, sys.stderr = console_stdout, console_stderr
+        log_handle.close()
+    atexit.register(_restore_run_log)
     cache_dir = Path(args.cache_dir) if args.cache_dir else (files_dir / "cache" / "decoded_hashed")
     cache_dir.mkdir(parents=True, exist_ok=True)
     # Validate/clamp radiometry parameters to DJI Thermal SDK v1.7 supported bounds
@@ -1035,7 +1039,7 @@ def main() -> None:
             "keypoint_count": int(len(kps_px[frame_idx])) if kps_px[frame_idx] is not None else 0,
             "matched_pair_degree": int(deg[frame_idx]),
             "accepted_tie_count": int(tie_incidence[frame_idx]),
-            "rendered": bool(frame_idx in render_indices) if "render_indices" in locals() else not bool(near_turn[frame_idx]),
+            "rendered": bool(not (bool((~near_turn).any()) and near_turn[frame_idx])),
         })
     residual_for_ties = err1 if len(err1) == len(ba_tie_i) else np.array([], dtype=np.float64)
     report_tie_records = []
