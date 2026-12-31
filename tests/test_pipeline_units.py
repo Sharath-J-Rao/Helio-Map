@@ -20,10 +20,38 @@ from heliomap_pipeline import (
     undistort_norm,
 )
 from sfm_backend import parse_colmap_cameras_txt, parse_colmap_images_txt
+from geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
+                         sample_surface_height, triangulate_tie_points)
 from calibration_memory import evaluate_quality_gates, load_profile, suggest_next_settings, update_profile_from_manifest
 
 
 class TestPipelineHelpers(unittest.TestCase):
+    def test_sparse_3d_triangulates_known_point(self):
+        centers = np.array([[0.0, 0.0, 10.0], [1.0, 0.0, 10.0]])
+        rotations = [build_r_c2w(0.0), build_r_c2w(0.0)]
+        xyz, stats = triangulate_tie_points(centers, rotations, np.array([0]), np.array([1]),
+            np.array([[0.05, 0.0]]), np.array([[-0.05, 0.0]]), max_ray_gap_m=0.01)
+        self.assertEqual(len(xyz), 1)
+        np.testing.assert_allclose(xyz[0], [0.5, 0.0, 0.0], atol=1e-8)
+        self.assertEqual(stats["accepted_points"], 1)
+
+    def test_sparse_surface_support_and_flat_fallback(self):
+        xyz = np.array([[0.1, 0.1, 1.2], [0.2, 0.2, 1.3], [2.1, 0.1, 1.4],
+                        [2.2, 0.2, 1.5], [0.1, -2.1, 1.1], [0.2, -2.2, 1.2]])
+        surface = build_sparse_height_grid(xyz, resolution_m=2.0, support_radius_m=3.0)
+        self.assertIsNotNone(surface)
+        z = sample_surface_height(surface, np.array([0.0]), np.array([0.2]))
+        self.assertAlmostEqual(float(z[0]), 1.25, places=2)
+        self.assertEqual(float(sample_surface_height(None, np.array([0.0]), np.array([0.0]))[0]), 0.0)
+        self.assertEqual(float(sample_surface_height(surface, np.array([100.0]), np.array([100.0]))[0]), 0.0)
+
+    def test_ray_intersects_sparse_surface_height(self):
+        xyz = np.array([[-1.0, -1.0, 1.0], [-0.8, -1.0, 1.0], [1.0, 1.0, 1.0], [1.2, 1.0, 1.0],
+                        [-1.0, 1.0, 1.0], [-0.8, 1.0, 1.0], [1.0, -1.0, 1.0], [1.2, -1.0, 1.0]])
+        surface = build_sparse_height_grid(xyz, resolution_m=1.0, support_radius_m=3.0)
+        t_hit = intersect_rays_with_surface(np.array([0.0, 0.0, 10.0]), np.array([[0.0, 0.0, -1.0]]), surface)
+        self.assertAlmostEqual(float(t_hit[0]), 9.0, places=4)
+
     def test_decoded_cache_lookup_uses_full_source_path(self):
         from pathlib import Path
         cache = {
