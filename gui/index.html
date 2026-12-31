@@ -56,14 +56,14 @@
           <button type="button" id="browse-folder-btn" class="btn btn-ghost btn-small">Browse Folders</button>
         </div>
         <label class="dropzone" id="dropzone">
-          <span>Drop a folder or DJI R-JPEG / JPEG images here</span>
-          <small>Folder paths are preserved. Large uploads are streamed one file at a time.</small>
+          <span>Drop DJI / FLIR radiometric JPEG and TIFF images or folders here</span>
+          <small>JPG/JPEG/TIF/TIFF accepted. Folder paths are preserved; files stream individually with retry.</small>
         </label>
-        <input id="file-input" type="file" multiple accept=".jpg,.jpeg" class="sr-only">
-        <input id="folder-input" type="file" webkitdirectory directory multiple accept=".jpg,.jpeg" class="sr-only">
+        <input id="file-input" type="file" multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
+        <input id="folder-input" type="file" webkitdirectory directory multiple accept=".jpg,.jpeg,.tif,.tiff" class="sr-only">
         <div class="upload-progress" id="upload-progress" hidden>
           <div class="progress-head"><label id="upload-progress-label">Preparing upload</label><span id="upload-progress-count" class="mono">0 / 0</span></div>
-          <progress id="upload-progress-bar" max="100" value="0"></progress>
+          <progress id="upload-progress-bar" value="0"></progress>
           <p id="upload-status" class="status-text" role="status" aria-live="polite"></p>
         </div>
         <p id="inputs-summary" class="status-text">0 frames in files/inputs/</p>
@@ -78,16 +78,9 @@
         <label class="field-label" for="dataset-select">Dataset</label>
         <select id="dataset-select" class="input"></select>
         <label class="field-label" for="limit-select" style="margin-block-start:0.45rem;">Frame Limit</label>
-        <select id="limit-select" class="input">
-          <option value="300" selected>First 300 frames (Fast test)</option>
-          <option value="0">All frames (Full flight)</option>
-        </select>
+        <input id="limit-select" class="input" type="number" step="1" value="300" placeholder="0 = all frames">
         <label class="field-label" for="gsd-select" style="margin-block-start:0.45rem;">Output GSD</label>
-        <select id="gsd-select" class="input">
-          <option value="0.10" selected>0.10 m/px (Fast overview)</option>
-          <option value="0.05">0.05 m/px (High detail)</option>
-          <option value="0.03">0.03 m/px (Native M3T)</option>
-        </select>
+        <input id="gsd-select" class="input" type="number" step="any" value="0.10" placeholder="Output pixel size in metres">
         <div class="btn-stack">
           <button type="button" id="run-sift-btn" class="btn btn-primary">
             Build Orthomosaic
@@ -105,7 +98,7 @@
             <label for="job-progress" id="job-stage">Idle</label>
             <span id="job-pct" class="mono">0%</span>
           </div>
-          <progress id="job-progress" max="100" value="0"></progress>
+          <progress id="job-progress" value="0"></progress>
           <p id="job-status" class="status-text" role="status" aria-live="polite">Ready.</p>
         </div>
       </section>
@@ -239,23 +232,38 @@
 
     <div class="settings-pane" id="stab-pipeline">
       <div class="settings-grid">
-        <label>Emissivity (0.10–1.00)<input id="set-emissivity" class="input" type="number" step="0.01" min="0.1" max="1"></label>
-        <label>Reflected Temp (°C)<input id="set-reflected" class="input" type="number" step="0.5" min="-40" max="500"></label>
-        <label>Humidity (%)<input id="set-humidity" class="input" type="number" step="1" min="20" max="100"></label>
-        <label>Distance (1–25 m)<input id="set-distance" class="input" type="number" step="0.5" min="1" max="25"></label>
-        <label>Nominal fx (px)<input id="set-fx" class="input" type="number" step="0.01" min="100" max="5000"></label>
-        <label>Radial k1<input id="set-k1" class="input" type="number" step="0.01" min="-1" max="1"></label>
-        <label>GPS Match Gate (m)<input id="set-gps-gate" class="input" type="number" step="0.1" min="0.3" max="20"></label>
-        <label>Workers<input id="set-workers" class="input" type="number" step="1" min="1" max="32"></label>
-        <label>Seam Blend Collar (px)<input id="set-seam-px" class="input" type="number" step="1" min="0" max="32"></label>
-        <label>Default GSD (m/px)<input id="set-gsd" class="input" type="number" step="0.01" min="0.02" max="1"></label>
+        <label>Emissivity<input id="set-emissivity" class="input" type="number" step="0.01"></label>
+        <label>Reflected Temp (°C)<input id="set-reflected" class="input" type="number" step="0.5"></label>
+        <label>Humidity (%)<input id="set-humidity" class="input" type="number" step="1"></label>
+        <label>Object Distance (m)<input id="set-distance" class="input" type="number" step="0.5"></label>
+        <label>Manual Focal Length fx (px)<input id="set-fx" class="input" type="number" step="0.01"></label>
+        <label>Radial k1<input id="set-k1" class="input" type="number" step="0.01"></label>
+        <label>GPS Match Gate (m)<input id="set-gps-gate" class="input" type="number" step="0.1"></label>
+        <label>Workers<input id="set-workers" class="input" type="number" step="1"></label>
+        <label>Seam Blend Collar (px)<input id="set-seam-px" class="input" type="number" step="1"></label>
+        <label>Default GSD (m/px)<input id="set-gsd" class="input" type="number" step="0.01"></label>
+        <label>Camera Model Override<input id="set-camera-model" class="input" type="text" list="known-camera-models" placeholder="auto (or type a model)"></label>
+        <datalist id="known-camera-models">
+          <option value="auto"><option value="M3T"><option value="M3T ADVANCED"><option value="M30T"><option value="H20T"><option value="H20N"><option value="H30T"><option value="M4T"><option value="M4TD"><option value="M2EA">
+        </datalist>
+        <label>Focal Length Source<select id="set-fx-source" class="input"><option value="auto">Auto: published thermal DFOV, then manual fallback</option><option value="spec">Camera specification estimate</option><option value="manual">Manual focal pixels</option></select></label>
+        <p class="dialog-note">Approved camera profiles currently warm-start distortion (k1) and pose corrections; focal length uses a published thermal field-of-view value where available, otherwise the editable manual value.</p>
+        <label>Sensor Vendor<select id="set-sensor-vendor" class="input"><option value="auto">Auto-detect</option><option value="dji">DJI</option><option value="flir">FLIR</option><option value="tiff">TIFF measurement raster</option></select></label>
+        <label>TIFF Temperature Units<select id="set-tiff-unit" class="input"><option value="auto">Auto from TIFF tags</option><option value="celsius">Celsius</option><option value="kelvin">Kelvin</option><option value="raw">Raw counts with calibration</option></select></label>
+        <label>TIFF Scale<input id="set-tiff-scale" class="input" type="number" step="any"></label>
+        <label>TIFF Offset<input id="set-tiff-offset" class="input" type="number" step="any"></label>
+        <p class="dialog-note">TIFF ingestion expects a single radiometric measurement band. Use Auto/Celsius/Kelvin for tagged temperatures, or Raw with an explicitly calibrated scale and offset.</p>
+        <label>Fallback Flight Altitude AGL (m)<input id="set-altitude-fallback" class="input" type="number" step="0.1"></label>
+        <label>Fallback Gimbal Yaw (°)<input id="set-fallback-yaw" class="input" type="number" step="0.1"></label>
+        <label>Fallback Gimbal Pitch (°)<input id="set-fallback-pitch" class="input" type="number" step="0.1"></label>
+        <label>Fallback Gimbal Roll (°)<input id="set-fallback-roll" class="input" type="number" step="0.1"></label>
       </div>
       <div id="dev-controls-section" hidden style="margin-block-start:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border, #2a3142);">
         <p class="dialog-note" style="margin-bottom:0.5rem;"><strong>Developer Mode Controls</strong> — full pipeline &amp; solver access</p>
         <div class="settings-grid">
-          <label>Cross-Strip Gate (m)<input id="set-cross-gate" class="input" type="number" step="0.1" min="0.5" max="10"></label>
-          <label>Max Features / Frame<input id="set-max-features" class="input" type="number" step="50" min="150" max="2000"></label>
-          <label>Ties / Pair<input id="set-ties-per-pair" class="input" type="number" step="1" min="3" max="32"></label>
+          <label>Cross-Strip Gate (m)<input id="set-cross-gate" class="input" type="number" step="0.1"></label>
+          <label>Max Features / Frame<input id="set-max-features" class="input" type="number" step="50"></label>
+          <label>Ties / Pair<input id="set-ties-per-pair" class="input" type="number" step="1"></label>
           <label>Matcher
             <select id="set-matcher" class="input">
               <option value="sift">Wallis-SIFT (fast default)</option>
@@ -269,29 +277,8 @@
               <option value="flat">Flat-ground fallback</option>
             </select>
           </label>
-          <label>Surface Grid (m)<input id="set-surface-resolution" class="input" type="number" min="0.5" max="20" step="0.5"></label>
-          <label>Surface Support Radius (m)<input id="set-surface-support" class="input" type="number" min="0.5" max="20" step="0.5"></label>
-          <label>Camera Model Override
-          <select id="set-camera-model" class="input">
-            <option value="auto">Auto-detect from XMP (recommended)</option>
-            <option value="M3T">DJI Mavic 3T</option>
-            <option value="M3T ADVANCED">DJI Mavic 3T Advanced</option>
-            <option value="M30T">DJI Matrice 30T</option>
-            <option value="H20T">DJI Zenmuse H20T</option>
-            <option value="H20N">DJI Zenmuse H20N</option>
-            <option value="H30T">DJI Zenmuse H30T</option>
-            <option value="M4T">DJI Matrice 4T</option>
-            <option value="M4TD">DJI Matrice 4TD</option>
-            <option value="M2EA">DJI Mavic 2 Enterprise Advanced</option>
-          </select>
-        </label>
-        <label>Focal Length Source
-          <select id="set-fx-source" class="input">
-            <option value="auto">Auto: learned, then camera specification, then manual</option>
-            <option value="spec">Camera specification estimate</option>
-            <option value="manual">Manual focal pixels</option>
-          </select>
-        </label>
+          <label>Surface Grid (m)<input id="set-surface-resolution" class="input" type="number" step="0.5"></label>
+          <label>Surface Support Radius (m)<input id="set-surface-support" class="input" type="number" step="0.5"></label>
         </div>
         <label class="check-row" style="margin-block-start:0.45rem;">
           <input id="set-debug-layers" type="checkbox">
@@ -306,8 +293,13 @@
           <span>Enable closed-loop Auto-Tune recommendations after each run</span>
         </label>
       </div>
-      <label class="field-label" style="margin-block-start:0.65rem;">DJI Thermal SDK (<code>dji_irp.exe</code>) Path</label>
-      <input id="set-dji-sdk" class="input mono" type="text" placeholder="Auto-detect from DJI_IRP_EXE or PATH">
+      <label class="field-label" style="margin-block-start:0.65rem;">DJI Thermal SDK Executable (<code>dji_irp.exe</code>)</label>
+      <div class="token-row"><input id="set-dji-sdk" class="input mono" type="text" placeholder="Automatically installed under files/runtime/dji_thermal_sdk"><button type="button" id="browse-sdk-btn" class="btn btn-ghost btn-small">Browse</button><button type="button" id="install-sdk-btn" class="btn btn-ghost btn-small">Install / Repair</button></div>
+      <p id="sdk-status" class="status-text">The launcher checks for and installs the Windows DJI Thermal SDK automatically.</p>
+      <label class="check-row" style="margin-block-start:0.35rem;">
+        <input id="set-dji-sdk-auto-install" type="checkbox" checked>
+        <span>Automatically download and install the DJI Thermal SDK on launch when it is missing (Windows)</span>
+      </label>
       <label class="check-row" style="margin-block-start:0.55rem;">
         <input id="set-correct-offsets" type="checkbox">
         <span>Apply optional zero-mean per-frame thermal offset correction (keeps uncorrected COG too)</span>
@@ -318,17 +310,17 @@
       <p class="dialog-note">All working folders used by Helio Map. Paths may be relative to the project root or absolute.</p>
       <div class="folder-list">
         <label class="field-label">Input Frames Folder</label>
-        <div class="token-row"><input id="set-dir-input" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-open-dir="input_dir">Open</button></div>
+        <div class="token-row"><input id="set-dir-input" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="input_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="input_dir">Open</button></div>
         <label class="field-label">Outputs Folder</label>
-        <div class="token-row"><input id="set-dir-output" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-open-dir="output_dir">Open</button></div>
+        <div class="token-row"><input id="set-dir-output" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="output_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="output_dir">Open</button></div>
         <label class="field-label">Decoded Thermal Cache Folder</label>
-        <div class="token-row"><input id="set-dir-cache" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-open-dir="cache_dir">Open</button></div>
+        <div class="token-row"><input id="set-dir-cache" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="cache_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="cache_dir">Open</button></div>
         <label class="field-label">Calibration Profiles Folder</label>
-        <div class="token-row"><input id="set-dir-profiles" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-open-dir="profiles_dir">Open</button></div>
+        <div class="token-row"><input id="set-dir-profiles" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="profiles_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="profiles_dir">Open</button></div>
         <label class="field-label">ONNX Models Folder</label>
-        <div class="token-row"><input id="set-dir-models" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-open-dir="models_dir">Open</button></div>
+        <div class="token-row"><input id="set-dir-models" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="models_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="models_dir">Open</button></div>
         <label class="field-label">Sensor Parity Samples Folder</label>
-        <div class="token-row"><input id="set-dir-parity" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-open-dir="parity_samples_dir">Open</button></div>
+        <div class="token-row"><input id="set-dir-parity" class="input mono" type="text"><button type="button" class="btn btn-ghost btn-small" data-browse-dir="parity_samples_dir">Browse</button><button type="button" class="btn btn-ghost btn-small" data-open-dir="parity_samples_dir">Open</button></div>
       </div>
     </div>
 

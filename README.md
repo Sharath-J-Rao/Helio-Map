@@ -2,9 +2,11 @@
 
 ![Helio Map M17 thermal orthomosaic preview](docs/preview_m17.png)
 
-**Helio Map** turns drone thermal images (DJI R-JPEG via DJI Thermal SDK) into:
+**Helio Map** turns supported radiometric drone imagery (DJI R-JPEG, FLIR radiometric JPEG and calibrated single-band TIFF) into:
 1. A temperature GeoTIFF (**`orthomosaic_measured_cog.tif`**, `Float32 °C`, `NEAREST` sampling, `NoData = -9999.0`).
 2. A viewable orthomosaic (**`orthomosaic_visual_blend_cog.tif`**, display-only narrow seam-collar blend).
+
+> **Production roadmap:** See [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md) for the dataset-independent plan, configuration model, performance and accuracy gates, multi-sensor validation matrix, and production release criteria. M17 is one benchmark only; it does not define global application defaults.
 
 ## Quick Start (3 steps)
 
@@ -17,6 +19,14 @@
    ```powershell
    python sidecars\heliomap_pipeline.py --input-dir <folder_of_T_JPGs> --run-id demo_flight --gsd 0.10
    ```
+
+## Input formats and configuration
+
+- DJI radiometric JPEG uses the DJI Thermal SDK.
+- FLIR radiometric JPEG uses the Flyr decoder and embedded thermogram metadata.
+- Radiometric TIFF currently requires a single measurement band with valid units/calibration metadata or an explicitly supplied calibrated scale and offset.
+- The GUI separates Upload and Runs, supports multi-file and folder selection, and exposes camera, TIFF, pose, focal-length, GSD and surface settings.
+- Defaults are generic starting points. Camera, project and run settings are separate; detected metadata and approved profiles take precedence where applicable. Do not use M17 values as global defaults.
 
 ## How the pipeline works
 

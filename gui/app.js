@@ -514,27 +514,31 @@ function uploadOneFile(file, relativePath, uploadId, onProgress) {
 
 async function detectUploadedCamera(datasetId) {
   const summary = document.getElementById("camera-detection-summary");
-  summary.textContent = "Inspecting thermal XMP metadata...";
+  summary.textContent = "Inspecting sensor, temperature and flight-position metadata...";
   try {
     const result = await postJson("/api/cameras/detect", { dataset_id: datasetId });
     const models = Object.entries(result.model_counts || {})
       .map(([model, count]) => `${model}: ${count}`).join(", ");
     const resolutions = Object.entries(result.dimensions || {})
       .map(([size, count]) => `${size}: ${count}`).join(", ");
+    const vendors = Object.entries(result.sensor_vendor_counts || {})
+      .map(([vendor, count]) => `${vendor}: ${count}`).join(", ");
     summary.textContent = [
-      result.mixed_camera_models ? "MIXED CAMERA MODELS - split this flight by camera before processing." : `Detected camera: ${result.recommendation}`,
-      `Sampled ${result.sampled_files} JPEG(s). Models: ${models || "not present in XMP"}.`,
+      result.mixed_camera_models ? "MIXED SENSOR / CAMERA / RESOLUTION - split the flight before processing." : `Detected: ${vendors || "sensor not identified"} · ${result.recommendation}`,
+      `Sampled ${result.sampled_files} file(s); successfully inspected ${result.inspected_files || 0}. Models: ${models || "not identified"}.`,
       `Thermal dimensions: ${resolutions || "not identified"}.`,
-      `GPS tags: ${result.gps_tagged_files || 0}; gimbal attitude tags: ${result.attitude_tagged_files || 0}.`,
-      result.unknown_model_count ? `${result.unknown_model_count} sampled frame(s) have unknown model metadata; use the camera override only when you know the sensor.` : "",
-      "Position and attitude are read per frame during calibration; camera intrinsics remain a documented/learned estimate unless independently calibrated.",
+      `GPS tags: ${result.gps_tagged_files || 0}; yaw/pitch tags: ${result.attitude_tagged_files || 0}; relative AGL tags: ${result.agl_tagged_files || 0}.`,
+      result.unknown_model_count ? `${result.unknown_model_count} sampled image(s) have unknown camera model metadata; provide a model/optics override when needed.` : "",
+      result.metadata_errors?.length ? `Metadata issues: ${result.metadata_errors.slice(0, 3).map((item) => item.file + ": " + item.reason).join(" | ")}` : "",
+      "GPS coordinates from metadata or TIFF georeferencing are used per frame. Missing AGL/pitch/roll/yaw values must be supplied through editable fallback fields; absolute GPS altitude is not treated as AGL.",
+      "Temperature data is preserved as float32 °C; camera intrinsics use approved calibration, documented specs, or the editable manual focal value.",
     ].filter(Boolean).join("\n");
-    if (result.recommendation && result.recommendation !== "UNKNOWN" && !result.mixed_camera_models) {
+    if (result.recommendation && !result.recommendation.startsWith("Mixed") && !result.mixed_camera_models) {
       const cameraSelect = document.getElementById("set-camera-model");
-      if (cameraSelect && cameraSelect.value === "auto") cameraSelect.dataset.detectedModel = result.recommendation;
+      if (cameraSelect && cameraSelect.value.trim().toLowerCase() === "auto") cameraSelect.value = result.recommendation;
     }
   } catch (error) {
-    summary.textContent = `Camera detection could not be completed: ${error.message}. The processing pipeline will still validate metadata during ingestion.`;
+    summary.textContent = `Camera detection could not be completed: ${error.message}. The processing pipeline will validate the full metadata before running.`;
   }
 }
 
@@ -547,10 +551,10 @@ function fileRelativePath(file) {
 async function uploadFiles(fileList) {
   const chosen = Array.from(fileList || []);
   if (!chosen.length) return;
-  const allowed = chosen.filter((file) => /\.jpe?g$/i.test(file.name));
+  const allowed = chosen.filter((file) => /\.(?:jpe?g|tiff?)$/i.test(file.name));
   const ignored = chosen.length - allowed.length;
   if (!allowed.length) {
-    uploadStatus.textContent = "No supported images selected. Choose DJI R-JPEG/JPEG thermal files.";
+    uploadStatus.textContent = "No supported images selected. Choose DJI/FLIR radiometric JPG/JPEG or TIFF files.";
     uploadProgress.hidden = false;
     return;
   }
@@ -636,7 +640,12 @@ async function uploadFiles(fileList) {
     const finished = await postJson("/api/upload/finish", { upload_id: uploadId });
     await fetchState();
     if (finished.count > 0) {
-      await detectUploadedCamera(`upload_${finished.folder_name}`);
+      const uploadedDatasetId = `upload_${finished.folder_name}`;
+      if (Array.from(datasetSelect.options).some((option) => option.value === uploadedDatasetId)) {
+        datasetSelect.value = uploadedDatasetId;
+        render();
+      }
+      await detectUploadedCamera(uploadedDatasetId);
     }
     uploadProgressBar.value = 100;
     uploadProgressLabel.textContent = failures.length ? "Upload completed with errors" : "Upload complete";
@@ -699,6 +708,7 @@ async function loadSettingsAndApis() {
     document.getElementById("set-seam-px").value = s.seam_blend_px;
     document.getElementById("set-gsd").value = s.gsd_default;
     document.getElementById("set-dji-sdk").value = s.dji_irp_exe || "";
+    document.getElementById("set-dji-sdk-auto-install").checked = s.dji_sdk_auto_install !== false;
     document.getElementById("set-correct-offsets").checked = !!s.correct_offsets;
     document.getElementById("set-dev-mode").checked = !!s.developer_mode;
     document.getElementById("dev-controls-section").hidden = !s.developer_mode;
@@ -708,6 +718,14 @@ async function loadSettingsAndApis() {
     document.getElementById("set-matcher").value = s.matcher || "sift";
     document.getElementById("set-camera-model").value = s.camera_model || "auto";
     document.getElementById("set-fx-source").value = s.fx_source || "auto";
+    document.getElementById("set-sensor-vendor").value = s.sensor_vendor || "auto";
+    document.getElementById("set-tiff-unit").value = s.tiff_unit || "auto";
+    document.getElementById("set-tiff-scale").value = s.tiff_scale ?? 1.0;
+    document.getElementById("set-tiff-offset").value = s.tiff_offset ?? 0.0;
+    document.getElementById("set-altitude-fallback").value = s.altitude_agl_fallback_m ?? 0.0;
+    document.getElementById("set-fallback-yaw").value = s.fallback_gimbal_yaw_deg ?? 0.0;
+    document.getElementById("set-fallback-pitch").value = s.fallback_gimbal_pitch_deg ?? -90.0;
+    document.getElementById("set-fallback-roll").value = s.fallback_gimbal_roll_deg ?? 0.0;
     document.getElementById("set-surface-model").value = s.surface_model || "sparse-3d";
     document.getElementById("set-surface-resolution").value = s.surface_resolution_m ?? 2.0;
     document.getElementById("set-surface-support").value = s.surface_support_radius_m ?? 4.0;
@@ -723,6 +741,8 @@ async function loadSettingsAndApis() {
     document.getElementById("set-origins").value = s.allowed_origins || "";
     document.getElementById("set-webhook").value = s.webhook_url || "";
     document.getElementById("set-token").value = session_token || API_TOKEN;
+    const sdkStatus = document.getElementById("sdk-status");
+    sdkStatus.textContent = c.dji_sdk_ready ? `DJI Thermal SDK ready: ${c.dji_sdk_path}` : "DJI Thermal SDK not detected. Use Install / Repair or set the executable path.";
 
     const pills = document.getElementById("cap-pills");
     pills.innerHTML = "";
@@ -769,7 +789,7 @@ document.getElementById("set-dev-mode").addEventListener("change", (e) => {
 for (const btn of document.querySelectorAll("[data-open-dir]")) {
   btn.addEventListener("click", async () => {
     const key = btn.dataset.openDir;
-    const res = await fetch("/api/v1/tools/open-folder", {
+    const res = await fetch(withToken("/api/v1/tools/open-folder"), {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ key }),
@@ -778,6 +798,59 @@ for (const btn of document.querySelectorAll("[data-open-dir]")) {
     settingsMsg.textContent = res.ok ? `Opened: ${data.opened}` : `Open failed: ${data.error || res.status}`;
   });
 }
+
+for (const btn of document.querySelectorAll("[data-browse-dir]")) {
+  btn.addEventListener("click", async () => {
+    const key = btn.dataset.browseDir;
+    const res = await fetch(withToken("/api/v1/tools/browse-folder"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify({ key }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.path) {
+      const fieldId = { input_dir: "set-dir-input", output_dir: "set-dir-output",
+        cache_dir: "set-dir-cache", profiles_dir: "set-dir-profiles",
+        models_dir: "set-dir-models", parity_samples_dir: "set-dir-parity" }[key];
+      if (fieldId) document.getElementById(fieldId).value = data.path;
+      settingsMsg.textContent = `Selected: ${data.path}`;
+    } else if (!res.ok) settingsMsg.textContent = `Browse failed: ${data.error || res.status}`;
+  });
+}
+
+document.getElementById("browse-sdk-btn").addEventListener("click", async () => {
+  const res = await fetch(withToken("/api/v1/tools/browse-file"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ key: "dji_irp_exe" }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.ok && data.path) document.getElementById("set-dji-sdk").value = data.path;
+  else if (!res.ok) settingsMsg.textContent = `SDK browse failed: ${data.error || res.status}`;
+});
+
+document.getElementById("install-sdk-btn").addEventListener("click", async () => {
+  const status = document.getElementById("sdk-status");
+  const button = document.getElementById("install-sdk-btn");
+  button.disabled = true;
+  status.textContent = "Checking DJI's official download centre and installing the SDK...";
+  try {
+    const res = await fetch(withToken("/api/v1/sdk/install"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify({ force: false }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || res.status);
+    if (data.path) document.getElementById("set-dji-sdk").value = data.path;
+    status.textContent = data.message || "DJI Thermal SDK is ready.";
+    await loadSettingsAndApis();
+  } catch (error) {
+    status.textContent = `SDK setup failed: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 async function loadCalibration(applySuggested = false) {
   const runId = runSelect.value || "";
@@ -830,7 +903,7 @@ document.getElementById("cal-approve-btn").addEventListener("click", async () =>
   const res = await fetch("/api/v1/calibration/approve", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify({ run_id: runId, camera_model: document.getElementById("set-camera-model").value.trim() || "M3T" }),
+    body: JSON.stringify({ run_id: runId, camera_model: document.getElementById("set-camera-model").value.trim() || "auto" }),
   });
   const data = await res.json().catch(() => ({}));
   out.textContent = JSON.stringify(data, null, 2);
@@ -849,14 +922,23 @@ document.getElementById("save-settings-btn").addEventListener("click", async () 
     seam_blend_px: parseInt(document.getElementById("set-seam-px").value, 10),
     gsd_default: parseFloat(document.getElementById("set-gsd").value),
     dji_irp_exe: document.getElementById("set-dji-sdk").value.trim(),
+    dji_sdk_auto_install: document.getElementById("set-dji-sdk-auto-install").checked,
     correct_offsets: document.getElementById("set-correct-offsets").checked,
     developer_mode: document.getElementById("set-dev-mode").checked,
     cross_strip_gate_m: parseFloat(document.getElementById("set-cross-gate").value),
     max_features: parseInt(document.getElementById("set-max-features").value, 10),
     ties_per_pair: parseInt(document.getElementById("set-ties-per-pair").value, 10),
     matcher: document.getElementById("set-matcher").value,
-    camera_model: document.getElementById("set-camera-model").value || "auto",
+    camera_model: document.getElementById("set-camera-model").value.trim() || "auto",
     fx_source: document.getElementById("set-fx-source").value || "auto",
+    sensor_vendor: document.getElementById("set-sensor-vendor").value || "auto",
+    tiff_unit: document.getElementById("set-tiff-unit").value || "auto",
+    tiff_scale: parseFloat(document.getElementById("set-tiff-scale").value),
+    tiff_offset: parseFloat(document.getElementById("set-tiff-offset").value),
+    altitude_agl_fallback_m: parseFloat(document.getElementById("set-altitude-fallback").value),
+    fallback_gimbal_yaw_deg: parseFloat(document.getElementById("set-fallback-yaw").value),
+    fallback_gimbal_pitch_deg: parseFloat(document.getElementById("set-fallback-pitch").value),
+    fallback_gimbal_roll_deg: parseFloat(document.getElementById("set-fallback-roll").value),
     surface_model: document.getElementById("set-surface-model").value || "sparse-3d",
     surface_resolution_m: parseFloat(document.getElementById("set-surface-resolution").value),
     surface_support_radius_m: parseFloat(document.getElementById("set-surface-support").value),

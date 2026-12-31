@@ -7,6 +7,7 @@ and full wiring to the unified v17.3 pipeline (`sidecars/heliomap_pipeline.py`).
 
 import datetime
 import json
+import math
 import mimetypes
 import os
 import re
@@ -48,6 +49,15 @@ DEFAULT_SETTINGS = {
     "seam_blend_px": 5,
     "gsd_default": 0.10,
     "dji_irp_exe": "",
+    "dji_sdk_auto_install": True,
+    "sensor_vendor": "auto",
+    "tiff_unit": "auto",
+    "tiff_scale": 1.0,
+    "tiff_offset": 0.0,
+    "altitude_agl_fallback_m": 0.0,
+    "fallback_gimbal_yaw_deg": 0.0,
+    "fallback_gimbal_pitch_deg": -90.0,
+    "fallback_gimbal_roll_deg": 0.0,
     "input_dir": "files/inputs",
     "output_dir": "files/outputs",
     "cache_dir": "files/cache/decoded_hashed",
@@ -89,6 +99,9 @@ API_CATALOG = [
     ("POST", "/api/v1/calibration/approve", "Approve a run to update its learned camera profile via EMA"),
     ("POST", "/api/v1/calibration/suggest", "Run closed-loop adaptive tuner on a run (optionally auto-apply)"),
     ("POST", "/api/v1/tools/open-folder", "Open a configured folder in the OS file explorer"),
+    ("POST", "/api/v1/tools/browse-folder", "Choose a configured folder with a native OS dialog"),
+    ("POST", "/api/v1/tools/browse-file", "Choose a DJI SDK executable with a native OS dialog"),
+    ("POST", "/api/v1/sdk/install", "Install or repair the DJI Thermal SDK under files/runtime"),
     ("GET", "/api/v1/apis", "Self-describing catalog of all exposed Helio Map APIs"),
     ("POST", "/api/v1/tools/parity", "Run DJI/FLIR sensor parity harness on files/parity_samples/"),
     ("POST", "/api/v1/tools/benchmark", "Run Rust 512x512 tiled renderer determinism & throughput bench"),
@@ -119,47 +132,86 @@ def _save_settings(incoming: dict) -> dict:
     for k in DEFAULT_SETTINGS:
         if k in incoming:
             s[k] = incoming[k]
-    s["emissivity"] = max(0.10, min(1.00, float(s["emissivity"])))
-    s["reflected_temp_c"] = max(-40.0, min(500.0, float(s["reflected_temp_c"])))
-    s["humidity_pct"] = max(20.0, min(100.0, float(s["humidity_pct"])))
-    s["distance_m"] = max(1.0, min(25.0, float(s["distance_m"])))
+
+    def finite_number(key: str) -> float:
+        value = float(s[key])
+        if not math.isfinite(value):
+            raise ValueError(f"{key} must be a finite number")
+        return value
+
+    # Defaults are starting points, not locked values. Validate domains and
+    # preserve accepted operator values rather than silently clipping them.
+    s["emissivity"] = finite_number("emissivity")
+    if not 0.0 < s["emissivity"] <= 1.0:
+        raise ValueError("emissivity must be greater than 0 and at most 1")
+    s["reflected_temp_c"] = finite_number("reflected_temp_c")
+    s["humidity_pct"] = finite_number("humidity_pct")
+    if not 0.0 <= s["humidity_pct"] <= 100.0:
+        raise ValueError("humidity_pct must be between 0 and 100")
+    s["distance_m"] = finite_number("distance_m")
+    if s["distance_m"] <= 0:
+        raise ValueError("distance_m must be positive")
     s["correct_offsets"] = bool(s["correct_offsets"])
-    s["fx_nominal"] = max(100.0, min(5000.0, float(s["fx_nominal"])))
-    s["k1"] = max(-1.0, min(1.0, float(s["k1"])))
-    s["gps_gate_m"] = max(0.3, min(20.0, float(s["gps_gate_m"])))
-    s["workers"] = max(1, min(32, int(s["workers"])))
-    s["seam_blend_px"] = max(0, min(32, int(s["seam_blend_px"])))
-    s["gsd_default"] = max(0.02, min(1.0, float(s["gsd_default"])))
+    s["fx_nominal"] = finite_number("fx_nominal")
+    if s["fx_nominal"] <= 0:
+        raise ValueError("fx_nominal must be positive")
+    s["k1"] = finite_number("k1")
+    s["gps_gate_m"] = finite_number("gps_gate_m")
+    if s["gps_gate_m"] <= 0:
+        raise ValueError("gps_gate_m must be positive")
+    s["workers"] = int(s["workers"])
+    if s["workers"] < 1:
+        raise ValueError("workers must be at least 1")
+    s["seam_blend_px"] = int(s["seam_blend_px"])
+    if s["seam_blend_px"] < 0:
+        raise ValueError("seam_blend_px cannot be negative")
+    s["gsd_default"] = finite_number("gsd_default")
+    if s["gsd_default"] <= 0:
+        raise ValueError("gsd_default must be positive")
     s["dji_irp_exe"] = str(s["dji_irp_exe"]).strip()
+    s["dji_sdk_auto_install"] = bool(s.get("dji_sdk_auto_install", True))
     for fk in ("input_dir", "output_dir", "cache_dir", "profiles_dir", "models_dir", "parity_samples_dir"):
         s[fk] = str(s.get(fk, DEFAULT_SETTINGS[fk])).strip() or DEFAULT_SETTINGS[fk]
     s["developer_mode"] = bool(s.get("developer_mode", False))
-    s["cross_strip_gate_m"] = max(0.5, min(10.0, float(s.get("cross_strip_gate_m", 2.2))))
-    s["max_features"] = max(150, min(2000, int(s.get("max_features", 450))))
-    s["ties_per_pair"] = max(3, min(32, int(s.get("ties_per_pair", 8))))
+    for key in ("cross_strip_gate_m", "surface_resolution_m", "surface_support_radius_m",
+                "surface_min_ray_angle_deg", "surface_max_ray_gap_m"):
+        s[key] = finite_number(key)
+        if s[key] <= 0:
+            raise ValueError(f"{key} must be positive")
+    s["max_features"] = int(s["max_features"])
+    s["ties_per_pair"] = int(s["ties_per_pair"])
+    s["surface_max_ties"] = int(s["surface_max_ties"])
+    if min(s["max_features"], s["ties_per_pair"], s["surface_max_ties"]) <= 0:
+        raise ValueError("Feature, tie, and surface caps must be positive integers")
     s["matcher"] = str(s.get("matcher", "sift")).strip().lower()
     if s["matcher"] not in ("sift", "hybrid", "eloftr"):
-        s["matcher"] = "sift"
+        raise ValueError("matcher must be sift, hybrid, or eloftr")
     s["geometry_backend"] = str(s.get("geometry_backend", "internal")).strip().lower()
     if s["geometry_backend"] not in ("internal", "colmap"):
-        s["geometry_backend"] = "internal"
+        raise ValueError("geometry_backend must be internal or colmap")
     s["camera_model"] = str(s.get("camera_model", "auto")).strip() or "auto"
-    if s["camera_model"].lower() != "auto":
-        s["camera_model"] = re.sub(r"[^A-Za-z0-9 _.-]", "", s["camera_model"]).strip().upper()
+    s["camera_model"] = re.sub(r"[^A-Za-z0-9 _.-]", "", s["camera_model"]).strip() or "auto"
+    s["sensor_vendor"] = str(s.get("sensor_vendor", "auto")).strip().lower()
+    if s["sensor_vendor"] not in ("auto", "dji", "flir", "tiff"):
+        raise ValueError("sensor_vendor must be auto, dji, flir, or tiff")
+    s["tiff_unit"] = str(s.get("tiff_unit", "auto")).strip().lower()
+    if s["tiff_unit"] not in ("auto", "celsius", "kelvin", "raw"):
+        raise ValueError("tiff_unit must be auto, celsius, kelvin, or raw")
+    s["tiff_scale"] = finite_number("tiff_scale")
+    s["tiff_offset"] = finite_number("tiff_offset")
+    s["altitude_agl_fallback_m"] = finite_number("altitude_agl_fallback_m")
+    if s["altitude_agl_fallback_m"] < 0:
+        raise ValueError("altitude_agl_fallback_m cannot be negative")
+    for key in ("fallback_gimbal_yaw_deg", "fallback_gimbal_pitch_deg", "fallback_gimbal_roll_deg"):
+        s[key] = finite_number(key)
     s["fx_source"] = str(s.get("fx_source", "auto")).strip().lower()
     if s["fx_source"] not in ("auto", "spec", "manual"):
-        s["fx_source"] = "auto"
+        raise ValueError("fx_source must be auto, spec, or manual")
     s["surface_model"] = str(s.get("surface_model", "sparse-3d")).strip().lower()
     if s["surface_model"] not in ("sparse-3d", "flat"):
-        s["surface_model"] = "sparse-3d"
-    s["surface_resolution_m"] = max(0.5, min(20.0, float(s.get("surface_resolution_m", 2.0))))
-    s["surface_support_radius_m"] = max(0.5, min(20.0, float(s.get("surface_support_radius_m", 4.0))))
-    s["surface_min_ray_angle_deg"] = max(0.5, min(30.0, float(s.get("surface_min_ray_angle_deg", 2.0))))
-    s["surface_max_ray_gap_m"] = max(0.01, min(5.0, float(s.get("surface_max_ray_gap_m", 0.75))))
-    s["surface_max_ties"] = max(100, min(50000, int(s.get("surface_max_ties", 12000))))
-    s["debug_layers"] = bool(s.get("debug_layers", False))
-    s["use_calibration_memory"] = bool(s.get("use_calibration_memory", True))
-    s["auto_tune_enabled"] = bool(s.get("auto_tune_enabled", True))
+        raise ValueError("surface_model must be sparse-3d or flat")
+    for key in ("debug_layers", "use_calibration_memory", "auto_tune_enabled"):
+        s[key] = bool(s.get(key, DEFAULT_SETTINGS[key]))
     s["allowed_origins"] = str(s["allowed_origins"]).strip()
     s["webhook_url"] = str(s["webhook_url"]).strip()
     s["default_run_mode"] = str(s["default_run_mode"]).strip().lower()
@@ -261,7 +313,7 @@ def _count_jpegs(folder: Path) -> int:
         return 0
     return sum(
         1 for p in folder.rglob("*")
-        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
     )
 
 
@@ -288,7 +340,7 @@ def _discover_datasets() -> list[dict]:
                 })
         direct_n = sum(
             1 for p in INPUTS_DIR.iterdir()
-            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")
+            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
         )
         if direct_n > 0:
             items.append({
@@ -518,6 +570,14 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
             "--workers", str(s["workers"]),
             "--matcher", str(s["matcher"]),
             "--camera-model", str(s.get("camera_model", "auto")),
+            "--sensor-vendor", str(s.get("sensor_vendor", "auto")),
+            "--tiff-unit", str(s.get("tiff_unit", "auto")),
+            "--tiff-scale", str(s.get("tiff_scale", 1.0)),
+            "--tiff-offset", str(s.get("tiff_offset", 0.0)),
+            "--altitude-agl-fallback-m", str(s.get("altitude_agl_fallback_m", 0.0)),
+            "--fallback-gimbal-yaw-deg", str(s.get("fallback_gimbal_yaw_deg", 0.0)),
+            "--fallback-gimbal-pitch-deg", str(s.get("fallback_gimbal_pitch_deg", -90.0)),
+            "--fallback-gimbal-roll-deg", str(s.get("fallback_gimbal_roll_deg", 0.0)),
             "--fx-source", str(s.get("fx_source", "auto")),
             "--surface-model", str(s.get("surface_model", "sparse-3d")),
             "--surface-resolution-m", str(s.get("surface_resolution_m", 2.0)),
@@ -832,11 +892,19 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b"{}")
             run_id = str(body.get("run_id", "")).strip()
             s = _load_settings()
-            cam = str(body.get("camera_model") or s.get("camera_model", "M3T")).strip()
             mp = (OUTPUTS_DIR / run_id / "run_manifest.json").resolve()
             if OUTPUTS_DIR.resolve() not in mp.parents or not mp.exists():
                 return self._send_json({"ok": False, "error": f"Manifest not found for run '{run_id}'"}, 404)
             man = json.loads(mp.read_text(encoding="utf-8"))
+            requested_camera = str(body.get("camera_model") or s.get("camera_model") or "auto").strip()
+            cam = requested_camera
+            if not cam or cam.lower() == "auto" or cam.upper() in ("UNKNOWN", "FLIR UNKNOWN"):
+                cam = str(man.get("camera_model_selected") or "").strip()
+            if not cam or cam.lower() == "auto" or cam.upper() in ("UNKNOWN", "FLIR UNKNOWN"):
+                return self._send_json({
+                    "ok": False,
+                    "error": "This run has no identified camera model. Select the actual camera model in Settings before approving a learned profile; Helio Map will not assume M3T.",
+                }, 400)
             pdir = Path(s["profiles_dir"]) if Path(s["profiles_dir"]).is_absolute() else (ROOT / s["profiles_dir"])
             ok, msg, prof = calibration_memory.update_profile_from_manifest(
                 cam, man, approved=True, k1=man.get("k1", s.get("k1")), profiles_dir=pdir
@@ -859,6 +927,76 @@ class Handler(BaseHTTPRequestHandler):
             if apply_now and res["suggested_settings"]:
                 res["applied_settings"] = _save_settings(res["suggested_settings"])
             return self._send_json({"ok": True, **res})
+
+        if parsed.path in ("/api/v1/tools/browse-folder", "/api/v1/tools/browse-file"):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            key = str(body.get("key", "")).strip()
+            settings = _load_settings()
+            if parsed.path.endswith("browse-folder"):
+                allowed = ("input_dir", "output_dir", "cache_dir", "profiles_dir", "models_dir", "parity_samples_dir")
+                if key not in allowed:
+                    return self._send_json({"ok": False, "error": f"Unknown folder key: {key}"}, 400)
+            elif key != "dji_irp_exe":
+                return self._send_json({"ok": False, "error": f"Unknown file key: {key}"}, 400)
+            try:
+                import tkinter as tk
+                from tkinter import filedialog
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+                try:
+                    if parsed.path.endswith("browse-folder"):
+                        current = Path(settings[key])
+                        initial = current if current.is_absolute() else ROOT / current
+                        selected = filedialog.askdirectory(
+                            title=f"Select {key.replace('_', ' ')}",
+                            initialdir=str(initial if initial.exists() else ROOT),
+                            mustexist=False,
+                        )
+                    else:
+                        selected = filedialog.askopenfilename(
+                            title="Select DJI Thermal SDK executable",
+                            initialdir=str(Path(settings.get("dji_irp_exe") or ROOT).parent),
+                            filetypes=[("DJI Thermal SDK", "dji_irp.exe"), ("Executable", "*.exe")],
+                        )
+                finally:
+                    root.destroy()
+                if not selected:
+                    return self._send_json({"ok": True, "cancelled": True})
+                target = str(Path(selected).expanduser().resolve())
+                if key == "dji_irp_exe":
+                    settings["dji_irp_exe"] = target
+                    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+                    os.environ["DJI_IRP_EXE"] = target
+                else:
+                    settings[key] = target
+                    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+                return self._send_json({"ok": True, "path": target})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": f"Native browse dialog failed: {type(exc).__name__}: {exc}"}, 500)
+
+        if parsed.path == "/api/v1/sdk/install":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            settings = _load_settings()
+            try:
+                sys.path.insert(0, str(ROOT / "scripts"))
+                from dji_sdk_manager import ensure_dji_sdk
+                sdk_exe, message = ensure_dji_sdk(
+                    ROOT,
+                    override=str(settings.get("dji_irp_exe") or ""),
+                    force=bool(body.get("force", False)),
+                )
+                if sdk_exe is None:
+                    return self._send_json({"ok": False, "message": message}, 501)
+                settings["dji_irp_exe"] = str(sdk_exe)
+                settings["dji_sdk_auto_install"] = True
+                SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+                os.environ["DJI_IRP_EXE"] = str(sdk_exe)
+                return self._send_json({"ok": True, "path": str(sdk_exe), "message": message})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
 
         if parsed.path == "/api/v1/tools/open-folder":
             length = int(self.headers.get("Content-Length", "0"))
@@ -935,7 +1073,12 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length) or b"{}")
             kind = body.get("kind", "test")
-            gsd = max(0.02, min(1.0, float(body.get("gsd", 0.10))))
+            try:
+                gsd = float(body.get("gsd", 0.10))
+            except (TypeError, ValueError):
+                return self._send_json({"error": "Output GSD must be a positive numeric value."}, 400)
+            if not math.isfinite(gsd) or gsd <= 0:
+                return self._send_json({"error": "Output GSD must be a finite positive numeric value."}, 400)
             dataset_id = str(body.get("dataset", "m17"))
             limit = int(body.get("limit", 300))
             with STATE_LOCK:
@@ -978,8 +1121,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": "Invalid relative file path"}, 400)
             if any(":" in part or part.startswith(".") for part in rel.parts):
                 return self._send_json({"error": "Invalid path component"}, 400)
-            if rel.suffix.lower() not in (".jpg", ".jpeg"):
-                return self._send_json({"error": f"Only DJI R-JPEG/JPEG thermal frames are currently supported by the production decoder; unsupported extension: {rel.suffix}"}, 415)
+            if rel.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff"):
+                return self._send_json({"error": f"Unsupported thermal image extension: {rel.suffix}"}, 415)
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 return self._send_json({"error": "Empty upload file"}, 400)
@@ -987,8 +1130,11 @@ class Handler(BaseHTTPRequestHandler):
             if length > available_bytes:
                 return self._send_json({"error": f"Not enough free disk space for this file ({length:,} bytes requested; {available_bytes:,} bytes available)"}, 413)
             flight_dir = (INPUTS_DIR / upload_id).resolve()
+            if (INPUTS_DIR.resolve() not in flight_dir.parents or not flight_dir.is_dir()
+                    or not (flight_dir / ".upload_session.json").is_file()):
+                return self._send_json({"error": "Upload session is missing, expired, or already finished"}, 404)
             target = (flight_dir.joinpath(*rel.parts)).resolve()
-            if INPUTS_DIR.resolve() not in flight_dir.parents or flight_dir not in target.parents:
+            if flight_dir not in target.parents:
                 return self._send_json({"error": "Upload path escapes the selected flight folder"}, 400)
             target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_name(target.name + ".uploading")
@@ -1021,13 +1167,12 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"flight_\d{8}_\d{6}_[a-f0-9]{12}", upload_id):
                 return self._send_json({"error": "Invalid upload session ID"}, 400)
             flight_dir = (INPUTS_DIR / upload_id).resolve()
-            if INPUTS_DIR.resolve() not in flight_dir.parents or not flight_dir.is_dir():
-                return self._send_json({"error": "Upload folder not found"}, 404)
-            valid_files = [p for p in flight_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")]
-            total_bytes = sum(p.stat().st_size for p in valid_files)
             session_meta = flight_dir / ".upload_session.json"
-            if session_meta.exists():
-                os.replace(session_meta, flight_dir / ".upload_meta.json")
+            if INPUTS_DIR.resolve() not in flight_dir.parents or not flight_dir.is_dir() or not session_meta.is_file():
+                return self._send_json({"error": "Upload session not found or already finished"}, 404)
+            valid_files = [p for p in flight_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")]
+            total_bytes = sum(p.stat().st_size for p in valid_files)
+            os.replace(session_meta, flight_dir / ".upload_meta.json")
             return self._send_json({"upload_id": upload_id, "folder_name": upload_id,
                                     "count": len(valid_files), "bytes": total_bytes})
 
@@ -1042,37 +1187,72 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": f"Dataset not found: {dataset_id}"}, 404)
             try:
                 sys.path.insert(0, str(ROOT / "sidecars"))
-                from camera_profiles import inspect_image_metadata, normalize_model
+                from radiometric_decoder import inspect_file_metadata
+                settings = _load_settings()
                 folder = Path(dataset["path"])
-                all_image_paths = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"))
-                stride = max(1, (len(all_image_paths) + 127) // 128)
-                image_paths = all_image_paths[::stride][:128]
-                if all_image_paths and image_paths[-1] != all_image_paths[-1] and len(image_paths) < 128:
-                    image_paths.append(all_image_paths[-1])
-                inspected = [inspect_image_metadata(p) for p in image_paths]
-                model_counts = {}
-                dimensions = {}
-                gps_count = attitude_count = 0
+                all_paths = sorted(
+                    p for p in folder.rglob("*")
+                    if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
+                )
+                # Spread samples across the flight rather than inspecting only the first run of frames.
+                sample_count = min(32, len(all_paths))
+                indices = sorted({round(i * (len(all_paths) - 1) / max(1, sample_count - 1)) for i in range(sample_count)})
+                image_paths = [all_paths[i] for i in indices]
+                inspected, errors = [], []
+                for image_path in image_paths:
+                    try:
+                        inspected.append(inspect_file_metadata(
+                            image_path,
+                            sensor_vendor=settings.get("sensor_vendor", "auto"),
+                            altitude_agl_fallback_m=float(settings.get("altitude_agl_fallback_m", 0.0)),
+                            fallback_yaw_deg=float(settings.get("fallback_gimbal_yaw_deg", 0.0)),
+                            fallback_pitch_deg=float(settings.get("fallback_gimbal_pitch_deg", -90.0)),
+                            fallback_roll_deg=float(settings.get("fallback_gimbal_roll_deg", 0.0)),
+                            require_agl=False,
+                        ))
+                    except Exception as exc:
+                        errors.append({"file": image_path.name, "reason": f"{type(exc).__name__}: {exc}"})
+                model_counts, dimensions, vendor_counts = {}, {}, {}
+                gps_count = attitude_count = agl_count = 0
                 representative = []
                 for item in inspected:
-                    model = normalize_model(item.get("model"))
+                    raw_model = str(item.get("ModelRaw") or item.get("Model") or "UNKNOWN")
+                    model = raw_model.strip() or "UNKNOWN"
+                    vendor = str(item.get("SensorVendor") or "UNKNOWN").upper()
                     model_counts[model] = model_counts.get(model, 0) + 1
-                    if item.get("width") and item.get("height"):
-                        key = f"{item['width']}x{item['height']}"
-                        dimensions[key] = dimensions.get(key, 0) + 1
-                    gps_count += int(item.get("latitude") is not None and item.get("longitude") is not None)
-                    attitude_count += int(item.get("gimbal_yaw_deg") is not None and item.get("gimbal_pitch_deg") is not None)
+                    vendor_counts[vendor] = vendor_counts.get(vendor, 0) + 1
+                    if item.get("ImageWidth") and item.get("ImageHeight"):
+                        size = f"{item['ImageWidth']}x{item['ImageHeight']}"
+                        dimensions[size] = dimensions.get(size, 0) + 1
+                    pose_meta = item.get("PoseMetadata") or {}
+                    gps_count += int(bool(pose_meta.get("gps_tags")))
+                    attitude_count += int(bool(pose_meta.get("yaw_tag") and pose_meta.get("pitch_tag")))
+                    agl_count += int(bool(pose_meta.get("relative_altitude_tag")))
                     if len(representative) < 5:
-                        representative.append({k: item.get(k) for k in ("file", "model", "width", "height", "latitude", "longitude", "relative_altitude_m", "gimbal_yaw_deg", "gimbal_pitch_deg", "gimbal_roll_deg")})
-                known_models = {k: v for k, v in model_counts.items() if k != "UNKNOWN"}
+                        representative.append({
+                            "file": item.get("FileName"), "model": raw_model, "vendor": vendor,
+                            "width": item.get("ImageWidth"), "height": item.get("ImageHeight"),
+                            "latitude": item.get("GPSLatitude"), "longitude": item.get("GPSLongitude"),
+                            "relative_altitude_m": item.get("RelativeAltitude"),
+                            "gimbal_yaw_deg": item.get("GimbalYawDegree"),
+                            "gimbal_pitch_deg": item.get("GimbalPitchDegree"),
+                            "gimbal_roll_deg": item.get("GimbalRollDegree"),
+                        })
+                known_models = {key: value for key, value in model_counts.items() if key.upper() not in ("UNKNOWN", "FLIR UNKNOWN")}
                 return self._send_json({
                     "dataset_id": dataset_id, "folder": dataset["path"],
-                    "sampled_files": len(inspected), "model_counts": model_counts,
-                    "dimensions": dimensions, "unknown_model_count": model_counts.get("UNKNOWN", 0),
-                    "mixed_camera_models": len(known_models) > 1,
+                    "sampled_files": len(image_paths), "inspected_files": len(inspected),
+                    "model_counts": model_counts, "sensor_vendor_counts": vendor_counts,
+                    "dimensions": dimensions, "unknown_model_count": sum(value for key, value in model_counts.items() if key.upper() in ("UNKNOWN", "FLIR UNKNOWN")) + max(0, len(image_paths) - len(inspected)),
+                    "mixed_camera_models": len(known_models) > 1 or len(vendor_counts) > 1 or len(dimensions) > 1,
                     "gps_tagged_files": gps_count, "attitude_tagged_files": attitude_count,
+                    "agl_tagged_files": agl_count, "metadata_errors": errors[:8],
                     "representative_frames": representative,
-                    "recommendation": next(iter(known_models)) if len(known_models) == 1 else ("Choose a camera override; dataset contains multiple/unknown models." if known_models or model_counts else "No thermal JPEG XMP metadata found.")
+                    "recommendation": next(iter(known_models)) if len(known_models) == 1 else (
+                        "Mixed sensor/model/resolution metadata: split this flight before processing."
+                        if len(known_models) > 1 or len(vendor_counts) > 1 or len(dimensions) > 1
+                        else ("Unknown camera model; set model and optics manually." if inspected else "No supported thermal camera metadata was identified.")
+                    ),
                 })
             except Exception as exc:
                 return self._send_json({"error": f"Camera metadata inspection failed: {type(exc).__name__}: {exc}"}, 500)
