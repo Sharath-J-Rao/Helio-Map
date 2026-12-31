@@ -46,6 +46,13 @@ from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
 from scipy.spatial import cKDTree
 
+try:
+    from .geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
+                             sample_surface_height, triangulate_tie_points)
+except ImportError:  # direct Windows script execution
+    from geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
+                            sample_surface_height, triangulate_tie_points)
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
 COG_VALIDATOR = SCRIPT_DIR / "cog_validator" / "package_and_validate_cog.py"
@@ -514,6 +521,13 @@ def main() -> None:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing run folder")
     parser.add_argument("--gsd", type=float, default=0.10)
+    parser.add_argument("--surface-model", choices=("sparse-3d", "flat"), default="sparse-3d",
+                        help="Triangulate a bounded sparse height field from accepted ties, or use flat ground.")
+    parser.add_argument("--surface-resolution-m", type=float, default=2.0)
+    parser.add_argument("--surface-support-radius-m", type=float, default=4.0)
+    parser.add_argument("--surface-min-ray-angle-deg", type=float, default=2.0)
+    parser.add_argument("--surface-max-ray-gap-m", type=float, default=0.75)
+    parser.add_argument("--surface-max-ties", type=int, default=12000)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--fx", type=float, default=758.33)
@@ -532,6 +546,8 @@ def main() -> None:
     parser.add_argument("--debug-layers", action="store_true", help="Also emit continuous/mask/coverage/source_index layers")
     parser.add_argument("--cache-dir", default="", help="Optional shared decoded raw cache dir (content-hashed)")
     args = parser.parse_args()
+    if args.surface_resolution_m <= 0 or args.surface_support_radius_m <= 0 or args.surface_max_ties <= 0:
+        raise SystemExit("Surface resolution, support radius, and tie cap must be positive.")
 
     t_all = time.time()
     timings: dict[str, float] = {}
@@ -957,6 +973,35 @@ def main() -> None:
     yaws_opt = np.degrees(opt3[2 : 3 * n : 3])
     r_c2ws = [build_r_c2w(yaws_opt[i], pitch[i], roll[i]) for i in range(n)]
     gps_shift = np.hypot(centers[:, 0] - le, centers[:, 1] - ln)
+
+    # Reuse accepted ties/solved poses; no extra image decoding or feature matching.
+    t_surface = time.time()
+    sparse_surface = None
+    surface_diagnostics = {"requested": args.surface_model, "candidate_ties": int(len(tie_i)),
+                           "sampled_ties": 0, "accepted_points": 0, "observed_cells": 0, "supported_cells": 0}
+    if args.surface_model == "sparse-3d" and len(tie_i) >= 20:
+        xyz_sparse, tri_diag = triangulate_tie_points(
+            centers, r_c2ws, tie_i, tie_j, tie_pi, tie_pj,
+            min_ray_angle_deg=args.surface_min_ray_angle_deg,
+            max_ray_gap_m=args.surface_max_ray_gap_m, max_points=args.surface_max_ties,
+        )
+        surface_diagnostics.update(tri_diag)
+        sparse_surface = build_sparse_height_grid(
+            xyz_sparse, resolution_m=args.surface_resolution_m,
+            support_radius_m=args.surface_support_radius_m,
+        )
+        if sparse_surface is not None:
+            surface_diagnostics.update({"status": "active", "observed_cells": sparse_surface["observed_cells"],
+                                        "supported_cells": sparse_surface["supported_cells"]})
+            print(f"      Sparse 3D surface: {len(xyz_sparse)}/{surface_diagnostics['sampled_ties']} "
+                  f"triangulated ties, {sparse_surface['observed_cells']} observed cells "
+                  f"({time.time() - t_surface:.2f}s; no additional image matching)", flush=True)
+        else:
+            surface_diagnostics["status"] = "flat_fallback_insufficient_3d_support"
+            print("      Sparse 3D surface: insufficient support; using flat fallback.", flush=True)
+    else:
+        surface_diagnostics["status"] = "flat_fallback_disabled_or_insufficient_ties"
+    timings["surface3d_s"] = round(time.time() - t_surface, 2)
     timings["bundle_adjust_s"] = round(time.time() - t4, 2)
     if len(err1) > 0:
         print(
@@ -1013,7 +1058,7 @@ def main() -> None:
     boxes = []
     for i in range(n):
         dirs = np.column_stack([corners_norm, np.ones(4)]) @ r_c2ws[i].T
-        t = -centers[i, 2] / dirs[:, 2]
+        t = intersect_rays_with_surface(centers[i], dirs, sparse_surface)
         boxes.append(centers[i, :2] + dirs[:, :2] * t[:, None])
     min_e = min(boxes[i][:, 0].min() for i in render_indices)
     max_e = max(boxes[i][:, 0].max() for i in render_indices)
@@ -1043,7 +1088,8 @@ def main() -> None:
         wn = max_n - (gy + 0.5) * gsd
         ci = centers[i]
         rw2c = r_c2ws[i].T
-        de, dn, dz = we - float(ci[0]), wn - float(ci[1]), -float(ci[2])
+        surface_z = sample_surface_height(sparse_surface, we, wn)
+        de, dn, dz = we - float(ci[0]), wn - float(ci[1]), surface_z - float(ci[2])
         pcx = rw2c[0, 0] * de + rw2c[0, 1] * dn + rw2c[0, 2] * dz
         pcy = rw2c[1, 0] * de + rw2c[1, 1] * dn + rw2c[1, 2] * dz
         pcz = rw2c[2, 0] * de + rw2c[2, 1] * dn + rw2c[2, 2] * dz
@@ -1101,7 +1147,8 @@ def main() -> None:
             wn = max_n - (yk + 0.5) * gsd
             ci = centers[fi_int]
             rw2c = r_c2ws[fi_int].T
-            de, dn, dz = we - ci[0], wn - ci[1], -ci[2]
+            surface_z = sample_surface_height(sparse_surface, we, wn)
+            de, dn, dz = we - ci[0], wn - ci[1], surface_z - ci[2]
             pcx = rw2c[0, 0] * de + rw2c[0, 1] * dn + rw2c[0, 2] * dz
             pcy = rw2c[1, 0] * de + rw2c[1, 1] * dn + rw2c[1, 2] * dz
             pcz = rw2c[2, 0] * de + rw2c[2, 1] * dn + rw2c[2, 2] * dz
@@ -1236,7 +1283,8 @@ def main() -> None:
             "tie_temp_diff_post_offset_p90_c": tie_temp_post_p90,
         },
         "epsg": epsg,
-        "vertical_datum": "RelativeAltitudeAGL (flat plane)",
+        "vertical_datum": "RelativeAltitudeAGL with sparse reconstructed surface" if sparse_surface is not None else "RelativeAltitudeAGL (flat-plane fallback)",
+        "surface_3d": surface_diagnostics,
         "frames_ingested": n,
         "frames_quarantined": len(quar_entries),
         "connected_components": num_comps,
@@ -1255,7 +1303,7 @@ def main() -> None:
             "continuous_filled_pixels": filled_px,
             "reproj_consistency_checked_px": indep_checked,
             "reproj_consistency_max_err_c": round(indep_max_err, 6),
-            "note": "Reprojection consistency uses the same poses; does NOT measure alignment or temperature accuracy.",
+            "note": "Reprojection consistency uses the same poses and surface; does NOT independently measure absolute alignment or temperature accuracy.",
         },
         "timings_s": timings,
     }
