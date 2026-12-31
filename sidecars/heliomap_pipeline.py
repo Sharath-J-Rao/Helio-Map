@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -666,7 +667,9 @@ def main() -> None:
 
     def _extract_one(idx_r):
         idx_, r_ = idx_r
-        raw = np.fromfile(decoded_frame_path(r_, raw_paths), dtype=np.float32).reshape((fh, fw))
+        raw_path = decoded_frame_path(r_, raw_paths)
+        raw = (np.memmap(raw_path, dtype=np.float32, mode="r", shape=(fh, fw))
+               if n > 450 else np.fromfile(raw_path, dtype=np.float32).reshape((fh, fw)))
         p2, p98 = np.percentile(raw, [2, 98])
         lin_f32 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
         u8 = apply_wallis_filter(lin_f32, win=31, target_mean=127.0, target_std=50.0, c=0.85, b=0.75)
@@ -684,6 +687,20 @@ def main() -> None:
     descs = [None] * n
     raw_cache_mem: list[np.ndarray | None] = [None] * n if n <= 450 else []
     wallis_cache_mem: list[np.ndarray | None] = [None] * n if n <= 450 else []
+
+    @lru_cache(maxsize=128)
+    def _raw_memmap_for_frame(frame_index: int) -> np.ndarray:
+        """Keep at most 128 file-backed thermal rasters open during large runs."""
+        raw_path = decoded_frame_path(rows[int(frame_index)], raw_paths)
+        expected_bytes = fw * fh * np.dtype(np.float32).itemsize
+        if raw_path.stat().st_size != expected_bytes:
+            raise ValueError(f"Decoded frame has unexpected size: {raw_path}")
+        return np.memmap(raw_path, dtype=np.float32, mode="r", shape=(fh, fw))
+
+    def get_raw_frame(frame_index: int) -> np.ndarray:
+        if raw_cache_mem:
+            return raw_cache_mem[int(frame_index)]
+        return _raw_memmap_for_frame(int(frame_index))
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         for idx_, raw_opt, u8_opt, pts, kn, des in pool.map(_extract_one, enumerate(rows)):
             kps_px[idx_] = pts
@@ -753,8 +770,7 @@ def main() -> None:
         if periodic_risk or mad > 0.30 or math.hypot(de_m, dn_m) > args.gps_gate_m:
             return None
         # Compute inter-frame temperature differences at matched tie points (Section 2)
-        ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[i], raw_paths), dtype=np.float32).reshape((fh, fw))
-        rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[j], raw_paths), dtype=np.float32).reshape((fh, fw))
+        ri, rj = get_raw_frame(i), get_raw_frame(j)
         ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tdiffs = np.abs(ti_vals - tj_vals)
@@ -798,11 +814,11 @@ def main() -> None:
                 ui_e = wallis_cache_mem[i] if wallis_cache_mem else None
                 uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
                 if ui_e is None:
-                    r_tmp = np.fromfile(decoded_frame_path(rows[i], raw_paths), dtype=np.float32).reshape((fh, fw))
+                    r_tmp = get_raw_frame(i)
                     p2, p98 = np.percentile(r_tmp, [2, 98])
                     ui_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 if uj_e is None:
-                    r_tmp = np.fromfile(decoded_frame_path(rows[j], raw_paths), dtype=np.float32).reshape((fh, fw))
+                    r_tmp = get_raw_frame(j)
                     p2, p98 = np.percentile(r_tmp, [2, 98])
                     uj_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 mk0, mk1 = match_pair_eloftr(sess, ui_e, uj_e, max_matches=128)
@@ -830,8 +846,7 @@ def main() -> None:
                 mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
                 if detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n) or mad > 0.30:
                     continue
-                ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[i], raw_paths), dtype=np.float32).reshape((fh, fw))
-                rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[j], raw_paths), dtype=np.float32).reshape((fh, fw))
+                ri, rj = get_raw_frame(i), get_raw_frame(j)
                 ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
@@ -1075,7 +1090,7 @@ def main() -> None:
 
     for i in render_indices:
         r = rows[i]
-        raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(r, raw_paths), dtype=np.float32).reshape((fh, fw))
+        raw = get_raw_frame(i)
         b = boxes[i]
         x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
         x1_ = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
@@ -1158,7 +1173,7 @@ def main() -> None:
             iv = np.floor(cy + yu * f * fx).astype(np.int32)
             ok_b = (iu >= 0) & (iv >= 0) & (iu < fw) & (iv < fh)
             if ok_b.any():
-                raw = raw_cache_mem[fi_int] if raw_cache_mem else np.fromfile(raw_paths[rows[fi_int]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+                raw = get_raw_frame(fi_int)
                 errs = np.abs(meas[yk[ok_b], xk[ok_b]] - raw[iv[ok_b], iu[ok_b]])
                 indep_max_err = max(indep_max_err, float(errs.max()))
                 indep_checked += int(ok_b.sum())
@@ -1193,7 +1208,8 @@ def main() -> None:
             wn = (max_n - (gy + 0.5) * gsd).astype(np.float32)
             ci = centers[i]
             rw2c = r_c2ws[i].T
-            de, dn, dz = we - float(ci[0]), wn - float(ci[1]), -float(ci[2])
+            surface_z = sample_surface_height(sparse_surface, we, wn)
+            de, dn, dz = we - float(ci[0]), wn - float(ci[1]), surface_z - float(ci[2])
             pcx = rw2c[0, 0] * de + rw2c[0, 1] * dn + rw2c[0, 2] * dz
             pcy = rw2c[1, 0] * de + rw2c[1, 1] * dn + rw2c[1, 2] * dz
             pcz = rw2c[2, 0] * de + rw2c[2, 1] * dn + rw2c[2, 2] * dz
