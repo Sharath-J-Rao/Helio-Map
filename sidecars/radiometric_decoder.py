@@ -369,6 +369,19 @@ def decode_tiff(path: str | Path, *, unit: str = "auto", scale: float = 1.0,
                 "Select/export the radiometric measurement band as a single-band TIFF."
             )
         raw = ds.read(1, masked=False).astype(np.float32)
+        # Respect both the GDAL mask and the declared TIFF nodata value. A finite
+        # nodata sentinel (for example 65535) is not a temperature measurement.
+        valid_mask = ds.read_masks(1) > 0
+        nodata_value = ds.nodata
+        if nodata_value is not None:
+            try:
+                nodata_number = float(nodata_value)
+                if math.isnan(nodata_number):
+                    valid_mask &= ~np.isnan(raw)
+                else:
+                    valid_mask &= raw != np.float32(nodata_number)
+            except (TypeError, ValueError, OverflowError):
+                pass
         tags = _collect_tiff_tags(ds)
         band_unit = (ds.units[0] or "") if ds.units else ""
         if band_unit:
@@ -377,9 +390,11 @@ def decode_tiff(path: str | Path, *, unit: str = "auto", scale: float = 1.0,
         file_offset = float(ds.offsets[0]) if ds.offsets else 0.0
     if raw.ndim != 2 or raw.size == 0:
         raise ValueError(f"{path.name}: TIFF measurement band is empty or not 2-D.")
-    valid = np.isfinite(raw)
+    valid = np.isfinite(raw) & valid_mask
     if not valid.any():
-        raise ValueError(f"{path.name}: TIFF measurement band has no finite pixels.")
+        raise ValueError(f"{path.name}: TIFF measurement band has no valid pixels after nodata masking.")
+    raw = raw.copy()
+    raw[~valid] = np.nan
     selected = _tiff_unit(tags, unit)
     # File scale/offset metadata takes precedence in automatic mode; explicit
     # GUI values override it in non-auto unit modes.
@@ -442,12 +457,16 @@ def decode_flir_jpeg(path: str | Path, *, emissivity: float = 0.95,
 def write_float32_cache(array: np.ndarray, target: str | Path) -> tuple[Path, int, int]:
     array = np.asarray(array, dtype="<f4")
     if array.ndim != 2 or not np.isfinite(array).any():
-        raise ValueError("Decoded temperature cache must be a finite 2-D float32 array.")
+        raise ValueError("Decoded temperature cache must contain at least one finite pixel in a 2-D float32 array.")
+    # The cache uses the pipeline's explicit nodata sentinel. Convert NaN and
+    # both infinities identically; numpy.nan_to_num otherwise turns infinities
+    # into huge finite values that would look like valid temperatures.
+    safe_array = np.where(np.isfinite(array), array, np.float32(-9999.0)).astype("<f4", copy=False)
     path = Path(target)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_suffix(path.suffix + ".tmp")
     with temp_path.open("wb") as stream:
-        stream.write(np.nan_to_num(array, nan=np.float32(-9999.0)).tobytes(order="C"))
+        stream.write(safe_array.tobytes(order="C"))
         stream.flush()
     temp_path.replace(path)
     return path, array.shape[1], array.shape[0]
