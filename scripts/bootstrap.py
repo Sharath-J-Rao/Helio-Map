@@ -43,6 +43,7 @@ REQUIRED_PACKAGES = [
     ("pyproj", "pyproj"),
     ("rasterio", "rasterio"),
     ("rio_cogeo", "rio-cogeo"),
+    ("flyr", "flyr"),
 ]
 
 
