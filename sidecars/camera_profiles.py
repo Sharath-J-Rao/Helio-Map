@@ -111,7 +111,7 @@ def inspect_image_metadata(path: Path) -> dict:
         "gimbal_yaw_deg": number("GimbalYawDegree"),
         "gimbal_pitch_deg": number("GimbalPitchDegree"),
         "gimbal_roll_deg": number("GimbalRollDegree"),
-        "captured_at": _tag(xmp, "CreateDate", "DateTimeOriginal", "AbsoluteAltitude"),
+        "captured_at": _tag(xmp, "CreateDate", "DateTimeOriginal"),
         "profile": profile,
     }
 
