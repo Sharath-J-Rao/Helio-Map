@@ -261,7 +261,7 @@ def _count_jpegs(folder: Path) -> int:
         return 0
     return sum(
         1 for p in folder.rglob("*")
-        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")
     )
 
 
@@ -272,16 +272,23 @@ def _discover_datasets() -> list[dict]:
         for sub in sorted((p for p in INPUTS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
             n = _count_jpegs(sub)
             if n > 0:
+                upload_label = sub.name
+                metadata_file = sub / ".upload_session.json"
+                if metadata_file.exists():
+                    try:
+                        upload_label = str(json.loads(metadata_file.read_text(encoding="utf-8")).get("requested_folder_name") or upload_label)
+                    except Exception:
+                        pass
                 items.append({
                     "id": f"upload_{sub.name}",
-                    "label": f"Upload: {sub.name} ({n} frames)",
+                    "label": f"Upload: {upload_label} ({n} frames)",
                     "path": str(sub),
                     "count": n,
                     "cache_dir": "",
                 })
         direct_n = sum(
             1 for p in INPUTS_DIR.iterdir()
-            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
+            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")
         )
         if direct_n > 0:
             items.append({
@@ -947,7 +954,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(length) or b"{}")
             except json.JSONDecodeError:
                 return self._send_json({"error": "Invalid JSON in upload-session request"}, 400)
-            requested_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(body.get("folder_name") or "flight")).strip("_")[:40] or "flight"
+            requested_name = str(body.get("folder_name") or "flight").strip()[:120] or "flight"
             upload_id = f"flight_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
             flight_dir = (INPUTS_DIR / upload_id).resolve()
             if INPUTS_DIR.resolve() not in flight_dir.parents:
@@ -1014,7 +1021,7 @@ class Handler(BaseHTTPRequestHandler):
             flight_dir = (INPUTS_DIR / upload_id).resolve()
             if INPUTS_DIR.resolve() not in flight_dir.parents or not flight_dir.is_dir():
                 return self._send_json({"error": "Upload folder not found"}, 404)
-            valid_files = [p for p in flight_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")]
+            valid_files = [p for p in flight_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")]
             total_bytes = sum(p.stat().st_size for p in valid_files)
             (flight_dir / ".upload_session.json").unlink(missing_ok=True)
             return self._send_json({"upload_id": upload_id, "folder_name": upload_id,
@@ -1033,7 +1040,11 @@ class Handler(BaseHTTPRequestHandler):
                 sys.path.insert(0, str(ROOT / "sidecars"))
                 from camera_profiles import inspect_image_metadata, normalize_model
                 folder = Path(dataset["path"])
-                image_paths = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"))[:128]
+                all_image_paths = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"))
+                stride = max(1, (len(all_image_paths) + 127) // 128)
+                image_paths = all_image_paths[::stride][:128]
+                if all_image_paths and image_paths[-1] != all_image_paths[-1] and len(image_paths) < 128:
+                    image_paths.append(all_image_paths[-1])
                 inspected = [inspect_image_metadata(p) for p in image_paths]
                 model_counts = {}
                 dimensions = {}
