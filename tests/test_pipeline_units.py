@@ -11,6 +11,8 @@ sys.path.insert(0, str(ROOT / "sidecars"))
 
 from heliomap_pipeline import (
     apply_wallis_filter,
+    decoded_frame_path,
+    save_preview,
     build_pitch_roll_matrix,
     build_r_c2w,
     detect_periodic_shift_risk,
@@ -22,6 +24,30 @@ from calibration_memory import evaluate_quality_gates, load_profile, suggest_nex
 
 
 class TestPipelineHelpers(unittest.TestCase):
+    def test_decoded_cache_lookup_uses_full_source_path(self):
+        from pathlib import Path
+        cache = {
+            "D:/flight_a/DJI_0001_T.JPG": Path("a.raw"),
+            "D:/flight_b/DJI_0001_T.JPG": Path("b.raw"),
+        }
+        a = {"FileName": "DJI_0001_T.JPG", "SourceFile": "D:/flight_a/DJI_0001_T.JPG"}
+        b = {"FileName": "DJI_0001_T.JPG", "SourceFile": "D:/flight_b/DJI_0001_T.JPG"}
+        self.assertEqual(decoded_frame_path(a, cache), Path("a.raw"))
+        self.assertEqual(decoded_frame_path(b, cache), Path("b.raw"))
+        with self.assertRaisesRegex(KeyError, "full source paths"):
+            decoded_frame_path({"FileName": "DJI_0001_T.JPG", "SourceFile": "DJI_0001_T.JPG"}, cache)
+
+    def test_preview_canvas_is_independent_of_title(self):
+        import tempfile
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            arr = np.arange(120 * 80, dtype=np.float32).reshape((120, 80))
+            p1, p2 = Path(td) / "measured.png", Path(td) / "blend.png"
+            save_preview(arr, p1, "Measured temperature, NEAREST, EPSG:32613")
+            save_preview(arr, p2, "Viewable orthomosaic, seam blend")
+            with Image.open(p1) as im1, Image.open(p2) as im2:
+                self.assertEqual(im1.size, im2.size)
+
     def test_wallis_output_shape_and_dtype(self):
         img = np.linspace(20.0, 45.0, 64 * 48, dtype=np.float32).reshape((48, 64))
         out = apply_wallis_filter(img)
