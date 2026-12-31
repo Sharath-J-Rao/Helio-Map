@@ -1026,6 +1026,7 @@ def main() -> None:
     for frame_idx, row in enumerate(rows):
         report_frame_records.append({
             "frame_index": frame_idx, "file_name": row["FileName"],
+            "decoded_content_sha256_prefix": Path(raw_paths[row["SourceFile"]]).name.split("_", 1)[0],
             "latitude": row.get("GPSLatitude"), "longitude": row.get("GPSLongitude"),
             "relative_altitude_m": row.get("RelativeAltitude"),
             "gps_easting_m": float(orig_e + le[frame_idx]),
@@ -1378,6 +1379,16 @@ def main() -> None:
         "sensor_models": sorted({str(row.get("Model", "unknown")) for row in rows}),
         "image_width": int(fw), "image_height": int(fh),
         "camera_intrinsics": {"fx_px": float(fx), "cx_px": float(cx), "cy_px": float(cy), "k1": float(k1)},
+        "source_code_sha256": {
+            name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in {
+                "heliomap_pipeline.py": Path(__file__),
+                "geometry3d.py": Path(__file__).with_name("geometry3d.py"),
+                "diagnostics_report.py": Path(__file__).with_name("diagnostics_report.py"),
+            }.items() if path.exists()
+        },
+        "run_input_context": {"input_dir": str(input_dir), "cache_dir": str(cache_dir),
+                              "run_id_requested": args.run_id, "run_id_actual": safe_run_id},
         "processing_settings": {"workers": int(args.workers), "max_features": int(args.max_features),
                                 "ties_per_pair": int(args.ties_per_pair), "gps_gate_m": float(args.gps_gate_m),
                                 "matcher": args.matcher, "gsd_m": float(gsd),
