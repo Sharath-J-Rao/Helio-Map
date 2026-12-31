@@ -245,6 +245,14 @@ def count_connected_components(n: int, edges: list[tuple[int, int]]) -> int:
     return comps
 
 
+def detect_periodic_shift_risk(de_vals: np.ndarray, dn_vals: np.ndarray, min_jump_m: float = 0.8) -> bool:
+    """Detects bimodal / one-module periodic shift jumps within matched tie-point shifts."""
+    if len(de_vals) < 6:
+        return False
+    mags = np.hypot(de_vals - np.median(de_vals), dn_vals - np.median(dn_vals))
+    return bool(np.percentile(mags, 90) >= min_jump_m and np.median(mags) <= 0.35)
+
+
 def ang_diff_deg(a: float, b: float) -> float:
     return abs(((a - b + 180.0) % 360.0) - 180.0)
 
@@ -513,7 +521,8 @@ def main() -> None:
         wj_e, wj_n = _proj_norm_world(j, pj_in)
         de_m, dn_m = float(np.median(wi_e - wj_e)), float(np.median(wi_n - wj_n))
         mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
-        if mad > 0.30 or math.hypot(de_m, dn_m) > args.gps_gate_m:
+        periodic_risk = detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n)
+        if periodic_risk or mad > 0.30 or math.hypot(de_m, dn_m) > args.gps_gate_m:
             return None
         # Compute inter-frame temperature differences at matched tie points (Section 2)
         ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[rows[i]["FileName"]], dtype=np.float32).reshape((fh, fw))

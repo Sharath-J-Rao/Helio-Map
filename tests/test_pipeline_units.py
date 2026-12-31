@@ -9,7 +9,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "sidecars"))
 
-from heliomap_pipeline import apply_wallis_filter, build_r_c2w, settings_hash, undistort_norm
+from heliomap_pipeline import (
+    apply_wallis_filter,
+    build_r_c2w,
+    detect_periodic_shift_risk,
+    settings_hash,
+    undistort_norm,
+)
 
 
 class TestPipelineHelpers(unittest.TestCase):
@@ -37,6 +43,14 @@ class TestPipelineHelpers(unittest.TestCase):
         pts = np.array([[320.0, 256.0]], dtype=np.float64)
         out = undistort_norm(pts, 320.0, 256.0, 758.33, -0.20)
         np.testing.assert_allclose(out, [[0.0, 0.0]], atol=1e-12)
+
+    def test_detect_periodic_shift_risk(self):
+        # Consistent shift -> no risk
+        self.assertFalse(detect_periodic_shift_risk(np.zeros(10), np.full(10, 0.1)))
+        # Bimodal one-module jump -> flagged!
+        de = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 1.5])
+        dn = np.zeros(10)
+        self.assertTrue(detect_periodic_shift_risk(de, dn))
 
 
 if __name__ == "__main__":

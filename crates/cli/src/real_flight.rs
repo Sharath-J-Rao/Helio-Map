@@ -37,6 +37,7 @@ pub fn run_real_aerial_m3t(
     gsd_m: f64,
     fx_px: f64,
     k1: f64,
+    use_tiled: bool,
 ) -> Result<RunManifest> {
     let mut quarantine = QuarantineReport::default();
     let all_rows = parse_metadata_csv(csv_path)?;
@@ -140,6 +141,7 @@ pub fn run_real_aerial_m3t(
     let mut exact_peak_delta = 0.0_f32;
     let mut seen_any_peak = false;
     let mut source_peak = f32::NEG_INFINITY;
+    let mut cached_frames: Vec<(u32, usize, usize, Vec<f32>, FramePose)> = Vec::new();
 
     for (idx, (row, (pose, bb))) in nadir_rows
         .iter()
@@ -171,20 +173,72 @@ pub fn run_real_aerial_m3t(
             frame.push(v);
         }
 
-        warp_frame_nearest_nadir(
-            idx as u32,
-            &frame,
-            row.width,
-            row.height,
-            &intr,
-            k1,
-            pose,
-            bb,
-            &spec,
-            &mut out,
-            &mut best_radial,
-        );
+        if use_tiled {
+            cached_frames.push((idx as u32, row.width, row.height, frame, *pose));
+        } else {
+            warp_frame_nearest_nadir(
+                idx as u32,
+                &frame,
+                row.width,
+                row.height,
+                &intr,
+                k1,
+                pose,
+                bb,
+                &spec,
+                &mut out,
+                &mut best_radial,
+            );
+        }
         frames_ingested += 1;
+    }
+
+    if use_tiled && !cached_frames.is_empty() {
+        let refs: Vec<crate::tiled_render::SourceFrameRef<'_>> = cached_frames
+            .iter()
+            .map(
+                |(i, fw, fh, buf, pose)| crate::tiled_render::SourceFrameRef {
+                    index: *i,
+                    width: *fw,
+                    height: *fh,
+                    data: buf,
+                    intrinsics: intr,
+                    pose: *pose,
+                    k1,
+                },
+            )
+            .collect();
+        let tiles = crate::tiled_render::render_grid_tiled(
+            width,
+            height,
+            512,
+            min_e,
+            max_n,
+            gsd_m,
+            MEASURED_NODATA_F32,
+            &refs,
+            &plane,
+        );
+        for t in tiles {
+            let tw = t.rect.width();
+            for ty in 0..t.rect.height() {
+                let dst_row = (t.rect.y0 + ty) * width + t.rect.x0;
+                let src_row = ty * tw;
+                out.measured_f32[dst_row..dst_row + tw]
+                    .copy_from_slice(&t.measured[src_row..src_row + tw]);
+                out.coverage_u16[dst_row..dst_row + tw]
+                    .copy_from_slice(&t.coverage[src_row..src_row + tw]);
+                out.source_index_u32[dst_row..dst_row + tw]
+                    .copy_from_slice(&t.source_index[src_row..src_row + tw]);
+                for tx in 0..tw {
+                    if t.measured[src_row + tx] != MEASURED_NODATA_F32 {
+                        out.qc_status_u8[dst_row + tx] = QcStatus::DirectAccepted as u8;
+                        out.selection_reason_u8[dst_row + tx] =
+                            SelectionReason::BestNadirCleanView as u8;
+                    }
+                }
+            }
+        }
     }
 
     // Fill only internal gaps in continuous raster; measured raster keeps true NoData.

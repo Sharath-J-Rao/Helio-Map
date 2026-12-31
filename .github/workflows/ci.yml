@@ -32,3 +32,4 @@ jobs:
       - run: pip install numpy scipy opencv-python-headless rasterio pyproj matplotlib
       - run: python -m py_compile gui/server.py sidecars/heliomap_pipeline.py sidecars/cog_validator/package_and_validate_cog.py
       - run: python -m unittest tests/test_pipeline_units.py
+      - run: python scripts/smoke_test_pipeline.py

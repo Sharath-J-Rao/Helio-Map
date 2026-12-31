@@ -44,6 +44,10 @@ pub struct CliArgs {
     /// Radial lens distortion coefficient k1 (`x_d = x_u * (1 + k1 * r^2)`).
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     pub k1: f64,
+
+    /// Use bounded 512x512 parallel Rust tiled renderer instead of legacy single-buffer warp.
+    #[arg(long, default_value_t = false)]
+    pub tiled: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
