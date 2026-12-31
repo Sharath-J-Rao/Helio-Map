@@ -604,6 +604,12 @@ def main() -> None:
         if max(dp, dn) > 20.0:
             is_turnaround[i] = True
 
+    # 1-frame buffer around every turnaround marks end-of-strip transition frames
+    near_turn = is_turnaround.copy()
+    if n > 1:
+        near_turn[1:] |= is_turnaround[:-1]
+        near_turn[:-1] |= is_turnaround[1:]
+
     uh_e, uh_n = compute_unit_headings(le, ln, yaw, is_turnaround)
     along_track_lag_m, lag_mad_zero, lag_mad_best = estimate_along_track_lag_m(
         le, ln, alt, yaw, pitch, roll, is_turnaround, uh_e, uh_n, rows, raw_paths, fw, fh, cx, cy, fx, k1
@@ -830,8 +836,8 @@ def main() -> None:
         x0[3 * i : 3 * i + 3] = [le[i], ln[i], yaw_rad[i]]
     x0[3 * n] = 1.0
 
-    w_pos_f = np.where(is_turnaround | (deg <= 2), 2.20, 1.20)
-    w_yaw_f = np.where(is_turnaround | (deg <= 2), 5.0, 3.0)
+    w_pos_f = np.where(near_turn | (deg <= 3), 3.20, 1.20)
+    w_yaw_f = np.where(near_turn | (deg <= 3), 6.5, 3.0)
     w_scale_global = 8.0
     seq_prev = np.array([i - 1 for i in range(1, n) if not is_turnaround[i] and not is_turnaround[i - 1]], dtype=np.int32)
     seq_curr = seq_prev + 1
@@ -977,11 +983,11 @@ def main() -> None:
         np.array([[0, 0], [fw - 1, 0], [fw - 1, fh - 1], [0, fh - 1]], dtype=np.float64),
         cx, cy, fx, k1,
     )
-    has_straight = bool((~is_turnaround).any())
-    render_indices = [i for i in range(n) if not (has_straight and is_turnaround[i])]
+    has_straight = bool((~near_turn).any())
+    render_indices = [i for i in range(n) if not (has_straight and near_turn[i])]
     skipped_turnarounds = n - len(render_indices)
     if skipped_turnarounds > 0:
-        print(f"      Skipping {skipped_turnarounds} turnaround frame(s) in render for clean borders.", flush=True)
+        print(f"      Skipping {skipped_turnarounds} turnaround/transition frame(s) in render for clean borders.", flush=True)
     boxes = []
     for i in range(n):
         dirs = np.column_stack([corners_norm, np.ones(4)]) @ r_c2ws[i].T
@@ -1036,8 +1042,15 @@ def main() -> None:
             sc = cov[y0_:y1_, x0_:x1_]
             sc[pv] = np.minimum(65535, sc[pv].astype(np.int32) + 1).astype(np.uint16)
 
-        # Pure geometry-only nadir selection (NEVER depends on pixel temperature -> preserves hot spots!)
-        cost = (u - cx) ** 2 + (v - cy) ** 2
+        # Pure geometry-only nadir selection with aisle-aware edge-avoidance weighting:
+        # nudges the strip seam smoothly into low-gradient ground aisles (never depends on
+        # whether pixel temperature is hot or cold -> zero hotspot-suppression bias!)
+        gx_e = cv2.Sobel(raw, cv2.CV_32F, 1, 0, ksize=3)
+        gy_e = cv2.Sobel(raw, cv2.CV_32F, 0, 1, ksize=3)
+        edge_mag = np.hypot(gx_e, gy_e)
+        e_norm = edge_mag[iv, iu] / max(float(np.percentile(edge_mag, 90)), 1.0)
+        geom_d2 = (u - cx) ** 2 + (v - cy) ** 2
+        cost = (geom_d2 * (1.0 + 0.18 * np.clip(e_norm, 0.0, 2.0))).astype(np.float32)
         sb = best_cost[y0_:y1_, x0_:x1_]
         take = pv & (cost < sb)
         if take.any():
