@@ -107,6 +107,30 @@ def generate_quality_report(
     tie_records = tie_records or []
     findings = _recommendations(manifest)
     timings = manifest.get("timings_s") or {}
+    try:
+        from calibration_memory import evaluate_quality_gates
+        quality_gate_passed, quality_gate_details = evaluate_quality_gates(manifest)
+    except Exception as exc:
+        quality_gate_passed, quality_gate_details = None, {"evaluation_error": {"actual": f"{type(exc).__name__}: {exc}", "threshold": "evaluate existing gates", "passed": False}}
+    total_stage_time = sum(float(v) for v in timings.values() if isinstance(v, (int, float)))
+    bottlenecks = sorted(
+        [{"stage": name, "seconds": float(value), "share_pct": round(100.0 * float(value) / total_stage_time, 1) if total_stage_time > 0 else 0.0}
+         for name, value in timings.items() if isinstance(value, (int, float))],
+        key=lambda item: item["seconds"], reverse=True,
+    )
+    performance_insights = []
+    if bottlenecks:
+        dominant = bottlenecks[0]
+        performance_insights.append(f"Dominant recorded stage: {dominant['stage']} ({dominant['seconds']:.2f}s, {dominant['share_pct']:.1f}% of summed stage timings). Optimize this stage before increasing parallelism elsewhere.")
+    memmap = manifest.get("raw_memmap_cache") or {}
+    cache_hits, cache_misses = int(memmap.get("hits") or 0), int(memmap.get("misses") or 0)
+    if cache_hits + cache_misses:
+        hit_pct = 100.0 * cache_hits / (cache_hits + cache_misses)
+        performance_insights.append(f"Read-only thermal memmap cache hit rate: {hit_pct:.1f}% ({cache_hits} hits / {cache_misses} misses; capacity {memmap.get('max_open_frames', 0)} frames).")
+    if timings.get("matching_s", 0) > timings.get("render_s", 0) and timings.get("matching_s", 0) > 0:
+        performance_insights.append("Matching is slower than rendering; inspect tie-network density and keypoint CSV before raising worker count or feature count.")
+    if timings.get("render_s", 0) > timings.get("matching_s", 0) and timings.get("render_s", 0) > 0:
+        performance_insights.append("Rendering is the larger stage; compare requested GSD and raster dimensions before increasing resolution.")
     transfer = manifest.get("sample_transfer") or {}
     radiometry = manifest.get("radiometry") or {}
     geo = {}
@@ -159,6 +183,10 @@ def generate_quality_report(
         "frame_records": {"count": len(frame_records), "csv": "frame_diagnostics.csv"},
         "tie_network": {"edge_count": len(tie_records), "csv": "tie_network.csv"},
         "findings": findings,
+        "quality_gate_passed": quality_gate_passed,
+        "quality_gate_details": quality_gate_details,
+        "performance_insights": performance_insights,
+        "performance_stage_ranking": bottlenecks,
         "valid_pixel_percent": valid_pct,
         "artifacts": artifacts,
         "log_file_present": bool(log_path and Path(log_path).exists()),
@@ -226,6 +254,11 @@ def generate_quality_report(
         ("Absolute temperature validation", "Verified" if radiometry.get("temperature_accuracy_verified_vs_reference_targets") else "Not verified"),
     ]
     rows_html = "".join(f"<tr><th>{esc(k)}</th><td>{esc(str(v if v is not None else 'Not measured'))}</td></tr>" for k, v in summary_rows)
+    gate_rows = "".join(
+        f"<tr><td>{esc(k)}</td><td>{esc(str(v.get('actual')))}</td><td>{esc(str(v.get('threshold')))}</td><td>{'PASS' if v.get('passed') else ('NOT MEASURED' if v.get('actual') is None else 'REVIEW')}</td></tr>"
+        for k, v in quality_gate_details.items()
+    )
+    performance_html = "".join(f"<li>{esc(item)}</li>" for item in performance_insights) or "<li>No performance timings available.</li>"
     html_doc = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Helio Map Quality Report - {esc(str(manifest.get('run_id', run_dir.name)))}</title>
@@ -242,11 +275,12 @@ img{{max-width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px}}a{{c
 <div class="muted">Run: {esc(str(manifest.get('run_id', run_dir.name)))} · Generated {esc(environment['report_created_utc'])}</div>
 <p>Technical quality evidence and automated findings. This report does not certify absolute geospatial or radiometric accuracy.</p></header>
 <h2>Executive summary</h2><section><table>{rows_html}</table></section>
+<h2>Calibration acceptance gates</h2><section><p>Existing Helio Map calibration gates are shown individually; missing evidence is not treated as an accuracy pass.</p><table><thead><tr><th>Gate</th><th>Actual</th><th>Threshold</th><th>Status</th></tr></thead><tbody>{gate_rows}</tbody></table><p>Overall gate: {esc(str(quality_gate_passed) if quality_gate_passed is not None else 'not evaluated')}</p></section>
 <h2>Automated findings and recommended actions</h2>{finding_html}
 <h2>Orthomosaic previews</h2><div class="grid">
 <section><b>Measured temperatures - authoritative raster</b><p><img src="preview_measured.png" alt="Measured thermal orthomosaic preview"></p></section>
 <section><b>Display seam blend - visualization only</b><p><img src="preview_blend.png" alt="Display-only seam blend preview"></p></section></div>
-<h2>Processing time by stage</h2><section><table><thead><tr><th>Stage</th><th>Seconds</th></tr></thead><tbody>{timing_rows}</tbody></table></section>
+<h2>Processing time by stage</h2><section><table><thead><tr><th>Stage</th><th>Seconds</th></tr></thead><tbody>{timing_rows}</tbody></table><ul>{performance_html}</ul></section>
 <h2>Geometry and calibration</h2><section><table>
 <tr><th>Surface diagnostics</th><td><code>{esc(json.dumps(surface, sort_keys=True, default=_json_default))}</code></td></tr>
 <tr><th>Radiometry diagnostics</th><td><code>{esc(json.dumps(radiometry, sort_keys=True, default=_json_default))}</code></td></tr>
@@ -282,8 +316,13 @@ img{{max-width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px}}a{{c
                 f"Sparse 3D: {surface.get('status', 'not recorded')}; {surface.get('accepted_points', 0)} points; {surface.get('supported_cells', 0)} supported cells",
                 f"Absolute temperature reference validation: {'VERIFIED' if radiometry.get('temperature_accuracy_verified_vs_reference_targets') else 'NOT VERIFIED'}",
                 "",
-                "Automated findings:",
-            ] + [f"- {item['level'].upper()}: {item['title']} - {item['detail']}" for item in findings]
+                f"Existing calibration gates: {quality_gate_passed}",
+                "Calibration gates:",
+            ] + [f"- {key}: {value.get('actual')} / {value.get('threshold')} -> {'PASS' if value.get('passed') else 'REVIEW'}" for key, value in quality_gate_details.items()] + [
+                "", "Automated findings:",
+            ] + [f"- {item['level'].upper()}: {item['title']} - {item['detail']}" for item in findings] + [
+                "", "Performance hints:",
+            ] + [f"- {item}" for item in performance_insights]
             ax.text(0.01, 0.99, "\n".join(lines), va="top", fontsize=10, family="DejaVu Sans",
                     transform=ax.transAxes, wrap=True)
             pdf.savefig(fig); plt.close(fig)
@@ -311,6 +350,8 @@ img{{max-width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px}}a{{c
                 f"CPU: {environment['processor']} ({environment['cpu_count']} logical cores)",
                 f"Packages: {json.dumps(environment['packages'], sort_keys=True)}",
                 f"Per-frame evidence rows: {len(frame_records)}; tie-network edge rows: {len(tie_records)}",
+                f"Source code SHA-256 fingerprints: {json.dumps(manifest.get('source_code_sha256', {}), sort_keys=True)}",
+                f"Decoded cache metrics: {json.dumps(manifest.get('raw_memmap_cache', {}), sort_keys=True)}",
                 f"Log available: {bool(log_path and Path(log_path).exists())}",
                 "",
                 "Interpretation guardrails:",
