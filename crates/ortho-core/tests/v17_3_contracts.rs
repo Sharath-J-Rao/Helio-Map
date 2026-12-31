@@ -198,3 +198,57 @@ fn solar_position_reflection_and_tiler() {
     assert_eq!(tiles[2].width(), 76);
     assert_eq!(tiles[5].height(), 88);
 }
+
+#[test]
+fn brown_conrady_roundtrip_and_3d_triangulation() {
+    use ortho_core::{triangulate_two_rays, BrownConrady};
+    let intr = PinholeIntrinsics::new(758.33, 758.33, 320.0, 256.0, 640, 512).ok();
+    let intr = match intr {
+        Some(i) => i,
+        None => return,
+    };
+    let bc = BrownConrady {
+        k1: -0.20,
+        k2: 0.04,
+        p1: 0.001,
+        p2: -0.001,
+    };
+    let px = PixelCoord { u: 120.0, v: 410.0 };
+    let norm = bc.pixel_to_norm(px, &intr);
+    assert!(norm.is_some());
+    if let Some((xu, yu)) = norm {
+        let back = bc.norm_to_pixel(xu, yu, &intr);
+        assert!(back.is_some());
+        if let Some(b) = back {
+            assert!((b.u - px.u).abs() < 1e-4);
+            assert!((b.v - px.v).abs() < 1e-4);
+        }
+    }
+
+    // Known 3D target at (5.0, 0.0, 2.0) viewed from (0, 0, 20) and (10, 0, 20)
+    let tp = triangulate_two_rays(
+        [0.0, 0.0, 20.0],
+        [5.0, 0.0, -18.0],
+        [10.0, 0.0, 20.0],
+        [-5.0, 0.0, -18.0],
+        2.0,
+        0.10,
+    );
+    assert!(tp.is_some());
+    if let Some(p) = tp {
+        assert!((p.easting - 5.0).abs() < 1e-6);
+        assert!((p.northing - 0.0).abs() < 1e-6);
+        assert!((p.elevation.0 - 2.0).abs() < 1e-6);
+        assert!(p.ray_gap_m < 1e-6);
+    }
+    // Nearly parallel rays must be rejected
+    assert!(triangulate_two_rays(
+        [0.0, 0.0, 20.0],
+        [0.0, 0.0, -1.0],
+        [0.01, 0.0, 20.0],
+        [0.0, 0.0, -1.0],
+        2.0,
+        0.5,
+    )
+    .is_none());
+}

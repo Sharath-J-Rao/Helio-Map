@@ -1,5 +1,6 @@
 mod config;
 mod real_flight;
+mod tiled_render;
 
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -67,6 +68,10 @@ fn main() -> Result<()> {
     }
 
     let (output, manifest) = if mode == RuntimeMode::Test {
+        let (tiles, mpx_s, det) = tiled_render::run_tiled_self_benchmark();
+        println!(
+            "Tiled 512x512 Rust renderer bench: tiles={tiles}, throughput={mpx_s:.2} Mpx/s, deterministic={det}"
+        );
         run_synthetic_vertical_slice(&args.run_id, &run_dir)?
     } else {
         // Automatically invoke the unified sidecar pipeline on `files/inputs/`.

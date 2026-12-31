@@ -2,6 +2,8 @@
 //! Enforces explicit model SHA-256 verification and typed errors — ZERO silent mock fallback
 //! in Production mode. Keep `ortho-core` free of ONNX Runtime dependencies.
 
+pub mod registry;
+
 use ortho_core::RuntimeMode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

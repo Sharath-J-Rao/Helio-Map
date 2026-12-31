@@ -2,6 +2,7 @@
 //! evidence, tiling, and QC selection for Helio Map (v17.3 architecture).
 //! Contains zero ONNX, GDAL, PROJ, vendor SDK, or UI dependencies.
 
+pub mod brown_conrady;
 pub mod camera;
 pub mod elevation;
 pub mod error;
@@ -12,8 +13,10 @@ pub mod solver;
 pub mod strip;
 pub mod tiler;
 pub mod traits;
+pub mod triangulate;
 pub mod types;
 
+pub use brown_conrady::BrownConrady;
 pub use camera::{auto_detect_utm_epsg, utm_to_wgs84, wgs84_to_utm, PinholeIntrinsics};
 pub use elevation::{ElevationSample, ElevationSource, ExternalDem, FlatPlane, VerticalDatum};
 pub use error::OrthoError;
@@ -31,6 +34,7 @@ pub use solver::{checkpoint_rmse_m, solve_pose_graph_huber, PoseGraphResult, Rel
 pub use strip::{build_strip_edges, connected_components, OverlapEdge};
 pub use tiler::{build_tile_grid, TileRect};
 pub use traits::{FeatureMatcher, PixelProjector, SensorDecoder};
+pub use triangulate::{triangulate_two_rays, TriangulatedPoint};
 pub use types::{
     CalibrationRecord, Celsius, ContaminationClass, ControlPointRecord, EllipsoidalM, FrameMeta,
     GroundElevationM, ImageId, Kelvin, MetricDepthM, OrthometricM, PairId, PairRecord, PixelCoord,
