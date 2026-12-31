@@ -36,7 +36,7 @@ def _xmp_value(xmp: str, name: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def _validate_pose(row: dict, path: Path) -> dict:
+def _validate_pose(row: dict, path: Path, require_agl: bool = True) -> dict:
     required = ("GPSLatitude", "GPSLongitude", "RelativeAltitude",
                 "GimbalYawDegree", "GimbalPitchDegree", "GimbalRollDegree")
     for key in required:
@@ -45,7 +45,7 @@ def _validate_pose(row: dict, path: Path) -> dict:
         row[key] = float(row[key])
     if not (-80.0 <= row["GPSLatitude"] <= 84.0 and -180.0 <= row["GPSLongitude"] <= 180.0):
         raise ValueError(f"{path.name}: GPS coordinates are outside the supported UTM domain.")
-    if row["RelativeAltitude"] <= 1.0:
+    if require_agl and row["RelativeAltitude"] <= 1.0:
         raise ValueError(f"{path.name}: relative/AGL altitude must be greater than 1 m.")
     if row["GimbalPitchDegree"] > -85.0:
         raise ValueError(
@@ -110,7 +110,7 @@ def _tag_float(tags: dict[str, str], *names: str) -> float | None:
 
 def _tiff_pose(path: Path, altitude_fallback_m: float,
                fallback_yaw_deg: float, fallback_pitch_deg: float,
-               fallback_roll_deg: float) -> dict:
+               fallback_roll_deg: float, require_agl: bool = True) -> dict:
     with rasterio.open(path) as ds:
         if ds.count < 1:
             raise ValueError(f"{path.name}: TIFF has no raster bands.")
@@ -134,10 +134,12 @@ def _tiff_pose(path: Path, altitude_fallback_m: float,
         if agl is None:
             agl = altitude_fallback_m if altitude_fallback_m > 0 else None
         if agl is None:
-            raise ValueError(
-                f"{path.name}: TIFF has no relative/AGL altitude. Set 'Fallback Flight Altitude AGL' "
-                "only when the flight altitude is known."
-            )
+            if require_agl:
+                raise ValueError(
+                    f"{path.name}: TIFF has no relative/AGL altitude. Set 'Fallback Flight Altitude AGL' "
+                    "only when the flight altitude is known."
+                )
+            agl = 0.0
         yaw = _tag_float(tags, "GimbalYawDegree", "FlightYawDegree", "Yaw", "GPSImgDirection")
         pitch = _tag_float(tags, "GimbalPitchDegree", "GimbalPitch", "Pitch")
         roll = _tag_float(tags, "GimbalRollDegree", "GimbalRoll", "Roll")
@@ -149,12 +151,12 @@ def _tiff_pose(path: Path, altitude_fallback_m: float,
         )
         row["TiffTags"] = tags
         row["TiffCount"] = int(ds.count)
-    return _validate_pose(row, path)
+    return _validate_pose(row, path, require_agl=require_agl)
 
 
 def _flir_pose(path: Path, altitude_fallback_m: float,
                fallback_yaw_deg: float, fallback_pitch_deg: float,
-               fallback_roll_deg: float) -> dict:
+               fallback_roll_deg: float, require_agl: bool = True) -> dict:
     try:
         import flyr
     except ImportError as exc:
@@ -167,10 +169,12 @@ def _flir_pose(path: Path, altitude_fallback_m: float,
     # GPS altitude is not AGL; never substitute it for flight height above the ground.
     agl = altitude_fallback_m if altitude_fallback_m > 0 else None
     if agl is None:
-        raise ValueError(
-            f"{path.name}: FLIR JPEG does not supply relative/AGL altitude. "
-            "Set Fallback Flight Altitude AGL after confirming the flight height."
-        )
+        if require_agl:
+            raise ValueError(
+                f"{path.name}: FLIR JPEG does not supply relative/AGL altitude. "
+                "Set Fallback Flight Altitude AGL after confirming the flight height."
+            )
+        agl = 0.0
     yaw = cm.gps_image_direction
     if yaw is None:
         yaw = fallback_yaw_deg
@@ -184,14 +188,15 @@ def _flir_pose(path: Path, altitude_fallback_m: float,
     )
     row["CaptureDateTime"] = str(cm.date_time) if cm.date_time else ""
     row["GpsAltitudeAbsolute"] = cm.gps_altitude
-    return _validate_pose(row, path)
+    return _validate_pose(row, path, require_agl=require_agl)
 
 
 def inspect_file_metadata(path: str | Path, *, sensor_vendor: str = "auto",
                           altitude_agl_fallback_m: float = 0.0,
                           fallback_yaw_deg: float = 0.0,
                           fallback_pitch_deg: float = -90.0,
-                          fallback_roll_deg: float = 0.0) -> dict:
+                          fallback_roll_deg: float = 0.0,
+                          require_agl: bool = True) -> dict:
     """Read camera/pose metadata without converting the image to a display raster."""
     path = Path(path)
     if path.suffix.lower() not in SUPPORTED_SUFFIXES:
@@ -199,7 +204,7 @@ def inspect_file_metadata(path: str | Path, *, sensor_vendor: str = "auto",
     vendor = str(sensor_vendor or "auto").lower()
     if path.suffix.lower() in (".tif", ".tiff") or vendor == "tiff":
         return _tiff_pose(path, altitude_agl_fallback_m, fallback_yaw_deg,
-                          fallback_pitch_deg, fallback_roll_deg)
+                          fallback_pitch_deg, fallback_roll_deg, require_agl)
 
     with path.open("rb") as stream:
         header = stream.read(1024 * 1024)
@@ -223,9 +228,11 @@ def inspect_file_metadata(path: str | Path, *, sensor_vendor: str = "auto",
                  _xmp_value(xmp, "ModelName") or "UNKNOWN")
         width = _finite(_xmp_value(xmp, "ImageWidth"))
         height = _finite(_xmp_value(xmp, "ImageHeight"))
-        if lat is None or lon is None or agl is None:
+        if lat is None or lon is None or (agl is None and require_agl):
             missing = [name for name, val in (("GPS latitude", lat), ("GPS longitude", lon), ("relative altitude", agl)) if val is None]
             raise ValueError(f"{path.name}: DJI XMP missing {', '.join(missing)}.")
+        if agl is None:
+            agl = 0.0
         try:
             from PIL import Image
             with Image.open(path) as im:
@@ -238,17 +245,17 @@ def inspect_file_metadata(path: str | Path, *, sensor_vendor: str = "auto",
             pitch if pitch is not None else fallback_pitch_deg,
             roll if roll is not None else fallback_roll_deg,
         )
-        return _validate_pose(row, path)
+        return _validate_pose(row, path, require_agl=require_agl)
 
     if vendor == "flir" or (vendor == "auto" and is_flir):
         return _flir_pose(path, altitude_agl_fallback_m, fallback_yaw_deg,
-                          fallback_pitch_deg, fallback_roll_deg)
+                          fallback_pitch_deg, fallback_roll_deg, require_agl)
 
     # Last chance for a FLIR JPEG from a camera that omits the FLIR APP1 magic marker.
     if vendor == "auto":
         try:
             return _flir_pose(path, altitude_agl_fallback_m, fallback_yaw_deg,
-                              fallback_pitch_deg, fallback_roll_deg)
+                              fallback_pitch_deg, fallback_roll_deg, require_agl)
         except Exception as exc:
             raise ValueError(
                 f"{path.name}: neither DJI XMP nor a readable FLIR thermogram was found. "
@@ -313,7 +320,9 @@ def _planck_to_celsius(raw: np.ndarray, tags: dict[str, str], *,
 def _tiff_unit(tags: dict[str, str], requested: str) -> str:
     if requested in ("celsius", "kelvin", "raw"):
         return requested
-    value = next((tags[k] for k in ("temperatureunit", "unit", "units", "unittype", "band1unit", "gdalnodatavalues") if tags.get(k)), "")
+    if _tag_float(tags, "PlanckR1", "PlanckR2") is not None and all(_tag_float(tags, k) is not None for k in ("PlanckR1", "PlanckR2", "PlanckB", "PlanckF", "PlanckO")):
+        return "raw"
+    value = next((tags[k] for k in ("temperatureunit", "unit", "units", "unittype", "band1unit") if tags.get(k)), "")
     norm = _normal_key(value)
     if any(term in norm for term in ("celsius", "degreec", "degc", "celcius")):
         return "celsius"
