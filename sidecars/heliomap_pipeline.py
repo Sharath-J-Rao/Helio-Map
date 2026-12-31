@@ -267,6 +267,151 @@ def count_connected_components(n: int, edges: list[tuple[int, int]]) -> int:
     return comps
 
 
+def compute_unit_headings(
+    le: np.ndarray,
+    ln: np.ndarray,
+    yaw: np.ndarray,
+    is_turnaround: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute unit along-track flight direction vector (E, N) for each frame."""
+    n_f = len(le)
+    uh_e = np.zeros(n_f, dtype=np.float64)
+    uh_n = np.zeros(n_f, dtype=np.float64)
+    for i in range(n_f):
+        if 0 < i < n_f - 1 and not is_turnaround[i - 1] and not is_turnaround[i + 1]:
+            ve, vn = float(le[i + 1] - le[i - 1]), float(ln[i + 1] - ln[i - 1])
+        elif i < n_f - 1 and not is_turnaround[i + 1]:
+            ve, vn = float(le[i + 1] - le[i]), float(ln[i + 1] - ln[i])
+        elif i > 0 and not is_turnaround[i - 1]:
+            ve, vn = float(le[i] - le[i - 1]), float(ln[i] - ln[i - 1])
+        else:
+            yr = math.radians(float(yaw[i]))
+            ve, vn = math.sin(yr), math.cos(yr)
+        mag = math.hypot(ve, vn)
+        if mag > 1e-3:
+            uh_e[i], uh_n[i] = ve / mag, vn / mag
+    return uh_e, uh_n
+
+
+def estimate_along_track_lag_m(
+    le: np.ndarray,
+    ln: np.ndarray,
+    alt: np.ndarray,
+    yaw: np.ndarray,
+    pitch: np.ndarray,
+    roll: np.ndarray,
+    is_turnaround: np.ndarray,
+    uh_e: np.ndarray,
+    uh_n: np.ndarray,
+    rows: list[dict],
+    raw_paths: dict[str, Path],
+    fw: int,
+    fh: int,
+    cx: float,
+    cy: float,
+    fx: float,
+    k1: float,
+    max_lag_m: float = 2.5,
+    step_m: float = 0.25,
+) -> tuple[float, float, float]:
+    """Auto-estimate constant along-track GPS-to-shutter lag (m) from opposing passes."""
+    straight = np.where(~is_turnaround)[0]
+    if len(straight) < 20:
+        return 0.0, 0.0, 0.0
+    ang2 = np.arctan2(uh_n[straight], uh_e[straight]) * 2.0
+    dom_ang = 0.5 * math.atan2(float(np.mean(np.sin(ang2))), float(np.mean(np.cos(ang2))))
+    ae, an = math.cos(dom_ang), math.sin(dom_ang)
+    proj_dir = uh_e * ae + uh_n * an
+    pos_idx = straight[proj_dir[straight] > 0.7]
+    neg_idx = straight[proj_dir[straight] < -0.7]
+    if len(pos_idx) < 8 or len(neg_idx) < 8:
+        return 0.0, 0.0, 0.0
+
+    cross_coord = -le * an + ln * ae
+    mid_c = float(np.median(cross_coord[np.concatenate([pos_idx, neg_idx])]))
+    pos_near = pos_idx[np.abs(cross_coord[pos_idx] - mid_c) <= 32.0]
+    neg_near = neg_idx[np.abs(cross_coord[neg_idx] - mid_c) <= 32.0]
+    if len(pos_near) < 4 or len(neg_near) < 4:
+        return 0.0, 0.0, 0.0
+    pos_sel = pos_near[np.linspace(0, len(pos_near) - 1, min(35, len(pos_near))).astype(int)]
+    neg_sel = neg_near[np.linspace(0, len(neg_near) - 1, min(35, len(neg_near))).astype(int)]
+    sel = np.concatenate([pos_sel, neg_sel])
+
+    frames_raw = {
+        int(i): np.fromfile(raw_paths[rows[int(i)]["FileName"]], dtype=np.float32).reshape((fh, fw))
+        for i in sel
+    }
+    frames_r = {int(i): build_r_c2w(yaw[int(i)], pitch[int(i)], roll[int(i)]) for i in sel}
+    e_min, e_max = float(le[sel].min()) - 14.0, float(le[sel].max()) + 14.0
+    n_min, n_max = float(ln[sel].min()) - 14.0, float(ln[sel].max()) + 14.0
+    gsd_lag = 0.14
+    w_l = max(16, int((e_max - e_min) / gsd_lag))
+    h_l = max(16, int((n_max - n_min) / gsd_lag))
+    corners_n = undistort_norm(
+        np.array([[0, 0], [fw - 1, 0], [fw - 1, fh - 1], [0, fh - 1]], dtype=np.float64),
+        cx, cy, fx, k1,
+    )
+
+    def _splat(group_idx: np.ndarray, lag_m: float) -> np.ndarray:
+        mos = np.full((h_l, w_l), NODATA, dtype=np.float32)
+        best_d2 = np.full((h_l, w_l), np.inf, dtype=np.float32)
+        for idx_np in group_idx:
+            i = int(idx_np)
+            ei = float(le[i] + lag_m * uh_e[i])
+            ni = float(ln[i] + lag_m * uh_n[i])
+            r_c2w = frames_r[i]
+            dirs = np.column_stack([corners_n, np.ones(4)]) @ r_c2w.T
+            t = -float(alt[i]) / np.minimum(dirs[:, 2], -1e-4)
+            ge = ei + dirs[:, 0] * t
+            gn = ni + dirs[:, 1] * t
+            c0 = max(0, int((ge.min() - e_min) / gsd_lag))
+            c1 = min(w_l, int((ge.max() - e_min) / gsd_lag) + 1)
+            r0 = max(0, int((n_max - gn.max()) / gsd_lag))
+            r1 = min(h_l, int((n_max - gn.min()) / gsd_lag) + 1)
+            if c1 <= c0 or r1 <= r0:
+                continue
+            gg_c, gg_r = np.meshgrid(np.arange(c0, c1), np.arange(r0, r1))
+            pe = e_min + (gg_c + 0.5) * gsd_lag - ei
+            pn = n_max - (gg_r + 0.5) * gsd_lag - ni
+            pu = np.full_like(pe, -float(alt[i]), dtype=np.float64)
+            ray = np.stack([pe, pn, pu], axis=-1) @ r_c2w
+            z = ray[..., 2]
+            ok = z > 1e-3
+            xn = np.where(ok, ray[..., 0] / np.where(ok, z, 1.0), 99.0)
+            yn = np.where(ok, ray[..., 1] / np.where(ok, z, 1.0), 99.0)
+            rad = 1.0 + k1 * (xn * xn + yn * yn)
+            u = np.rint(cx + fx * xn * rad).astype(np.int32)
+            v = np.rint(cy + fx * yn * rad).astype(np.int32)
+            inside = ok & (u >= 0) & (u < fw) & (v >= 0) & (v < fh)
+            if not inside.any():
+                continue
+            rr, cc = gg_r[inside], gg_c[inside]
+            d2 = (pe[inside] * pe[inside] + pn[inside] * pn[inside]).astype(np.float32)
+            better = d2 < best_d2[rr, cc]
+            if better.any():
+                rb, cb = rr[better], cc[better]
+                best_d2[rb, cb] = d2[better]
+                mos[rb, cb] = frames_raw[i][v[inside][better], u[inside][better]]
+        return mos
+
+    best_lag, best_mad, zero_mad = 0.0, float("inf"), float("inf")
+    for lag in np.arange(-max_lag_m, max_lag_m + 1e-6, step_m):
+        lf = float(round(lag, 3))
+        m1 = _splat(pos_sel, lf)
+        m2 = _splat(neg_sel, lf)
+        ov = (m1 != NODATA) & (m2 != NODATA)
+        if int(ov.sum()) < 2000:
+            continue
+        mad = float(np.median(np.abs(m1[ov] - m2[ov])))
+        if abs(lf) < 1e-6:
+            zero_mad = mad
+        if mad < best_mad:
+            best_mad, best_lag = mad, lf
+    if not math.isfinite(zero_mad) or best_mad > 0.98 * zero_mad:
+        return 0.0, (zero_mad if math.isfinite(zero_mad) else 0.0), (best_mad if math.isfinite(best_mad) else 0.0)
+    return best_lag, zero_mad, best_mad
+
+
 def detect_periodic_shift_risk(de_vals: np.ndarray, dn_vals: np.ndarray, min_jump_m: float = 0.8) -> bool:
     """Detects bimodal / one-module periodic shift jumps within matched tie-point shifts."""
     if len(de_vals) < 6:
@@ -458,6 +603,21 @@ def main() -> None:
         dn = ang_diff_deg(yaw[i], yaw[i + 1]) if i < n - 1 else 0.0
         if max(dp, dn) > 20.0:
             is_turnaround[i] = True
+
+    uh_e, uh_n = compute_unit_headings(le, ln, yaw, is_turnaround)
+    along_track_lag_m, lag_mad_zero, lag_mad_best = estimate_along_track_lag_m(
+        le, ln, alt, yaw, pitch, roll, is_turnaround, uh_e, uh_n, rows, raw_paths, fw, fh, cx, cy, fx, k1
+    )
+    if abs(along_track_lag_m) > 1e-6:
+        le = le + along_track_lag_m * uh_e
+        ln = ln + along_track_lag_m * uh_n
+        print(
+            f"      Auto GPS-lag compensation: {along_track_lag_m:+.2f} m along-track "
+            f"(opposing-pass MAD {lag_mad_zero:.3f}°C -> {lag_mad_best:.3f}°C)",
+            flush=True,
+        )
+    else:
+        print("      Auto GPS-lag check: 0.00 m (no opposing-pass shift detected)", flush=True)
 
     # 3. Parallel Wallis-SIFT + cKDTree telemetry-gated matching
     t3 = time.time()
@@ -817,15 +977,20 @@ def main() -> None:
         np.array([[0, 0], [fw - 1, 0], [fw - 1, fh - 1], [0, fh - 1]], dtype=np.float64),
         cx, cy, fx, k1,
     )
+    has_straight = bool((~is_turnaround).any())
+    render_indices = [i for i in range(n) if not (has_straight and is_turnaround[i])]
+    skipped_turnarounds = n - len(render_indices)
+    if skipped_turnarounds > 0:
+        print(f"      Skipping {skipped_turnarounds} turnaround frame(s) in render for clean borders.", flush=True)
     boxes = []
     for i in range(n):
         dirs = np.column_stack([corners_norm, np.ones(4)]) @ r_c2ws[i].T
         t = -centers[i, 2] / dirs[:, 2]
         boxes.append(centers[i, :2] + dirs[:, :2] * t[:, None])
-    min_e = min(b[:, 0].min() for b in boxes)
-    max_e = max(b[:, 0].max() for b in boxes)
-    min_n = min(b[:, 1].min() for b in boxes)
-    max_n = max(b[:, 1].max() for b in boxes)
+    min_e = min(boxes[i][:, 0].min() for i in render_indices)
+    max_e = max(boxes[i][:, 0].max() for i in render_indices)
+    min_n = min(boxes[i][:, 1].min() for i in render_indices)
+    max_n = max(boxes[i][:, 1].max() for i in render_indices)
     W = int(math.ceil((max_e - min_e) / gsd))
     H_px = int(math.ceil((max_n - min_n) / gsd))
 
@@ -835,7 +1000,8 @@ def main() -> None:
     best_cost = np.full((H_px, W), np.inf, dtype=np.float32)
     cov = np.zeros((H_px, W), dtype=np.uint16) if args.debug_layers else None
 
-    for i, r in enumerate(rows):
+    for i in render_indices:
+        r = rows[i]
         raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[r["FileName"]], dtype=np.float32).reshape((fh, fw))
         b = boxes[i]
         x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
