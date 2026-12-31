@@ -605,7 +605,15 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--fx", type=float, default=758.33, help="Manual fallback focal length in pixels at 640-pixel thermal width")
     parser.add_argument("--fx-source", choices=("auto", "spec", "manual"), default="auto")
-    parser.add_argument("--camera-model", default="auto", help="Use auto to detect the thermal camera from XMP; otherwise explicit override")
+    parser.add_argument("--camera-model", default="auto", help="Auto-detect model or enter an explicit model override")
+    parser.add_argument("--sensor-vendor", choices=("auto", "dji", "flir", "tiff"), default="auto")
+    parser.add_argument("--tiff-unit", choices=("auto", "celsius", "kelvin", "raw"), default="auto")
+    parser.add_argument("--tiff-scale", type=float, default=1.0, help="Explicit TIFF measurement scale; applies when unit is set manually")
+    parser.add_argument("--tiff-offset", type=float, default=0.0, help="Explicit TIFF measurement offset; output unit is °C")
+    parser.add_argument("--altitude-agl-fallback-m", type=float, default=0.0, help="Known fallback AGL for FLIR/TIFF sources without relative altitude metadata; 0 disables fallback")
+    parser.add_argument("--fallback-gimbal-yaw-deg", type=float, default=0.0)
+    parser.add_argument("--fallback-gimbal-pitch-deg", type=float, default=-90.0)
+    parser.add_argument("--fallback-gimbal-roll-deg", type=float, default=0.0)
     parser.add_argument("--profiles-dir", default="files/calibration_profiles")
     parser.add_argument("--use-calibration-memory", action="store_true")
     parser.add_argument("--k1", type=float, default=-0.20)
@@ -645,19 +653,37 @@ def main() -> None:
     atexit.register(_restore_run_log)
     cache_dir = Path(args.cache_dir) if args.cache_dir else (files_dir / "cache" / "decoded_hashed")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    # Validate/clamp radiometry parameters to DJI Thermal SDK v1.7 supported bounds
-    if args.distance > 25.0 or args.distance < 1.0:
-        print(f"[warn] DJI Thermal SDK --distance supports [1.0, 25.0] m; clamping {args.distance:.2f} -> {max(1.0, min(25.0, args.distance)):.2f}", flush=True)
-    args.distance = max(1.0, min(25.0, args.distance))
-    args.humidity = max(20.0, min(100.0, args.humidity))
-    args.emissivity = max(0.10, min(1.00, args.emissivity))
-    args.reflected_temp = max(-40.0, min(500.0, args.reflected_temp))
-    set_h = settings_hash(args.emissivity, args.reflected_temp, args.humidity, args.distance)
+    # Treat visible settings as operator inputs, not silently clipped constants.
+    if not math.isfinite(args.emissivity) or not 0.0 < args.emissivity <= 1.0:
+        raise SystemExit("Emissivity must be greater than 0 and at most 1.")
+    if not math.isfinite(args.humidity) or not 0.0 <= args.humidity <= 100.0:
+        raise SystemExit("Humidity must be between 0 and 100%.")
+    if not math.isfinite(args.distance) or args.distance <= 0:
+        raise SystemExit("Object distance must be a positive number of metres.")
+    if not all(math.isfinite(v) for v in (
+        args.reflected_temp, args.tiff_scale, args.tiff_offset,
+        args.altitude_agl_fallback_m, args.fallback_gimbal_yaw_deg,
+        args.fallback_gimbal_pitch_deg, args.fallback_gimbal_roll_deg,
+    )):
+        raise SystemExit("Temperature, TIFF calibration and pose settings must be finite numbers.")
+    if args.altitude_agl_fallback_m < 0:
+        raise SystemExit("Fallback AGL altitude cannot be negative.")
+    set_h = settings_hash(
+        args.emissivity, args.reflected_temp, args.humidity, args.distance,
+        args.sensor_vendor, args.tiff_unit, args.tiff_scale, args.tiff_offset,
+    )
 
     # 1. Metadata scan
     t1 = time.time()
     print(f"[1/6] Scanning XMP metadata in {input_dir}…", flush=True)
-    rows, quar_entries = extract_metadata(input_dir, args.start, args.limit, args.workers)
+    rows, quar_entries = extract_metadata(
+        input_dir, args.start, args.limit, args.workers,
+        sensor_vendor=args.sensor_vendor,
+        altitude_agl_fallback_m=args.altitude_agl_fallback_m,
+        fallback_yaw_deg=args.fallback_gimbal_yaw_deg,
+        fallback_pitch_deg=args.fallback_gimbal_pitch_deg,
+        fallback_roll_deg=args.fallback_gimbal_roll_deg,
+    )
     timings["metadata_s"] = round(time.time() - t1, 2)
     if not rows:
         quar_path.write_text(json.dumps({"entries": quar_entries}, indent=2), encoding="utf-8")
@@ -669,36 +695,52 @@ def main() -> None:
     epsg = (32600 if mean_lat >= 0.0 else 32700) + zone
     print(f"      Valid nadir frames: {len(rows)} | Quarantined: {len(quar_entries)} | EPSG:{epsg} ({timings['metadata_s']}s)", flush=True)
 
-    # 2. Content-hashed SDK decode
+    # 2. Format-aware radiometric decode; every cache stores float32 Celsius.
     t2 = time.time()
-    sdk_exe = resolve_dji_irp()
-    print(f"[2/6] Decoding/checking {len(rows)} frames (cache key={set_h}, SDK={'found' if sdk_exe else 'MISSING'})…", flush=True)
+    required_vendors = sorted({str(row.get("SensorVendor", "UNKNOWN")).upper() for row in rows})
+    if len(required_vendors) > 1:
+        raise SystemExit(
+            f"Mixed sensor vendors/formats detected in one flight: {required_vendors}. "
+            "Split into separate datasets so each sensor uses its own calibration and optics."
+        )
+    needs_dji = "DJI" in required_vendors
+    sdk_exe = resolve_dji_irp() if needs_dji else None
+    print(
+        f"[2/6] Decoding {len(rows)} frames as {required_vendors[0]} "
+        f"(cache key={set_h}, DJI SDK={'found' if sdk_exe else ('not needed' if not needs_dji else 'MISSING')})…",
+        flush=True,
+    )
     kept_rows = []
     raw_paths: dict[str, Path] = {}
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futs = {
             pool.submit(
-                decode_one, sdk_exe, Path(r["SourceFile"]), cache_dir, set_h,
+                decode_frame, sdk_exe, row, cache_dir, set_h,
                 args.emissivity, args.reflected_temp, args.humidity, args.distance,
-            ): r
-            for r in rows
+                args.tiff_unit, args.tiff_scale, args.tiff_offset,
+            ): row
+            for row in rows
         }
         for fut in as_completed(futs):
-            r = futs[fut]
-            ok, dst, nbytes = fut.result()
+            row = futs[fut]
+            ok, dst, nbytes, dec_w, dec_h, error = fut.result()
             if ok:
-                r["ImageWidth"], r["ImageHeight"] = (1280, 1024) if nbytes == 1280 * 1024 * 4 else (640, 512)
-                raw_paths[r["SourceFile"]] = dst  # unique full-path cache key
-                kept_rows.append(r)
+                row["ImageWidth"], row["ImageHeight"] = dec_w, dec_h
+                raw_paths[row["SourceFile"]] = dst
+                kept_rows.append(row)
             else:
-                quar_entries.append({"file_name": r["FileName"], "reason": "dji_sdk_decode_failed_or_missing"})
-    kept_rows.sort(key=lambda r: r["FileName"])
+                quar_entries.append({
+                    "file_name": row["FileName"],
+                    "reason": error or "radiometric_decode_failed",
+                })
+    kept_rows.sort(key=lambda row: row["FileName"])
     quar_path.write_text(json.dumps({"entries": quar_entries}, indent=2), encoding="utf-8")
     rows = kept_rows
     n = len(rows)
     timings["decode_s"] = round(time.time() - t2, 2)
     if n == 0:
-        raise SystemExit("All frames failed DJI SDK decode. Set DJI_IRP_EXE or add dji_irp to PATH.")
+        reasons = "; ".join(entry.get("reason", "unknown decode failure") for entry in quar_entries[-8:])
+        raise SystemExit(f"All thermal frames failed radiometric decoding. Last reasons: {reasons}")
     print(f"      Ready: {n} frames ({timings['decode_s']}s)", flush=True)
 
     # Local ENU coordinates
@@ -716,17 +758,28 @@ def main() -> None:
     if len(frame_dimensions) != 1:
         raise SystemExit(f"Mixed thermal resolutions in one flight are not supported safely: {sorted(frame_dimensions)}. Split the flight by sensor/resolution.")
     fw, fh = next(iter(frame_dimensions))
-    detected_models = sorted({normalize_model(r.get("Model")) for r in rows})
-    detected_models = [m for m in detected_models if m != "UNKNOWN"]
-    camera_override = normalize_model(args.camera_model) if args.camera_model and args.camera_model.lower() != "auto" else "UNKNOWN"
-    if camera_override != "UNKNOWN":
-        camera_model = camera_override
+    normalized_models = sorted({normalize_model(row.get("Model")) for row in rows} - {"UNKNOWN"})
+    raw_models = sorted({
+        str(row.get("ModelRaw") or row.get("Model") or "").strip()
+        for row in rows
+        if str(row.get("ModelRaw") or row.get("Model") or "").strip().upper() not in ("UNKNOWN", "FLIR UNKNOWN")
+    })
+    camera_override_text = str(args.camera_model or "auto").strip()
+    camera_override = normalize_model(camera_override_text) if camera_override_text.lower() != "auto" else "UNKNOWN"
+    if camera_override_text.lower() != "auto":
+        camera_model = camera_override if camera_override != "UNKNOWN" else camera_override_text
         camera_model_source = "explicit GUI/CLI override"
-    elif len(detected_models) == 1:
-        camera_model = detected_models[0]
-        camera_model_source = "XMP majority (all known frames agree)"
-    elif len(detected_models) > 1:
-        raise SystemExit(f"Mixed camera models detected in one flight: {detected_models}. Split by camera or select an explicit override.")
+    elif len(normalized_models) == 1:
+        camera_model = normalized_models[0]
+        camera_model_source = "recognized image metadata"
+    elif len(normalized_models) > 1 or len(raw_models) > 1:
+        raise SystemExit(
+            f"Mixed camera models detected in one flight: {normalized_models or raw_models}. "
+            "Split by camera before processing."
+        )
+    elif raw_models:
+        camera_model = raw_models[0]
+        camera_model_source = "camera name in image metadata; manual optics calibration required"
     else:
         camera_model = "UNKNOWN"
         camera_model_source = "unknown; manual optics fallback required"
@@ -1473,6 +1526,9 @@ def main() -> None:
         "frames_ingested": n,
         "sensor_models": sorted({str(row.get("Model", "unknown")) for row in rows}),
         "camera_model_selected": camera_model,
+        "sensor_vendors": required_vendors,
+        "radiometric_temperature_unit": "°C (Float32)",
+        "radiometric_decoder": {"DJI": "DJI Thermal SDK", "FLIR": "Flyr", "TIFF": "Rasterio tagged units/scale/offset or FLIR Planck tags"}.get(required_vendors[0], "unknown"),
         "camera_model_source": camera_model_source,
         "camera_optics_source": fx_source,
         "learned_camera_profile": learned_profile,
@@ -1484,6 +1540,7 @@ def main() -> None:
                 "heliomap_pipeline.py": Path(__file__),
                 "geometry3d.py": Path(__file__).with_name("geometry3d.py"),
                 "diagnostics_report.py": Path(__file__).with_name("diagnostics_report.py"),
+                "radiometric_decoder.py": Path(__file__).with_name("radiometric_decoder.py"),
             }.items() if path.exists()
         },
         "run_input_context": {"input_dir": str(input_dir), "cache_dir": str(cache_dir),
@@ -1494,7 +1551,11 @@ def main() -> None:
                                 "surface_model": args.surface_model, "surface_max_ties": int(args.surface_max_ties),
                                 "surface_resolution_m": float(args.surface_resolution_m),
                                 "surface_support_radius_m": float(args.surface_support_radius_m),
-                                "debug_layers": bool(args.debug_layers)},
+                                "debug_layers": bool(args.debug_layers),
+                                "sensor_vendor": args.sensor_vendor, "tiff_unit": args.tiff_unit,
+                                "tiff_scale": float(args.tiff_scale), "tiff_offset": float(args.tiff_offset),
+                                "altitude_agl_fallback_m": float(args.altitude_agl_fallback_m),
+                                "fallback_pose_deg": {"yaw": args.fallback_gimbal_yaw_deg, "pitch": args.fallback_gimbal_pitch_deg, "roll": args.fallback_gimbal_roll_deg}},
         "frame_diagnostics_rows": len(report_frame_records),
         "tie_network_edges": len(report_tie_records),
         "frames_quarantined": len(quar_entries),
