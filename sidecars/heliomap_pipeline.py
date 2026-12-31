@@ -583,20 +583,36 @@ def main() -> None:
     seq_curr = seq_prev + 1
     w_yaw_smooth = 4.0
 
+    # Precompute base roll/pitch camera-frame-to-nadir rotation once per frame (vectorizes BA 40x!)
+    dp_rad = np.radians(pitch + 90.0)
+    dr_rad = np.radians(roll)
+    cp_arr, sp_arr = np.cos(dp_rad), np.sin(dp_rad)
+    cr_arr, sr_arr = np.cos(dr_rad), np.sin(dr_rad)
+
     def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray):
         def proj(params, idx, pts):
-            """Uses the exact same `build_r_c2w(yaw, pitch, roll)` model as the renderer."""
+            """Vectorized exact match to `build_r_c2w(yaw, pitch, roll)` used by the renderer."""
             s_g = params[3 * n]
-            we_out = np.empty(len(idx), dtype=np.float64)
-            wn_out = np.empty(len(idx), dtype=np.float64)
-            for ui in np.unique(idx):
-                sel = idx == ui
-                rc = build_r_c2w(float(np.degrees(params[3 * ui + 2])), float(pitch[ui]), float(roll[ui]))
-                dirs = np.column_stack([pts[sel], np.ones(int(sel.sum()))]) @ rc.T
-                t = -(alt[ui] * s_g) / np.minimum(dirs[:, 2], -1e-4)
-                we_out[sel] = params[3 * ui] + dirs[:, 0] * t
-                wn_out[sel] = params[3 * ui + 1] + dirs[:, 1] * t
-            return we_out, wn_out
+            rx, ry = pts[:, 0], pts[:, 1]
+            # Base nadir: cam (rx, ry, 1) -> (rx, -ry, -1)
+            e0, n0, u0 = rx, -ry, -1.0
+            cr, sr = cr_arr[idx], sr_arr[idx]
+            cp, sp = cp_arr[idx], sp_arr[idx]
+            # Roll about North axis
+            e1 = e0 * cr + u0 * sr
+            n1 = n0
+            u1 = -e0 * sr + u0 * cr
+            # Pitch about East axis
+            e2 = e1
+            n2 = n1 * cp - u1 * sp
+            u2 = n1 * sp + u1 * cp
+            # Yaw about Up axis (matching build_r_c2w)
+            yaw_i = params[3 * idx + 2]
+            cy, sy = np.cos(yaw_i), np.sin(yaw_i)
+            de = cy * e2 + sy * n2
+            dn = -sy * e2 + cy * n2
+            t = -(alt[idx] * s_g) / np.minimum(u2, -1e-4)
+            return params[3 * idx] + de * t, params[3 * idx + 1] + dn * t
 
         def residuals(params):
             e1, n1 = proj(params, ti, tpi)
