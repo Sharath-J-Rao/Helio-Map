@@ -514,27 +514,31 @@ function uploadOneFile(file, relativePath, uploadId, onProgress) {
 
 async function detectUploadedCamera(datasetId) {
   const summary = document.getElementById("camera-detection-summary");
-  summary.textContent = "Inspecting thermal XMP metadata...";
+  summary.textContent = "Inspecting sensor, temperature and flight-position metadata...";
   try {
     const result = await postJson("/api/cameras/detect", { dataset_id: datasetId });
     const models = Object.entries(result.model_counts || {})
       .map(([model, count]) => `${model}: ${count}`).join(", ");
     const resolutions = Object.entries(result.dimensions || {})
       .map(([size, count]) => `${size}: ${count}`).join(", ");
+    const vendors = Object.entries(result.sensor_vendor_counts || {})
+      .map(([vendor, count]) => `${vendor}: ${count}`).join(", ");
     summary.textContent = [
-      result.mixed_camera_models ? "MIXED CAMERA MODELS - split this flight by camera before processing." : `Detected camera: ${result.recommendation}`,
-      `Sampled ${result.sampled_files} JPEG(s). Models: ${models || "not present in XMP"}.`,
+      result.mixed_camera_models ? "MIXED SENSOR / CAMERA / RESOLUTION - split the flight before processing." : `Detected: ${vendors || "sensor not identified"} · ${result.recommendation}`,
+      `Sampled ${result.sampled_files} file(s); successfully inspected ${result.inspected_files || 0}. Models: ${models || "not identified"}.`,
       `Thermal dimensions: ${resolutions || "not identified"}.`,
-      `GPS tags: ${result.gps_tagged_files || 0}; gimbal attitude tags: ${result.attitude_tagged_files || 0}.`,
-      result.unknown_model_count ? `${result.unknown_model_count} sampled frame(s) have unknown model metadata; use the camera override only when you know the sensor.` : "",
-      "Position and attitude are read per frame during calibration; camera intrinsics remain a documented/learned estimate unless independently calibrated.",
+      `GPS tags: ${result.gps_tagged_files || 0}; yaw/pitch tags: ${result.attitude_tagged_files || 0}; relative AGL tags: ${result.agl_tagged_files || 0}.`,
+      result.unknown_model_count ? `${result.unknown_model_count} sampled image(s) have unknown camera model metadata; provide a model/optics override when needed.` : "",
+      result.metadata_errors?.length ? `Metadata issues: ${result.metadata_errors.slice(0, 3).map((item) => item.file + ": " + item.reason).join(" | ")}` : "",
+      "GPS coordinates from metadata or TIFF georeferencing are used per frame. Missing AGL/pitch/roll/yaw values must be supplied through editable fallback fields; absolute GPS altitude is not treated as AGL.",
+      "Temperature data is preserved as float32 °C; camera intrinsics use approved calibration, documented specs, or the editable manual focal value.",
     ].filter(Boolean).join("\n");
-    if (result.recommendation && result.recommendation !== "UNKNOWN" && !result.mixed_camera_models) {
+    if (result.recommendation && !result.recommendation.startsWith("Mixed") && !result.mixed_camera_models) {
       const cameraSelect = document.getElementById("set-camera-model");
-      if (cameraSelect && cameraSelect.value === "auto") cameraSelect.dataset.detectedModel = result.recommendation;
+      if (cameraSelect && cameraSelect.value.trim().toLowerCase() === "auto") cameraSelect.value = result.recommendation;
     }
   } catch (error) {
-    summary.textContent = `Camera detection could not be completed: ${error.message}. The processing pipeline will still validate metadata during ingestion.`;
+    summary.textContent = `Camera detection could not be completed: ${error.message}. The processing pipeline will validate the full metadata before running.`;
   }
 }
 
