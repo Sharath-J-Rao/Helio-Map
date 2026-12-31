@@ -19,6 +19,7 @@ Single clear production path (Python + OpenCV + SciPy + GDAL):
 """
 
 import argparse
+import atexit
 import datetime
 import hashlib
 import json
@@ -46,6 +47,26 @@ from scipy.ndimage import distance_transform_edt
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
 from scipy.spatial import cKDTree
+
+try:
+    from .diagnostics_report import generate_quality_report
+except ImportError:  # direct Windows script execution
+    from diagnostics_report import generate_quality_report
+
+
+class _TeeStream:
+    """Duplicate pipeline output to the console and its per-run persistent log."""
+    def __init__(self, *streams):
+        self.streams = streams
+    def write(self, value):
+        for stream in self.streams:
+            stream.write(value)
+        return len(value)
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+    def isatty(self):
+        return any(getattr(stream, "isatty", lambda: False)() for stream in self.streams)
 
 try:
     from .geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
@@ -559,6 +580,10 @@ def main() -> None:
     files_dir = ROOT_DIR / "files"
     safe_run_id, out_dir = resolve_unique_run_dir(files_dir / "outputs", args.run_id, args.overwrite)
     quar_path = out_dir / "quarantined_frames.json"
+    log_handle = (out_dir / "pipeline.log").open("a", encoding="utf-8", buffering=1)
+    sys.stdout = _TeeStream(sys.stdout, log_handle)
+    sys.stderr = _TeeStream(sys.stderr, log_handle)
+    atexit.register(log_handle.close)
     cache_dir = Path(args.cache_dir) if args.cache_dir else (files_dir / "cache" / "decoded_hashed")
     cache_dir.mkdir(parents=True, exist_ok=True)
     # Validate/clamp radiometry parameters to DJI Thermal SDK v1.7 supported bounds
@@ -965,6 +990,7 @@ def main() -> None:
     err0 = np.array([], dtype=np.float64)
     err1 = np.array([], dtype=np.float64)
     pruned_ties = 0
+    ba_tie_i, ba_tie_j = tie_i, tie_j
     if len(tie_i) >= 10:
         print("[4/6] Running 2-stage 3-DOF + global-scale Bundle Adjustment…", flush=True)
         c0, s0 = np.cos(x0[2 : 3 * n : 3]), np.sin(x0[2 : 3 * n : 3])
@@ -978,7 +1004,8 @@ def main() -> None:
         keep = e1 <= max(0.35, 3.5 * float(np.median(e1)))
         pruned_ties = int((~keep).sum())
         if int(keep.sum()) >= 10:
-            opt3, err1 = solve_ba(tie_i[keep], tie_j[keep], tie_pi[keep], tie_pj[keep], opt1)
+            ba_tie_i, ba_tie_j = tie_i[keep], tie_j[keep]
+            opt3, err1 = solve_ba(ba_tie_i, ba_tie_j, tie_pi[keep], tie_pj[keep], opt1)
         else:
             opt3, err1 = opt1, e1
     else:
@@ -988,6 +1015,43 @@ def main() -> None:
     yaws_opt = np.degrees(opt3[2 : 3 * n : 3])
     r_c2ws = [build_r_c2w(yaws_opt[i], pitch[i], roll[i]) for i in range(n)]
     gps_shift = np.hypot(centers[:, 0] - le, centers[:, 1] - ln)
+
+    # Capture row/frame diagnostics while all matching and calibration arrays are resident.
+    tie_incidence = np.bincount(np.concatenate([ba_tie_i, ba_tie_j]), minlength=n) if len(ba_tie_i) else np.zeros(n, dtype=np.int64)
+    report_frame_records = []
+    for frame_idx, row in enumerate(rows):
+        report_frame_records.append({
+            "frame_index": frame_idx, "file_name": row["FileName"],
+            "latitude": row.get("GPSLatitude"), "longitude": row.get("GPSLongitude"),
+            "relative_altitude_m": row.get("RelativeAltitude"),
+            "gps_easting_m": float(orig_e + le[frame_idx]),
+            "gps_northing_m": float(orig_n + ln[frame_idx]),
+            "optimized_easting_m": float(orig_e + centers[frame_idx, 0]),
+            "optimized_northing_m": float(orig_n + centers[frame_idx, 1]),
+            "optimized_altitude_m": float(centers[frame_idx, 2]),
+            "yaw_deg": float(yaw[frame_idx]), "optimized_yaw_deg": float(yaws_opt[frame_idx]),
+            "pitch_deg": float(pitch[frame_idx]), "roll_deg": float(roll[frame_idx]),
+            "gps_shift_m": float(gps_shift[frame_idx]),
+            "keypoint_count": int(len(kps_px[frame_idx])) if kps_px[frame_idx] is not None else 0,
+            "matched_pair_degree": int(deg[frame_idx]),
+            "accepted_tie_count": int(tie_incidence[frame_idx]),
+            "rendered": bool(frame_idx in render_indices) if "render_indices" in locals() else not bool(near_turn[frame_idx]),
+        })
+    residual_for_ties = err1 if len(err1) == len(ba_tie_i) else np.array([], dtype=np.float64)
+    report_tie_records = []
+    if len(ba_tie_i):
+        pair_keys = sorted(set(zip(ba_tie_i.tolist(), ba_tie_j.tolist())))
+        for frame_i, frame_j in pair_keys:
+            mask_pair = (ba_tie_i == frame_i) & (ba_tie_j == frame_j)
+            pair_residual = residual_for_ties[mask_pair] if len(residual_for_ties) == len(ba_tie_i) else np.array([])
+            report_tie_records.append({
+                "frame_i": int(frame_i), "file_i": rows[int(frame_i)]["FileName"],
+                "frame_j": int(frame_j), "file_j": rows[int(frame_j)]["FileName"],
+                "accepted_ties": int(mask_pair.sum()),
+                "residual_median_cm": round(float(np.median(pair_residual) * 100), 3) if len(pair_residual) else None,
+                "residual_p90_cm": round(float(np.percentile(pair_residual, 90) * 100), 3) if len(pair_residual) else None,
+                "residual_max_cm": round(float(np.max(pair_residual) * 100), 3) if len(pair_residual) else None,
+            })
 
     # Reuse accepted ties/solved poses; no extra image decoding or feature matching.
     t_surface = time.time()
@@ -1017,6 +1081,11 @@ def main() -> None:
     else:
         surface_diagnostics["status"] = "flat_fallback_disabled_or_insufficient_ties"
     timings["surface3d_s"] = round(time.time() - t_surface, 2)
+    if sparse_surface is not None:
+        z_supported = sparse_surface["height_m"][sparse_surface["support"]]
+        surface_diagnostics["height_min_m"] = round(float(np.min(z_supported)), 3) if len(z_supported) else None
+        surface_diagnostics["height_median_m"] = round(float(np.median(z_supported)), 3) if len(z_supported) else None
+        surface_diagnostics["height_max_m"] = round(float(np.max(z_supported)), 3) if len(z_supported) else None
     timings["bundle_adjust_s"] = round(time.time() - t4, 2)
     if len(err1) > 0:
         print(
@@ -1302,6 +1371,18 @@ def main() -> None:
         "vertical_datum": "RelativeAltitudeAGL with sparse reconstructed surface" if sparse_surface is not None else "RelativeAltitudeAGL (flat-plane fallback)",
         "surface_3d": surface_diagnostics,
         "frames_ingested": n,
+        "sensor_models": sorted({str(row.get("Model", "unknown")) for row in rows}),
+        "image_width": int(fw), "image_height": int(fh),
+        "camera_intrinsics": {"fx_px": float(fx), "cx_px": float(cx), "cy_px": float(cy), "k1": float(k1)},
+        "processing_settings": {"workers": int(args.workers), "max_features": int(args.max_features),
+                                "ties_per_pair": int(args.ties_per_pair), "gps_gate_m": float(args.gps_gate_m),
+                                "matcher": args.matcher, "gsd_m": float(gsd),
+                                "surface_model": args.surface_model, "surface_max_ties": int(args.surface_max_ties),
+                                "surface_resolution_m": float(args.surface_resolution_m),
+                                "surface_support_radius_m": float(args.surface_support_radius_m),
+                                "debug_layers": bool(args.debug_layers)},
+        "frame_diagnostics_rows": len(report_frame_records),
+        "tie_network_edges": len(report_tie_records),
         "frames_quarantined": len(quar_entries),
         "connected_components": num_comps,
         "tie_observations": int(len(tie_i)),
@@ -1312,6 +1393,8 @@ def main() -> None:
         "residual_after_p90_cm": round(float(np.percentile(err1, 90) * 100), 2) if len(err1) > 0 else None,
         "residual_after_p99_cm": round(float(np.percentile(err1, 99) * 100), 2) if len(err1) > 0 else None,
         "gps_shift_median_m": round(float(np.median(gps_shift)), 3),
+        "gps_shift_p90_m": round(float(np.percentile(gps_shift, 90)), 3),
+        "gps_shift_p99_m": round(float(np.percentile(gps_shift, 99)), 3),
         "gps_shift_max_m": round(float(gps_shift.max()), 3),
         "cog_validated_externally": False,
         "sample_transfer": {
@@ -1341,10 +1424,34 @@ def main() -> None:
     save_preview(blend, out_dir / "preview_blend.png", f"Helio Map v1.0 — {safe_run_id} (viewable ortho, ±{collar_px}px seam blend)")
 
     timings["cog_package_s"] = round(time.time() - t6, 2)
-    timings["total_s"] = round(time.time() - t_all, 2)
+    memmap_stats = _raw_memmap_for_frame.cache_info()
     manifest = json.loads(man_path.read_text(encoding="utf-8"))
+    manifest["raw_memmap_cache"] = {
+        "hits": int(memmap_stats.hits), "misses": int(memmap_stats.misses),
+        "max_open_frames": int(memmap_stats.maxsize or 0),
+        "currently_cached_frames": int(memmap_stats.currsize),
+    }
     manifest["timings_s"] = timings
     man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    t_report = time.time()
+    report_artifacts = generate_quality_report(
+        out_dir, manifest, frame_records=report_frame_records,
+        tie_records=report_tie_records, log_path=out_dir / "pipeline.log",
+    )
+    timings["report_generation_s"] = round(time.time() - t_report, 2)
+    timings["total_s"] = round(time.time() - t_all, 2)
+    manifest["timings_s"] = timings
+    manifest["report_artifacts"] = report_artifacts
+    manifest["raw_memmap_cache"] = {
+        "hits": int(memmap_stats.hits), "misses": int(memmap_stats.misses),
+        "max_open_frames": int(memmap_stats.maxsize or 0),
+        "currently_cached_frames": int(memmap_stats.currsize),
+    }
+    man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (out_dir / "diagnostics.json").write_text(
+        json.dumps({**json.loads((out_dir / "diagnostics.json").read_text(encoding="utf-8")),
+                    "manifest": manifest}, indent=2), encoding="utf-8")
 
     print(
         f"DONE in {timings['total_s']}s -> {out_dir} | cog_valid=True | "
