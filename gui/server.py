@@ -971,8 +971,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": "Invalid relative file path"}, 400)
             if any(":" in part or part.startswith(".") for part in rel.parts):
                 return self._send_json({"error": "Invalid path component"}, 400)
-            if rel.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff"):
-                return self._send_json({"error": f"Unsupported image extension: {rel.suffix}"}, 415)
+            if rel.suffix.lower() not in (".jpg", ".jpeg"):
+                return self._send_json({"error": f"Only DJI R-JPEG/JPEG thermal frames are currently supported by the production decoder; unsupported extension: {rel.suffix}"}, 415)
             length = int(self.headers.get("Content-Length", "0"))
             max_file = 4 * 1024 * 1024 * 1024
             if length <= 0 or length > max_file:
