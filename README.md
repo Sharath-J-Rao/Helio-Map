@@ -40,6 +40,10 @@ Double-click **`launch_gui.bat`** (opens `http://127.0.0.1:8765/`):
 - **Alignment residuals:** median `7.72 cm`, p90 `19.89 cm`, p99 `32.45 cm` (down from `89.09 cm` telemetry-only).
 - **Runtime (cached decode):** `72.3 s` (`matching: 25.0 s`). **Note:** scaling linearly, `3,000` frames would take `~12 min` *before* decoding — the `< 10 min` target for `3,000` frames is **not** achieved yet.
 
+## Lightweight 3D surface construction
+
+The default `sparse-3d` mode triangulates a deterministic cap of already accepted image ties using the existing solved camera poses. It builds a compact median-height grid and applies reconstructed heights only near observed cells; unsupported areas use the flat-ground fallback. It adds no image decoding, feature extraction, dense matching, GPU requirement, or new runtime dependency. Use `--surface-model flat` to disable it. The manifest records `surface3d_s` and triangulation support metrics.
+
 ## Current honest limitations
 
 - Uses a **2D flat-plane `3-DOF + global scale`** solver — not yet full 6-DOF 3D SfM + dense DSM like Pix4D/Metashape, so tilted single-axis tracker rows can still show small edge steps/splits across opposite-direction strips.
