@@ -70,6 +70,22 @@ def file_sha256_short(path: Path) -> str:
     return h.hexdigest()[:16]
 
 
+
+
+def decoded_frame_path(row: dict, raw_paths: dict[str, Path]) -> Path:
+    """Resolve a decoded frame by its unique full source path, never basename."""
+    source_file = row.get("SourceFile")
+    if not source_file:
+        raise KeyError("Frame metadata is missing SourceFile; cannot resolve decoded cache entry.")
+    try:
+        return raw_paths[source_file]
+    except KeyError as exc:
+        raise KeyError(
+            f"Decoded cache has no entry for source frame {source_file!r}; "
+            "cache keys must be full source paths."
+        ) from exc
+
+
 def settings_hash(emissivity: float, reflected_temp: float, humidity: float, distance: float) -> str:
     payload = f"e={emissivity:.4f}|r={reflected_temp:.2f}|h={humidity:.2f}|d={distance:.2f}|fmt=float32"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
@@ -338,7 +354,7 @@ def estimate_along_track_lag_m(
     sel = np.concatenate([pos_sel, neg_sel])
 
     frames_raw = {
-        int(i): np.fromfile(raw_paths[rows[int(i)]["SourceFile"]], dtype=np.float32).reshape((fh, fw))  # avoid collisions
+        int(i): np.fromfile(decoded_frame_path(rows[int(i)], raw_paths), dtype=np.float32).reshape((fh, fw))  # avoid collisions
         for i in sel
     }
     frames_r = {int(i): build_r_c2w(yaw[int(i)], pitch[int(i)], roll[int(i)]) for i in sel}
@@ -454,25 +470,28 @@ def run_cog_validation(src: Path, dst: Path, geo_path: Path, overview_resamp: st
 
 
 def save_preview(arr: np.ndarray, path: Path, title: str, cmap_name: str = "inferno") -> None:
+    """Save previews on a fixed canvas so products share the same pixel grid and crop."""
     vis = np.where(arr == NODATA, np.nan, arr)
     valid = vis[np.isfinite(vis)]
     if valid.size == 0:
         return
     p2, p98 = np.percentile(valid, [2, 98])
-    fig, ax = plt.subplots(figsize=(8.5, 7), dpi=130)
-    fig.patch.set_facecolor("#151821")
+    fig = plt.figure(figsize=(8.5, 7), dpi=130, facecolor="#151821")
+    # Fixed axes avoid title length / tight-bbox changes shifting the orthomosaic
+    # between measured and display-blended previews of the same raster grid.
+    ax = fig.add_axes([0.055, 0.075, 0.70, 0.835])
+    cax = fig.add_axes([0.805, 0.16, 0.035, 0.68])
     ax.set_facecolor("#151821")
     cmap = plt.get_cmap(cmap_name).copy()
     cmap.set_bad(color="#151821")
-    im = ax.imshow(vis, cmap=cmap, vmin=p2, vmax=p98)
-    cb = plt.colorbar(im, ax=ax, shrink=0.78)
+    im = ax.imshow(vis, cmap=cmap, vmin=p2, vmax=p98, interpolation="nearest")
+    cb = fig.colorbar(im, cax=cax)
     cb.set_label("Temperature (°C, p2–p98 stretch)", color="#edf1f7")
     cb.ax.yaxis.set_tick_params(color="#edf1f7")
-    plt.setp(plt.getp(cb.ax.axes, "yticklabels"), color="#edf1f7")
-    ax.set_title(title, color="#edf1f7")
+    plt.setp(cb.ax.get_yticklabels(), color="#edf1f7")
+    ax.set_title(title, color="#edf1f7", fontsize=10, pad=8)
     ax.axis("off")
-    plt.tight_layout()
-    plt.savefig(path, bbox_inches="tight", facecolor="#151821")
+    fig.savefig(path, facecolor=fig.get_facecolor())
     plt.close(fig)
 
 
@@ -568,7 +587,7 @@ def main() -> None:
             ok, dst, nbytes = fut.result()
             if ok:
                 r["ImageWidth"], r["ImageHeight"] = (1280, 1024) if nbytes == 1280 * 1024 * 4 else (640, 512)
-                raw_paths[r["SourceFile"]] = dst  # avoid collisions
+                raw_paths[r["SourceFile"]] = dst  # unique full-path cache key
                 kept_rows.append(r)
             else:
                 quar_entries.append({"file_name": r["FileName"], "reason": "dji_sdk_decode_failed_or_missing"})
@@ -631,7 +650,7 @@ def main() -> None:
 
     def _extract_one(idx_r):
         idx_, r_ = idx_r
-        raw = np.fromfile(raw_paths[r_["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+        raw = np.fromfile(decoded_frame_path(r_, raw_paths), dtype=np.float32).reshape((fh, fw))
         p2, p98 = np.percentile(raw, [2, 98])
         lin_f32 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
         u8 = apply_wallis_filter(lin_f32, win=31, target_mean=127.0, target_std=50.0, c=0.85, b=0.75)
@@ -718,8 +737,8 @@ def main() -> None:
         if periodic_risk or mad > 0.30 or math.hypot(de_m, dn_m) > args.gps_gate_m:
             return None
         # Compute inter-frame temperature differences at matched tie points (Section 2)
-        ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[rows[i]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
-        rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(raw_paths[rows[j]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+        ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[i], raw_paths), dtype=np.float32).reshape((fh, fw))
+        rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[j], raw_paths), dtype=np.float32).reshape((fh, fw))
         ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tdiffs = np.abs(ti_vals - tj_vals)
@@ -763,11 +782,11 @@ def main() -> None:
                 ui_e = wallis_cache_mem[i] if wallis_cache_mem else None
                 uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
                 if ui_e is None:
-                    r_tmp = np.fromfile(raw_paths[rows[i]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+                    r_tmp = np.fromfile(decoded_frame_path(rows[i], raw_paths), dtype=np.float32).reshape((fh, fw))
                     p2, p98 = np.percentile(r_tmp, [2, 98])
                     ui_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 if uj_e is None:
-                    r_tmp = np.fromfile(raw_paths[rows[j]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+                    r_tmp = np.fromfile(decoded_frame_path(rows[j], raw_paths), dtype=np.float32).reshape((fh, fw))
                     p2, p98 = np.percentile(r_tmp, [2, 98])
                     uj_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 mk0, mk1 = match_pair_eloftr(sess, ui_e, uj_e, max_matches=128)
@@ -795,8 +814,8 @@ def main() -> None:
                 mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
                 if detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n) or mad > 0.30:
                     continue
-                ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[rows[i]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
-                rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(raw_paths[rows[j]["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+                ri = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[i], raw_paths), dtype=np.float32).reshape((fh, fw))
+                rj = raw_cache_mem[j] if raw_cache_mem else np.fromfile(decoded_frame_path(rows[j], raw_paths), dtype=np.float32).reshape((fh, fw))
                 ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
@@ -1011,7 +1030,7 @@ def main() -> None:
 
     for i in render_indices:
         r = rows[i]
-        raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[r["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+        raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(r, raw_paths), dtype=np.float32).reshape((fh, fw))
         b = boxes[i]
         x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
         x1_ = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
@@ -1121,7 +1140,7 @@ def main() -> None:
             y1_ = min(H_px, int(math.ceil((max_n - b[:, 1].min()) / gsd)))
             if x1_ <= x0_ or y1_ <= y0_ or not in_collar[y0_:y1_, x0_:x1_].any():
                 continue
-            raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(raw_paths[r["SourceFile"]], dtype=np.float32).reshape((fh, fw))
+            raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(r, raw_paths), dtype=np.float32).reshape((fh, fw))
             gx, gy = np.meshgrid(np.arange(x0_, x1_), np.arange(y0_, y1_))
             we = (min_e + (gx + 0.5) * gsd).astype(np.float32)
             wn = (max_n - (gy + 0.5) * gsd).astype(np.float32)
