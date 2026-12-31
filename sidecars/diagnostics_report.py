@@ -138,6 +138,17 @@ def generate_quality_report(
             except OSError:
                 pass
 
+    log_text = ""
+    if log_path and Path(log_path).exists():
+        try:
+            with Path(log_path).open("rb") as stream:
+                stream.seek(max(0, Path(log_path).stat().st_size - 262144))
+                log_text = stream.read().decode("utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+    log_lines = [line.strip() for line in log_text.splitlines() if line.strip()]
+    log_signals = [line for line in log_lines if any(token in line.lower() for token in ("[warn]", "warning", "error", "traceback", "exception", "failed"))]
+
     diagnostics = {
         "schema_version": "1.0",
         "run_id": manifest.get("run_id", run_dir.name),
@@ -151,6 +162,8 @@ def generate_quality_report(
         "valid_pixel_percent": valid_pct,
         "artifacts": artifacts,
         "log_file_present": bool(log_path and Path(log_path).exists()),
+        "runtime_log_signals": log_signals[-100:],
+        "log_tail": log_lines[-80:],
         "debug_bundle_contents": [
             "diagnostics.json", "run_manifest.json", "grid_georef.json",
             "frame_diagnostics.csv", "camera_poses.csv", "tie_network.csv",
@@ -322,18 +335,13 @@ img{{max-width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px}}a{{c
         "quality_report.html", "quality_report.pdf", "pipeline.log",
         "quarantined_frames.json", "preview_measured.png", "preview_blend.png",
     ]
-    if log_path and Path(log_path).exists():
-        include.append(str(Path(log_path)))
+    include.extend(path.name for path in run_dir.iterdir()
+                   if path.is_file() and path.suffix.lower() in (".json", ".csv", ".log", ".png", ".html", ".pdf"))
     with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
-        for name in include:
-            candidate = Path(name)
-            if candidate.is_absolute():
-                if candidate.exists():
-                    archive.write(candidate, "pipeline.log")
-                continue
-            source = run_dir / candidate
-            if source.exists() and source.is_file():
-                archive.write(source, candidate.name)
+        for name in sorted(set(include)):
+            source = run_dir / name
+            if source.exists() and source.is_file() and source.name != bundle_path.name:
+                archive.write(source, source.name)
     return {
         "report_html": "quality_report.html",
         "report_pdf": "quality_report.pdf" if pdf_path.exists() else None,
@@ -369,10 +377,12 @@ def refresh_debug_bundle(run_dir: Path, log_path: Path | None = None) -> None:
         "quarantined_frames.json", "preview_measured.png", "preview_blend.png",
     ]
     bundle = run_dir / "debug_bundle.zip"
+    include.extend(path.name for path in run_dir.iterdir()
+                   if path.is_file() and path.suffix.lower() in (".json", ".csv", ".log", ".png", ".html", ".pdf"))
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
-        for name in include:
+        for name in sorted(set(include)):
             src = run_dir / name
-            if src.exists() and src.is_file():
+            if src.exists() and src.is_file() and src.name != bundle.name:
                 archive.write(src, name)
         if log_path and Path(log_path).exists() and Path(log_path).resolve() != (run_dir / "pipeline.log").resolve():
             archive.write(log_path, "pipeline.log")
@@ -381,17 +391,33 @@ def write_failure_bundle(run_dir: Path, run_id: str, return_code: int, log_path:
     """Preserve failure context even when the processing pipeline exits early."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
+    log_text = ""
+    if log_path and Path(log_path).exists():
+        try:
+            with Path(log_path).open("rb") as stream:
+                stream.seek(max(0, Path(log_path).stat().st_size - 262144))
+                log_text = stream.read().decode("utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+    tail = [line.strip() for line in log_text.splitlines() if line.strip()]
     failure = {
         "run_id": run_id, "status": "failed", "return_code": return_code,
         "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "environment": {"python": sys.version, "platform": platform.platform(), "packages": _package_versions()},
         "log_file": str(log_path) if log_path else None,
+        "error_lines": [line for line in tail if any(token in line.lower() for token in ("error", "exception", "traceback", "failed"))][-100:],
+        "log_tail": tail[-100:],
     }
     (run_dir / "failure_diagnostics.json").write_text(json.dumps(failure, indent=2), encoding="utf-8")
     with zipfile.ZipFile(run_dir / "debug_bundle.zip", "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
         archive.write(run_dir / "failure_diagnostics.json", "failure_diagnostics.json")
         if log_path and Path(log_path).exists():
             archive.write(log_path, "pipeline.log")
+        for name in ("run_manifest.json", "grid_georef.json", "quarantined_frames.json",
+                     "preview_measured.png", "preview_blend.png", "frame_diagnostics.csv", "tie_network.csv"):
+            evidence = run_dir / name
+            if evidence.exists() and evidence.is_file():
+                archive.write(evidence, name)
         quarantine = run_dir / "quarantined_frames.json"
         if quarantine.exists():
             archive.write(quarantine, "quarantined_frames.json")
