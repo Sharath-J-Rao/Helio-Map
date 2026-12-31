@@ -49,6 +49,11 @@ from scipy.sparse import lil_matrix
 from scipy.spatial import cKDTree
 
 try:
+    from .camera_profiles import normalize_model, PROFILES as CAMERA_PROFILES, nominal_fx_px
+except ImportError:  # direct Windows script execution
+    from camera_profiles import normalize_model, PROFILES as CAMERA_PROFILES, nominal_fx_px
+
+try:
     from .diagnostics_report import generate_quality_report, refresh_debug_bundle
 except ImportError:  # direct Windows script execution
     from diagnostics_report import generate_quality_report, refresh_debug_bundle
@@ -174,7 +179,19 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
         return None, {"file_name": fp.name, "reason": f"low_altitude={rel_alt:.2f}m"}
     if pitch > -85.0:
         return None, {"file_name": fp.name, "reason": f"oblique_pitch={pitch:.2f}deg, rel_alt={rel_alt:.2f}m"}
-    model = get_xmp_value(xmp, "tiff:Model") or get_xmp_value(xmp, "drone-dji:Model") or "M3T"
+    model_raw = (get_xmp_value(xmp, "tiff:Model") or get_xmp_value(xmp, "drone-dji:Model")
+                 or get_xmp_value(xmp, "exif:Model") or get_xmp_value(xmp, "Camera:Model"))
+    model = normalize_model(model_raw)
+    profile = CAMERA_PROFILES.get(model, {})
+    width_raw = (get_xmp_value(xmp, "tiff:ImageWidth") or get_xmp_value(xmp, "exif:PixelXDimension")
+                 or get_xmp_value(xmp, "drone-dji:ImageWidth"))
+    height_raw = (get_xmp_value(xmp, "tiff:ImageLength") or get_xmp_value(xmp, "exif:PixelYDimension")
+                  or get_xmp_value(xmp, "drone-dji:ImageHeight"))
+    try:
+        image_width = int(width_raw) if width_raw else int(profile.get("width") or 0)
+        image_height = int(height_raw) if height_raw else int(profile.get("height") or 0)
+    except (TypeError, ValueError):
+        image_width, image_height = int(profile.get("width") or 0), int(profile.get("height") or 0)
     return {
         "SourceFile": str(fp).replace("\\", "/"),
         "FileName": fp.name,
@@ -185,8 +202,9 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
         "GimbalPitchDegree": pitch,
         "GimbalRollDegree": roll,
         "Model": model,
-        "ImageWidth": 1280 if "H30T" in model.upper() else 640,
-        "ImageHeight": 1024 if "H30T" in model.upper() else 512,
+        "ModelRaw": model_raw or "unknown",
+        "ImageWidth": image_width,
+        "ImageHeight": image_height,
     }, None
 
 
@@ -552,7 +570,11 @@ def main() -> None:
     parser.add_argument("--surface-max-ties", type=int, default=12000)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--fx", type=float, default=758.33)
+    parser.add_argument("--fx", type=float, default=758.33, help="Manual fallback focal length in pixels at 640-pixel thermal width")
+    parser.add_argument("--fx-source", choices=("auto", "spec", "manual"), default="auto")
+    parser.add_argument("--camera-model", default="auto", help="Use auto to detect the thermal camera from XMP; otherwise explicit override")
+    parser.add_argument("--profiles-dir", default="files/calibration_profiles")
+    parser.add_argument("--use-calibration-memory", action="store_true")
     parser.add_argument("--k1", type=float, default=-0.20)
     parser.add_argument("--gps-gate-m", type=float, default=2.2)
     parser.add_argument("--emissivity", type=float, default=0.95)
@@ -657,10 +679,50 @@ def main() -> None:
     orig_e, orig_n = float(e_p.mean()), float(n_p.mean())
     le, ln = e_p - orig_e, n_p - orig_n
 
-    fw, fh = rows[0]["ImageWidth"], rows[0]["ImageHeight"]
+    frame_dimensions = {(int(r["ImageWidth"]), int(r["ImageHeight"])) for r in rows}
+    if len(frame_dimensions) != 1:
+        raise SystemExit(f"Mixed thermal resolutions in one flight are not supported safely: {sorted(frame_dimensions)}. Split the flight by sensor/resolution.")
+    fw, fh = next(iter(frame_dimensions))
+    detected_models = sorted({normalize_model(r.get("Model")) for r in rows})
+    detected_models = [m for m in detected_models if m != "UNKNOWN"]
+    camera_override = normalize_model(args.camera_model) if args.camera_model and args.camera_model.lower() != "auto" else "UNKNOWN"
+    if camera_override != "UNKNOWN":
+        camera_model = camera_override
+        camera_model_source = "explicit GUI/CLI override"
+    elif len(detected_models) == 1:
+        camera_model = detected_models[0]
+        camera_model_source = "XMP majority (all known frames agree)"
+    elif len(detected_models) > 1:
+        raise SystemExit(f"Mixed camera models detected in one flight: {detected_models}. Split by camera or select an explicit override.")
+    else:
+        camera_model = "UNKNOWN"
+        camera_model_source = "unknown; manual optics fallback required"
+    profiles_dir = Path(args.profiles_dir)
+    if not profiles_dir.is_absolute():
+        profiles_dir = (Path(__file__).resolve().parent.parent / profiles_dir).resolve()
+    learned_profile = None
+    if args.use_calibration_memory and camera_model != "UNKNOWN":
+        try:
+            from calibration_memory import load_profile
+            learned_profile = load_profile(camera_model, profiles_dir)
+        except Exception as exc:
+            print(f"      [warn] Learned camera profile unavailable: {type(exc).__name__}: {exc}", flush=True)
+    spec_fx, spec_fx_source = nominal_fx_px(camera_model, fw, fh)
+    if args.fx_source == "manual":
+        fx = float(args.fx) * (fw / 640.0)
+        fx_source = "manual fallback value scaled to decoded image width"
+    elif spec_fx is not None:
+        fx = float(spec_fx)
+        fx_source = spec_fx_source
+    else:
+        fx = float(args.fx) * (fw / 640.0)
+        fx_source = "manual fallback; no manufacturer thermal DFOV available for this model"
+        if args.fx_source == "spec":
+            print(f"      [warn] No documented thermal DFOV for {camera_model}; using configured manual fx fallback.", flush=True)
     cx, cy = fw * 0.5, fh * 0.5
-    fx = args.fx * (fw / 640.0)
-    k1 = args.k1
+    k1 = float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1)
+    print(f"      Camera: {camera_model} ({camera_model_source}); optics fx={fx:.3f}px ({fx_source}); k1={k1:.5f}" +
+          (f"; approved profile learned from {learned_profile.get('runs_learned', 0)} run(s)" if learned_profile else ""), flush=True)
 
     is_turnaround = np.zeros(n, dtype=bool)
     for i in range(n):
@@ -1377,6 +1439,10 @@ def main() -> None:
         "surface_3d": surface_diagnostics,
         "frames_ingested": n,
         "sensor_models": sorted({str(row.get("Model", "unknown")) for row in rows}),
+        "camera_model_selected": camera_model,
+        "camera_model_source": camera_model_source,
+        "camera_optics_source": fx_source,
+        "learned_camera_profile": learned_profile,
         "image_width": int(fw), "image_height": int(fh),
         "camera_intrinsics": {"fx_px": float(fx), "cx_px": float(cx), "cy_px": float(cy), "k1": float(k1)},
         "source_code_sha256": {
