@@ -14,9 +14,11 @@ from heliomap_pipeline import (
     build_pitch_roll_matrix,
     build_r_c2w,
     detect_periodic_shift_risk,
+    select_balanced_pairs,
     settings_hash,
     undistort_norm,
 )
+from sfm_backend import parse_colmap_cameras_txt, parse_colmap_images_txt
 
 
 class TestPipelineHelpers(unittest.TestCase):
@@ -66,6 +68,30 @@ class TestPipelineHelpers(unittest.TestCase):
             de, dn = cy * e2 + sy * n2, -sy * e2 + cy * n2
             p_ba = np.array([de, dn]) * (-50.0 / u2)
             np.testing.assert_allclose(p_ba, p_render, atol=1e-12)
+
+    def test_select_balanced_pairs_reserves_cross_strip(self):
+        # Two parallel flight strips (northbound idx 0..4, southbound idx 5..9)
+        le = np.array([0, 0, 0, 0, 0, 4, 4, 4, 4, 4], dtype=np.float64)
+        ln = np.array([0, 2, 4, 6, 8, 8, 6, 4, 2, 0], dtype=np.float64)
+        yaw = np.array([0, 0, 0, 0, 0, 180, 180, 180, 180, 180], dtype=np.float64)
+        pairs, cross = select_balanced_pairs(le, ln, yaw, max_fp=5.0, max_along=2, max_cross=2)
+        self.assertGreater(len(pairs), 0)
+        self.assertGreater(len(cross), 0)
+        self.assertTrue(any(i < 5 <= j for i, j in cross))
+
+    def test_colmap_text_parsers(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "cameras.txt").write_text("# comment\n1 OPENCV 640 512 758 758 320 256 -0.2 0.01 0 0\n", encoding="utf-8")
+            (p / "images.txt").write_text(
+                "# header\n1 1 0 0 0 1 2 3 1 frame001.jpg\n0 0 -1\n", encoding="utf-8"
+            )
+            cams = parse_colmap_cameras_txt(p / "cameras.txt")
+            poses = parse_colmap_images_txt(p / "images.txt")
+            self.assertEqual(cams[1].model, "OPENCV")
+            np.testing.assert_allclose(poses["frame001.jpg"].rotation_w2c(), np.eye(3), atol=1e-12)
+            np.testing.assert_allclose(poses["frame001.jpg"].camera_center_world(), [-1.0, -2.0, -3.0], atol=1e-12)
 
 
 if __name__ == "__main__":
