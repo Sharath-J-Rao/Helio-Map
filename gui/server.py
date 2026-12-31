@@ -15,10 +15,11 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_PARENT = ROOT.parent
@@ -62,7 +63,14 @@ DEFAULT_SETTINGS = {
     "ties_per_pair": 8,
     "matcher": "sift",
     "geometry_backend": "internal",
-    "camera_model": "M3T",
+    "camera_model": "auto",
+    "fx_source": "auto",
+    "surface_model": "sparse-3d",
+    "surface_resolution_m": 2.0,
+    "surface_support_radius_m": 4.0,
+    "surface_min_ray_angle_deg": 2.0,
+    "surface_max_ray_gap_m": 0.75,
+    "surface_max_ties": 12000,
     "debug_layers": False,
     "use_calibration_memory": True,
     "auto_tune_enabled": True,
@@ -85,7 +93,10 @@ API_CATALOG = [
     ("POST", "/api/v1/tools/parity", "Run DJI/FLIR sensor parity harness on files/parity_samples/"),
     ("POST", "/api/v1/tools/benchmark", "Run Rust 512x512 tiled renderer determinism & throughput bench"),
     ("POST", "/api/v1/tools/reflection", "Run geometry-only solar glare probability check"),
-    ("POST", "/api/upload", "Upload R-JPEG frames into an isolated files/inputs/flight_*/ folder"),
+    ("POST", "/api/upload/start", "Create an isolated folder upload session"),
+    ("POST", "/api/upload/file", "Stream one image file to disk while preserving its folder-relative path"),
+    ("POST", "/api/upload/finish", "Finish an upload session and return file counts"),
+    ("POST", "/api/cameras/detect", "Identify camera model, resolution and GPS/attitude metadata from uploaded XMP"),
 ]
 
 
@@ -132,7 +143,20 @@ def _save_settings(incoming: dict) -> dict:
     s["geometry_backend"] = str(s.get("geometry_backend", "internal")).strip().lower()
     if s["geometry_backend"] not in ("internal", "colmap"):
         s["geometry_backend"] = "internal"
-    s["camera_model"] = str(s.get("camera_model", "M3T")).strip() or "M3T"
+    s["camera_model"] = str(s.get("camera_model", "auto")).strip() or "auto"
+    if s["camera_model"].lower() != "auto":
+        s["camera_model"] = re.sub(r"[^A-Za-z0-9 _.-]", "", s["camera_model"]).strip().upper()
+    s["fx_source"] = str(s.get("fx_source", "auto")).strip().lower()
+    if s["fx_source"] not in ("auto", "spec", "manual"):
+        s["fx_source"] = "auto"
+    s["surface_model"] = str(s.get("surface_model", "sparse-3d")).strip().lower()
+    if s["surface_model"] not in ("sparse-3d", "flat"):
+        s["surface_model"] = "sparse-3d"
+    s["surface_resolution_m"] = max(0.5, min(20.0, float(s.get("surface_resolution_m", 2.0))))
+    s["surface_support_radius_m"] = max(0.5, min(20.0, float(s.get("surface_support_radius_m", 4.0))))
+    s["surface_min_ray_angle_deg"] = max(0.5, min(30.0, float(s.get("surface_min_ray_angle_deg", 2.0))))
+    s["surface_max_ray_gap_m"] = max(0.01, min(5.0, float(s.get("surface_max_ray_gap_m", 0.75))))
+    s["surface_max_ties"] = max(100, min(50000, int(s.get("surface_max_ties", 12000))))
     s["debug_layers"] = bool(s.get("debug_layers", False))
     s["use_calibration_memory"] = bool(s.get("use_calibration_memory", True))
     s["auto_tune_enabled"] = bool(s.get("auto_tune_enabled", True))
@@ -485,7 +509,19 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
             "--distance", str(s["distance_m"]),
             "--seam-blend-px", str(s["seam_blend_px"]),
             "--workers", str(s["workers"]),
+            "--matcher", str(s["matcher"]),
+            "--camera-model", str(s.get("camera_model", "auto")),
+            "--fx-source", str(s.get("fx_source", "auto")),
+            "--surface-model", str(s.get("surface_model", "sparse-3d")),
+            "--surface-resolution-m", str(s.get("surface_resolution_m", 2.0)),
+            "--surface-support-radius-m", str(s.get("surface_support_radius_m", 4.0)),
+            "--surface-min-ray-angle-deg", str(s.get("surface_min_ray_angle_deg", 2.0)),
+            "--surface-max-ray-gap-m", str(s.get("surface_max_ray_gap_m", 0.75)),
+            "--surface-max-ties", str(s.get("surface_max_ties", 12000)),
+            "--profiles-dir", str(ROOT / s["profiles_dir"]) if not Path(s["profiles_dir"]).is_absolute() else s["profiles_dir"],
         ]  # match pipeline CLI
+        if s.get("use_calibration_memory", True):
+            cmd.append("--use-calibration-memory")
         if s.get("cache_dir"):
             cmd += ["--cache-dir", str(ROOT / s["cache_dir"]) if not Path(s["cache_dir"]).is_absolute() else s["cache_dir"]]
         if s.get("correct_offsets"):
@@ -902,6 +938,129 @@ class Handler(BaseHTTPRequestHandler):
                 JOB_STATE.update({"running": True, "stage": "Starting", "progress": 5, "log": [], "last_exit": None})
             threading.Thread(target=_run_job, args=(kind, gsd, dataset_id, limit), daemon=True).start()
             return self._send_json({"started": True, "kind": kind, "gsd": gsd, "dataset": dataset_id, "limit": limit})
+
+        if parsed.path == "/api/upload/start":
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 64 * 1024:
+                return self._send_json({"error": "Invalid upload-session request"}, 400)
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except json.JSONDecodeError:
+                return self._send_json({"error": "Invalid JSON in upload-session request"}, 400)
+            requested_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(body.get("folder_name") or "flight")).strip("_")[:40] or "flight"
+            upload_id = f"flight_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
+            flight_dir = (INPUTS_DIR / upload_id).resolve()
+            if INPUTS_DIR.resolve() not in flight_dir.parents:
+                return self._send_json({"error": "Invalid upload folder"}, 400)
+            flight_dir.mkdir(parents=True, exist_ok=False)
+            (flight_dir / ".upload_session.json").write_text(json.dumps({
+                "upload_id": upload_id, "requested_folder_name": requested_name,
+                "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "expected_files": int(body.get("file_count") or 0),
+            }, indent=2), encoding="utf-8")
+            return self._send_json({"upload_id": upload_id, "folder": str(flight_dir), "folder_name": flight_dir.name})
+
+        if parsed.path == "/api/upload/file":
+            qs = urllib.parse.parse_qs(parsed.query)
+            upload_id = (qs.get("upload_id") or [""])[0]
+            relative_name = (qs.get("path") or [""])[0]
+            if not re.fullmatch(r"flight_\d{8}_\d{6}_[a-f0-9]{12}", upload_id):
+                return self._send_json({"error": "Invalid upload session ID"}, 400)
+            rel = PurePosixPath(relative_name.replace("\\", "/"))
+            if rel.is_absolute() or not rel.parts or any(part in ("", ".", "..") for part in rel.parts):
+                return self._send_json({"error": "Invalid relative file path"}, 400)
+            if any(":" in part or part.startswith(".") for part in rel.parts):
+                return self._send_json({"error": "Invalid path component"}, 400)
+            if rel.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff"):
+                return self._send_json({"error": f"Unsupported image extension: {rel.suffix}"}, 415)
+            length = int(self.headers.get("Content-Length", "0"))
+            max_file = 4 * 1024 * 1024 * 1024
+            if length <= 0 or length > max_file:
+                return self._send_json({"error": "Invalid file size or file exceeds 4 GiB per-file limit"}, 413)
+            flight_dir = (INPUTS_DIR / upload_id).resolve()
+            target = (flight_dir.joinpath(*rel.parts)).resolve()
+            if INPUTS_DIR.resolve() not in flight_dir.parents or flight_dir not in target.parents:
+                return self._send_json({"error": "Upload path escapes the selected flight folder"}, 400)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(target.name + ".uploading")
+            remaining = length
+            try:
+                with temporary.open("wb") as stream:
+                    while remaining:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ConnectionError("Upload connection ended before file was complete")
+                        stream.write(chunk)
+                        remaining -= len(chunk)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, target)
+            except Exception as exc:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return self._send_json({"error": f"Could not save {rel.as_posix()}: {type(exc).__name__}: {exc}"}, 500)
+            return self._send_json({"saved": rel.as_posix(), "bytes": length, "upload_id": upload_id})
+
+        if parsed.path == "/api/upload/finish":
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 64 * 1024:
+                return self._send_json({"error": "Invalid upload completion request"}, 400)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            upload_id = str(body.get("upload_id") or "")
+            if not re.fullmatch(r"flight_\d{8}_\d{6}_[a-f0-9]{12}", upload_id):
+                return self._send_json({"error": "Invalid upload session ID"}, 400)
+            flight_dir = (INPUTS_DIR / upload_id).resolve()
+            if INPUTS_DIR.resolve() not in flight_dir.parents or not flight_dir.is_dir():
+                return self._send_json({"error": "Upload folder not found"}, 404)
+            valid_files = [p for p in flight_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")]
+            total_bytes = sum(p.stat().st_size for p in valid_files)
+            (flight_dir / ".upload_session.json").unlink(missing_ok=True)
+            return self._send_json({"upload_id": upload_id, "folder_name": upload_id,
+                                    "count": len(valid_files), "bytes": total_bytes})
+
+        if parsed.path == "/api/cameras/detect":
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 64 * 1024:
+                return self._send_json({"error": "Invalid camera detection request"}, 400)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            dataset_id = str(body.get("dataset_id") or "")
+            dataset = next((item for item in _discover_datasets() if item["id"] == dataset_id), None)
+            if dataset is None:
+                return self._send_json({"error": f"Dataset not found: {dataset_id}"}, 404)
+            try:
+                sys.path.insert(0, str(ROOT / "sidecars"))
+                from camera_profiles import inspect_image_metadata, normalize_model
+                folder = Path(dataset["path"])
+                image_paths = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"))[:128]
+                inspected = [inspect_image_metadata(p) for p in image_paths]
+                model_counts = {}
+                dimensions = {}
+                gps_count = attitude_count = 0
+                representative = []
+                for item in inspected:
+                    model = normalize_model(item.get("model"))
+                    model_counts[model] = model_counts.get(model, 0) + 1
+                    if item.get("width") and item.get("height"):
+                        key = f"{item['width']}x{item['height']}"
+                        dimensions[key] = dimensions.get(key, 0) + 1
+                    gps_count += int(item.get("latitude") is not None and item.get("longitude") is not None)
+                    attitude_count += int(item.get("gimbal_yaw_deg") is not None and item.get("gimbal_pitch_deg") is not None)
+                    if len(representative) < 5:
+                        representative.append({k: item.get(k) for k in ("file", "model", "width", "height", "latitude", "longitude", "relative_altitude_m", "gimbal_yaw_deg", "gimbal_pitch_deg", "gimbal_roll_deg")})
+                known_models = {k: v for k, v in model_counts.items() if k != "UNKNOWN"}
+                return self._send_json({
+                    "dataset_id": dataset_id, "folder": dataset["path"],
+                    "sampled_files": len(inspected), "model_counts": model_counts,
+                    "dimensions": dimensions, "unknown_model_count": model_counts.get("UNKNOWN", 0),
+                    "mixed_camera_models": len(known_models) > 1,
+                    "gps_tagged_files": gps_count, "attitude_tagged_files": attitude_count,
+                    "representative_frames": representative,
+                    "recommendation": next(iter(known_models)) if len(known_models) == 1 else ("Choose a camera override; dataset contains multiple/unknown models." if known_models or model_counts else "No thermal JPEG XMP metadata found.")
+                })
+            except Exception as exc:
+                return self._send_json({"error": f"Camera metadata inspection failed: {type(exc).__name__}: {exc}"}, 500)
 
         if parsed.path == "/api/upload":
             flight_dir = INPUTS_DIR / f"flight_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
