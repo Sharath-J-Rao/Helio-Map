@@ -14,6 +14,7 @@ from heliomap_pipeline import (
     build_pitch_roll_matrix,
     build_r_c2w,
     compute_edge_energy,
+    compute_unit_headings,
     detect_periodic_shift_risk,
     select_balanced_pairs,
     select_seam_lock_frame,
@@ -22,7 +23,7 @@ from heliomap_pipeline import (
     undistort_norm,
 )
 from sfm_backend import parse_colmap_cameras_txt, parse_colmap_images_txt
-from calibration_memory import evaluate_quality_gates, load_profile, update_profile_from_manifest
+from calibration_memory import evaluate_quality_gates, load_profile, suggest_next_settings, update_profile_from_manifest
 
 
 class TestPipelineHelpers(unittest.TestCase):
@@ -121,6 +122,16 @@ class TestPipelineHelpers(unittest.TestCase):
         sid = segment_flight_strips(le, ln, yaw, max_yaw_jump_deg=20.0, max_gap_m=25.0)
         np.testing.assert_array_equal(sid, [0, 0, 0, 1, 1, 1])
 
+    def test_compute_unit_headings(self):
+        le = np.array([0.0, 0.0, 0.0, 5.0, 5.0, 5.0], dtype=np.float64)
+        ln = np.array([0.0, 4.0, 8.0, 8.0, 4.0, 0.0], dtype=np.float64)
+        yaw = np.array([0.0, 0.0, 0.0, 180.0, 180.0, 180.0], dtype=np.float64)
+        is_turn = np.array([False, False, True, True, False, False])
+        ue, un = compute_unit_headings(le, ln, yaw, is_turn)
+        np.testing.assert_allclose(ue, 0.0, atol=1e-9)
+        np.testing.assert_allclose(un[:2], [1.0, 1.0], atol=1e-9)
+        np.testing.assert_allclose(un[4:], [-1.0, -1.0], atol=1e-9)
+
     def test_calibration_memory_gates_and_ema(self):
         import tempfile
         good = {
@@ -163,6 +174,19 @@ class TestPipelineHelpers(unittest.TestCase):
             self.assertTrue(updated2)
             self.assertEqual(prof2["runs_learned"], 2)
             self.assertAlmostEqual(prof2["pitch_bias_deg"], -0.84, places=4)
+
+    def test_suggest_next_settings(self):
+        cur = {"cross_strip_gate_m": 2.2, "gps_gate_m": 2.2, "max_features": 450, "ties_per_pair": 8, "correct_offsets": False}
+        disc = {
+            "run_id": "r1", "connected_components": 4, "cog_validated_externally": True, "rio_cogeo_valid": True,
+            "residual_after_median_cm": 9.0, "residual_after_p90_cm": 22.0, "gps_shift_median_m": 0.8,
+            "gps_shift_max_m": 2.0, "global_scale": 1.01, "sample_transfer": {"reproj_consistency_max_err_c": 0.0},
+            "radiometry": {"tie_temp_diff_median_c": 1.4},
+        }
+        out = suggest_next_settings(disc, cur)
+        self.assertFalse(out["quality_gate_passed"])
+        self.assertGreater(out["suggested_settings"]["cross_strip_gate_m"], 2.2)
+        self.assertTrue(out["suggested_settings"]["correct_offsets"])
 
 
 if __name__ == "__main__":

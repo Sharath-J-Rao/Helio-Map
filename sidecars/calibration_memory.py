@@ -174,6 +174,73 @@ def update_profile_from_manifest(
     return True, f"Updated calibration profile '{cam_key}' ({profile['runs_learned']} run(s) learned).", profile
 
 
+def suggest_next_settings(manifest: dict, current_settings: dict) -> dict:
+    """Closed-loop adaptive settings controller driven by measured orthomosaic quality.
+
+    Inspects actual run metrics (connectivity, residuals, GPS drift, tie temperature diff)
+    and returns concrete, bounded parameter updates plus human-readable reasons.
+    """
+    passed, checks = evaluate_quality_gates(manifest)
+    suggested: dict = {}
+    reasons: list[str] = []
+
+    comps = int(manifest.get("connected_components") or 0)
+    res_med = float(manifest.get("residual_after_median_cm") or 0.0)
+    res_p90 = float(manifest.get("residual_after_p90_cm") or 0.0)
+    gps_max = float(manifest.get("gps_shift_max_m") or 0.0)
+    rad = manifest.get("radiometry") or {}
+    t_med = float(rad.get("tie_temp_diff_median_c") or 0.0)
+
+    cg = float(current_settings.get("cross_strip_gate_m", 2.2))
+    gg = float(current_settings.get("gps_gate_m", 2.2))
+    mf = int(current_settings.get("max_features", 450))
+    tp = int(current_settings.get("ties_per_pair", 8))
+
+    if comps > 1:
+        new_cg = round(min(3.2, cg + 0.4), 2)
+        new_gg = round(min(3.5, gg + 0.3), 2)
+        if new_cg != cg:
+            suggested["cross_strip_gate_m"] = new_cg
+            reasons.append(f"Disconnected components ({comps} > 1) -> widen cross_strip_gate_m {cg} -> {new_cg} m")
+        if new_gg != gg:
+            suggested["gps_gate_m"] = new_gg
+            reasons.append(f"Disconnected components ({comps} > 1) -> widen gps_gate_m {gg} -> {new_gg} m")
+    elif res_med > 12.0 or res_p90 > 30.0:
+        new_cg = round(max(1.4, cg - 0.2), 2)
+        new_mf = min(900, mf + 100)
+        new_tp = min(14, tp + 2)
+        if new_cg != cg:
+            suggested["cross_strip_gate_m"] = new_cg
+            reasons.append(f"High residual (med={res_med:.1f}, p90={res_p90:.1f} cm) -> tighten cross_strip_gate_m {cg} -> {new_cg} m")
+        if new_mf != mf:
+            suggested["max_features"] = new_mf
+            reasons.append(f"High residual -> increase max_features {mf} -> {new_mf}")
+        if new_tp != tp:
+            suggested["ties_per_pair"] = new_tp
+            reasons.append(f"High residual -> increase ties_per_pair {tp} -> {new_tp}")
+
+    if gps_max > 3.0 and "gps_gate_m" not in suggested:
+        new_gg = round(max(1.4, gg - 0.2), 2)
+        if new_gg != gg:
+            suggested["gps_gate_m"] = new_gg
+            reasons.append(f"Large GPS shift (max={gps_max:.2f} m) -> tighten gps_gate_m {gg} -> {new_gg} m")
+
+    if t_med > 1.2 and not current_settings.get("correct_offsets", False):
+        suggested["correct_offsets"] = True
+        reasons.append(f"Inter-frame temp diff {t_med:.2f} C > 1.2 C -> enable correct_offsets")
+
+    if passed and not reasons:
+        reasons.append("All quality gates passed. No parameter change needed — ready to approve & learn.")
+
+    return {
+        "run_id": manifest.get("run_id"),
+        "quality_gate_passed": passed,
+        "quality_gate_details": checks,
+        "suggested_settings": suggested,
+        "reasons": reasons,
+    }
+
+
 def _cli() -> None:
     parser = argparse.ArgumentParser(description="Helio Map calibration memory manager")
     sub = parser.add_subparsers(dest="cmd", required=True)

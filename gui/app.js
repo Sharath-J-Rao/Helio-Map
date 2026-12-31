@@ -433,6 +433,23 @@ async function loadSettingsAndApis() {
     document.getElementById("set-gsd").value = s.gsd_default;
     document.getElementById("set-dji-sdk").value = s.dji_irp_exe || "";
     document.getElementById("set-correct-offsets").checked = !!s.correct_offsets;
+    document.getElementById("set-dev-mode").checked = !!s.developer_mode;
+    document.getElementById("dev-controls-section").hidden = !s.developer_mode;
+    document.getElementById("set-cross-gate").value = s.cross_strip_gate_m ?? 2.2;
+    document.getElementById("set-max-features").value = s.max_features ?? 450;
+    document.getElementById("set-ties-per-pair").value = s.ties_per_pair ?? 8;
+    document.getElementById("set-matcher").value = s.matcher || "sift";
+    document.getElementById("set-geo-backend").value = s.geometry_backend || "internal";
+    document.getElementById("set-camera-model").value = s.camera_model || "M3T";
+    document.getElementById("set-debug-layers").checked = !!s.debug_layers;
+    document.getElementById("set-use-cal-mem").checked = s.use_calibration_memory !== false;
+    document.getElementById("set-auto-tune").checked = s.auto_tune_enabled !== false;
+    document.getElementById("set-dir-input").value = s.input_dir || "files/inputs";
+    document.getElementById("set-dir-output").value = s.output_dir || "files/outputs";
+    document.getElementById("set-dir-cache").value = s.cache_dir || "files/cache/decoded_hashed";
+    document.getElementById("set-dir-profiles").value = s.profiles_dir || "files/calibration_profiles";
+    document.getElementById("set-dir-models").value = s.models_dir || "files/models";
+    document.getElementById("set-dir-parity").value = s.parity_samples_dir || "files/parity_samples";
     document.getElementById("set-origins").value = s.allowed_origins || "";
     document.getElementById("set-webhook").value = s.webhook_url || "";
     document.getElementById("set-token").value = session_token || API_TOKEN;
@@ -475,6 +492,80 @@ document.getElementById("open-settings-btn").addEventListener("click", () => {
   loadSettingsAndApis();
 });
 
+document.getElementById("set-dev-mode").addEventListener("change", (e) => {
+  document.getElementById("dev-controls-section").hidden = !e.target.checked;
+});
+
+for (const btn of document.querySelectorAll("[data-open-dir]")) {
+  btn.addEventListener("click", async () => {
+    const key = btn.dataset.openDir;
+    const res = await fetch("/api/v1/tools/open-folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify({ key }),
+    });
+    const data = await res.json().catch(() => ({}));
+    settingsMsg.textContent = res.ok ? `Opened: ${data.opened}` : `Open failed: ${data.error || res.status}`;
+  });
+}
+
+async function loadCalibration(applySuggested = false) {
+  const runId = runSelect.value || "";
+  const out = document.getElementById("cal-output");
+  const tb = document.getElementById("cal-gates-tbody");
+  if (!runId) {
+    out.textContent = "No run selected.";
+    return;
+  }
+  out.textContent = "Evaluating…";
+  const res = await fetch("/api/v1/calibration/suggest", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ run_id: runId, apply: applySuggested }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    out.textContent = `Error: ${data.error || res.status}`;
+    return;
+  }
+  tb.innerHTML = "";
+  for (const [k, v] of Object.entries(data.quality_gate_details || {})) {
+    const tr = document.createElement("tr");
+    for (const txt of [k, String(v.actual), v.threshold, v.passed ? "PASS" : "FAIL"]) {
+      const td = document.createElement("td");
+      td.textContent = txt;
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
+  out.textContent = JSON.stringify(
+    {
+      run_id: data.run_id,
+      quality_gate_passed: data.quality_gate_passed,
+      reasons: data.reasons,
+      suggested_settings: data.suggested_settings,
+      applied: applySuggested && !!data.applied_settings,
+    },
+    null,
+    2
+  );
+  if (applySuggested) await loadSettingsAndApis();
+}
+
+document.getElementById("cal-suggest-btn").addEventListener("click", () => loadCalibration(false));
+document.getElementById("cal-apply-btn").addEventListener("click", () => loadCalibration(true));
+document.getElementById("cal-approve-btn").addEventListener("click", async () => {
+  const runId = runSelect.value || "";
+  const out = document.getElementById("cal-output");
+  const res = await fetch("/api/v1/calibration/approve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ run_id: runId, camera_model: document.getElementById("set-camera-model").value.trim() || "M3T" }),
+  });
+  const data = await res.json().catch(() => ({}));
+  out.textContent = JSON.stringify(data, null, 2);
+});
+
 document.getElementById("save-settings-btn").addEventListener("click", async () => {
   const payload = {
     emissivity: parseFloat(document.getElementById("set-emissivity").value),
@@ -489,6 +580,22 @@ document.getElementById("save-settings-btn").addEventListener("click", async () 
     gsd_default: parseFloat(document.getElementById("set-gsd").value),
     dji_irp_exe: document.getElementById("set-dji-sdk").value.trim(),
     correct_offsets: document.getElementById("set-correct-offsets").checked,
+    developer_mode: document.getElementById("set-dev-mode").checked,
+    cross_strip_gate_m: parseFloat(document.getElementById("set-cross-gate").value),
+    max_features: parseInt(document.getElementById("set-max-features").value, 10),
+    ties_per_pair: parseInt(document.getElementById("set-ties-per-pair").value, 10),
+    matcher: document.getElementById("set-matcher").value,
+    geometry_backend: document.getElementById("set-geo-backend").value,
+    camera_model: document.getElementById("set-camera-model").value.trim() || "M3T",
+    debug_layers: document.getElementById("set-debug-layers").checked,
+    use_calibration_memory: document.getElementById("set-use-cal-mem").checked,
+    auto_tune_enabled: document.getElementById("set-auto-tune").checked,
+    input_dir: document.getElementById("set-dir-input").value.trim(),
+    output_dir: document.getElementById("set-dir-output").value.trim(),
+    cache_dir: document.getElementById("set-dir-cache").value.trim(),
+    profiles_dir: document.getElementById("set-dir-profiles").value.trim(),
+    models_dir: document.getElementById("set-dir-models").value.trim(),
+    parity_samples_dir: document.getElementById("set-dir-parity").value.trim(),
     allowed_origins: document.getElementById("set-origins").value.trim(),
     webhook_url: document.getElementById("set-webhook").value.trim(),
   };

@@ -47,11 +47,25 @@ DEFAULT_SETTINGS = {
     "seam_blend_px": 5,
     "gsd_default": 0.10,
     "dji_irp_exe": "",
+    "input_dir": "files/inputs",
+    "output_dir": "files/outputs",
+    "cache_dir": "files/cache/decoded_hashed",
+    "profiles_dir": "files/calibration_profiles",
     "models_dir": "files/models",
     "parity_samples_dir": "files/parity_samples",
     "allowed_origins": "",
     "webhook_url": "",
     "default_run_mode": "production",
+    "developer_mode": False,
+    "cross_strip_gate_m": 2.2,
+    "max_features": 450,
+    "ties_per_pair": 8,
+    "matcher": "sift",
+    "geometry_backend": "internal",
+    "camera_model": "M3T",
+    "debug_layers": False,
+    "use_calibration_memory": True,
+    "auto_tune_enabled": True,
 }
 
 API_CATALOG = [
@@ -61,8 +75,12 @@ API_CATALOG = [
     ("POST", "/api/v1/heliorise/jobs", "Start orthomosaic pipeline using saved settings + overrides"),
     ("POST", "/api/v1/heliorise/jobs/cancel", "Request cancellation of the active job"),
     ("GET", "/api/v1/heliorise/jobs/current", "Poll active/last job status, stage, progress, and log"),
-    ("GET", "/api/v1/settings", "Read persistent plug-and-play settings + live backend probes"),
-    ("POST", "/api/v1/settings", "Validate and persist settings to files/settings.json"),
+    ("GET", "/api/v1/settings", "Read persistent plug-and-play settings + folders + live backend probes"),
+    ("POST", "/api/v1/settings", "Validate and persist settings & developer controls to files/settings.json"),
+    ("GET", "/api/v1/calibration", "List learned camera profiles + quality gate report for a run"),
+    ("POST", "/api/v1/calibration/approve", "Approve a run to update its learned camera profile via EMA"),
+    ("POST", "/api/v1/calibration/suggest", "Run closed-loop adaptive tuner on a run (optionally auto-apply)"),
+    ("POST", "/api/v1/tools/open-folder", "Open a configured folder in the OS file explorer"),
     ("GET", "/api/v1/apis", "Self-describing catalog of all exposed Helio Map APIs"),
     ("POST", "/api/v1/tools/parity", "Run DJI/FLIR sensor parity harness on files/parity_samples/"),
     ("POST", "/api/v1/tools/benchmark", "Run Rust 512x512 tiled renderer determinism & throughput bench"),
@@ -102,6 +120,22 @@ def _save_settings(incoming: dict) -> dict:
     s["seam_blend_px"] = max(0, min(32, int(s["seam_blend_px"])))
     s["gsd_default"] = max(0.02, min(1.0, float(s["gsd_default"])))
     s["dji_irp_exe"] = str(s["dji_irp_exe"]).strip()
+    for fk in ("input_dir", "output_dir", "cache_dir", "profiles_dir", "models_dir", "parity_samples_dir"):
+        s[fk] = str(s.get(fk, DEFAULT_SETTINGS[fk])).strip() or DEFAULT_SETTINGS[fk]
+    s["developer_mode"] = bool(s.get("developer_mode", False))
+    s["cross_strip_gate_m"] = max(0.5, min(10.0, float(s.get("cross_strip_gate_m", 2.2))))
+    s["max_features"] = max(150, min(2000, int(s.get("max_features", 450))))
+    s["ties_per_pair"] = max(3, min(32, int(s.get("ties_per_pair", 8))))
+    s["matcher"] = str(s.get("matcher", "sift")).strip().lower()
+    if s["matcher"] not in ("sift", "hybrid", "eloftr"):
+        s["matcher"] = "sift"
+    s["geometry_backend"] = str(s.get("geometry_backend", "internal")).strip().lower()
+    if s["geometry_backend"] not in ("internal", "colmap"):
+        s["geometry_backend"] = "internal"
+    s["camera_model"] = str(s.get("camera_model", "M3T")).strip() or "M3T"
+    s["debug_layers"] = bool(s.get("debug_layers", False))
+    s["use_calibration_memory"] = bool(s.get("use_calibration_memory", True))
+    s["auto_tune_enabled"] = bool(s.get("auto_tune_enabled", True))
     s["allowed_origins"] = str(s["allowed_origins"]).strip()
     s["webhook_url"] = str(s["webhook_url"]).strip()
     s["default_run_mode"] = str(s["default_run_mode"]).strip().lower()
@@ -425,6 +459,12 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
             "--fx", str(s["fx_nominal"]),
             f"--k1={s['k1']}",
             "--gps-gate-m", str(s["gps_gate_m"]),
+            "--cross-strip-gate-m", str(s["cross_strip_gate_m"]),
+            "--max-features", str(s["max_features"]),
+            "--ties-per-pair", str(s["ties_per_pair"]),
+            "--matcher", str(s["matcher"]),
+            "--geometry-backend", str(s["geometry_backend"]),
+            "--camera-model", str(s["camera_model"]),
             "--emissivity", str(s["emissivity"]),
             "--reflected-temp", str(s["reflected_temp_c"]),
             "--humidity", str(s["humidity_pct"]),
@@ -432,8 +472,14 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
             "--seam-blend-px", str(s["seam_blend_px"]),
             "--workers", str(s["workers"]),
         ]
+        if s.get("cache_dir"):
+            cmd += ["--cache-dir", str(ROOT / s["cache_dir"]) if not Path(s["cache_dir"]).is_absolute() else s["cache_dir"]]
         if s.get("correct_offsets"):
             cmd.append("--correct-offsets")
+        if s.get("debug_layers"):
+            cmd.append("--debug-layers")
+        if not s.get("use_calibration_memory", True):
+            cmd.append("--no-calibration-memory")
         if s.get("dji_irp_exe"):
             os.environ["DJI_IRP_EXE"] = str(s["dji_irp_exe"])
 
@@ -589,6 +635,28 @@ class Handler(BaseHTTPRequestHandler):
                 "session_token": API_TOKEN,
             })
 
+        if path == "/api/v1/calibration":
+            sys.path.insert(0, str(ROOT / "sidecars"))
+            import calibration_memory
+            s = _load_settings()
+            pdir = Path(s["profiles_dir"]) if Path(s["profiles_dir"]).is_absolute() else (ROOT / s["profiles_dir"])
+            profiles = []
+            if pdir.exists():
+                for fp in sorted(pdir.glob("*.json")):
+                    try:
+                        profiles.append(json.loads(fp.read_text(encoding="utf-8")))
+                    except Exception:
+                        pass
+            qs = urllib.parse.parse_qs(parsed.query)
+            req_run = (qs.get("run_id") or [""])[0].strip()
+            run_eval = None
+            if req_run:
+                mp = (OUTPUTS_DIR / req_run / "run_manifest.json").resolve()
+                if OUTPUTS_DIR.resolve() in mp.parents and mp.exists():
+                    man = json.loads(mp.read_text(encoding="utf-8"))
+                    run_eval = calibration_memory.suggest_next_settings(man, s)
+            return self._send_json({"profiles": profiles, "profiles_dir": str(pdir), "run_evaluation": run_eval})
+
         if path == "/api/v1/apis":
             return self._send_json({
                 "base_url": "http://127.0.0.1:8765",
@@ -699,6 +767,62 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._send_json({"error": str(exc)}, 400)
             return self._send_json({"settings": saved, "capabilities": _probe_capabilities(saved)})
+
+        if parsed.path == "/api/v1/calibration/approve":
+            sys.path.insert(0, str(ROOT / "sidecars"))
+            import calibration_memory
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            run_id = str(body.get("run_id", "")).strip()
+            s = _load_settings()
+            cam = str(body.get("camera_model") or s.get("camera_model", "M3T")).strip()
+            mp = (OUTPUTS_DIR / run_id / "run_manifest.json").resolve()
+            if OUTPUTS_DIR.resolve() not in mp.parents or not mp.exists():
+                return self._send_json({"ok": False, "error": f"Manifest not found for run '{run_id}'"}, 404)
+            man = json.loads(mp.read_text(encoding="utf-8"))
+            pdir = Path(s["profiles_dir"]) if Path(s["profiles_dir"]).is_absolute() else (ROOT / s["profiles_dir"])
+            ok, msg, prof = calibration_memory.update_profile_from_manifest(
+                cam, man, approved=True, k1=man.get("k1", s.get("k1")), profiles_dir=pdir
+            )
+            return self._send_json({"ok": ok, "message": msg, "profile": prof}, 200 if ok else 400)
+
+        if parsed.path == "/api/v1/calibration/suggest":
+            sys.path.insert(0, str(ROOT / "sidecars"))
+            import calibration_memory
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            run_id = str(body.get("run_id", "")).strip()
+            apply_now = bool(body.get("apply", False))
+            s = _load_settings()
+            mp = (OUTPUTS_DIR / run_id / "run_manifest.json").resolve()
+            if OUTPUTS_DIR.resolve() not in mp.parents or not mp.exists():
+                return self._send_json({"ok": False, "error": f"Manifest not found for run '{run_id}'"}, 404)
+            man = json.loads(mp.read_text(encoding="utf-8"))
+            res = calibration_memory.suggest_next_settings(man, s)
+            if apply_now and res["suggested_settings"]:
+                res["applied_settings"] = _save_settings(res["suggested_settings"])
+            return self._send_json({"ok": True, **res})
+
+        if parsed.path == "/api/v1/tools/open-folder":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            key = str(body.get("key", "")).strip()
+            s = _load_settings()
+            if key not in ("input_dir", "output_dir", "cache_dir", "profiles_dir", "models_dir", "parity_samples_dir"):
+                return self._send_json({"ok": False, "error": f"Unknown folder key: {key}"}, 400)
+            raw_p = Path(s[key])
+            target = (raw_p if raw_p.is_absolute() else (ROOT / raw_p)).resolve()
+            target.mkdir(parents=True, exist_ok=True)
+            try:
+                if sys.platform == "win32":
+                    os.startfile(str(target))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(target)])
+                else:
+                    subprocess.Popen(["xdg-open", str(target)])
+                return self._send_json({"ok": True, "opened": str(target)})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 500)
 
         if parsed.path == "/api/v1/tools/parity":
             s = _load_settings()
