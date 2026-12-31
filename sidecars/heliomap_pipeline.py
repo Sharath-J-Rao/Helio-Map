@@ -162,6 +162,21 @@ def apply_wallis_filter(
     return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 
+def matching_image_from_temperature(raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build a feature image without letting nodata sentinels contaminate contrast or keypoints."""
+    source = np.asarray(raw, dtype=np.float32)
+    valid = np.isfinite(source) & (source > -273.15) & (source != NODATA)
+    if not valid.any():
+        raise ValueError("Decoded thermal frame contains no valid temperature pixels.")
+    values = source[valid]
+    p2, p98 = np.percentile(values, [2, 98])
+    safe = np.where(valid, source, float(np.median(values))).astype(np.float32, copy=False)
+    stretched = np.clip((safe - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0)
+    image = apply_wallis_filter(stretched.astype(np.float32))
+    mask = valid.astype(np.uint8) * 255
+    return image, mask, valid
+
+
 def get_xmp_value(xmp: str, tag: str) -> str:
     m = re.search(rf'{tag}="([^"]+)"', xmp)
     return m.group(1) if m else ""
@@ -847,10 +862,8 @@ def main() -> None:
         raw_path = decoded_frame_path(r_, raw_paths)
         raw = (np.memmap(raw_path, dtype=np.float32, mode="r", shape=(fh, fw))
                if n > 450 else np.fromfile(raw_path, dtype=np.float32).reshape((fh, fw)))
-        p2, p98 = np.percentile(raw, [2, 98])
-        lin_f32 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
-        u8 = apply_wallis_filter(lin_f32, win=31, target_mean=127.0, target_std=50.0, c=0.85, b=0.75)
-        kps, des = cv2.SIFT_create(nfeatures=max(150, int(args.max_features))).detectAndCompute(u8, None)
+        u8, feature_mask, _ = matching_image_from_temperature(raw)
+        kps, des = cv2.SIFT_create(nfeatures=max(150, int(args.max_features))).detectAndCompute(u8, feature_mask)
         if kps:
             pts = np.array([k.pt for k in kps], dtype=np.float64)
             kn = undistort_norm(pts, cx, cy, fx, k1)
@@ -950,6 +963,13 @@ def main() -> None:
         ri, rj = get_raw_frame(i), get_raw_frame(j)
         ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
+        valid_ties = (np.isfinite(ti_vals) & np.isfinite(tj_vals) &
+                      (ti_vals > -273.15) & (tj_vals > -273.15) &
+                      (ti_vals != NODATA) & (tj_vals != NODATA))
+        if int(valid_ties.sum()) < 10:
+            return None
+        pi_in, pj_in = pi_in[valid_ties], pj_in[valid_ties]
+        ti_vals, tj_vals = ti_vals[valid_ties], tj_vals[valid_ties]
         tdiffs = np.abs(ti_vals - tj_vals)
         stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
         ti_s = ti_vals[::stride].astype(np.float64)
@@ -992,12 +1012,10 @@ def main() -> None:
                 uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
                 if ui_e is None:
                     r_tmp = get_raw_frame(i)
-                    p2, p98 = np.percentile(r_tmp, [2, 98])
-                    ui_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
+                    ui_e, _, _ = matching_image_from_temperature(r_tmp)
                 if uj_e is None:
                     r_tmp = get_raw_frame(j)
-                    p2, p98 = np.percentile(r_tmp, [2, 98])
-                    uj_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
+                    uj_e, _, _ = matching_image_from_temperature(r_tmp)
                 mk0, mk1 = match_pair_eloftr(sess, ui_e, uj_e, max_matches=128)
                 if len(mk0) < 12:
                     continue
@@ -1026,6 +1044,13 @@ def main() -> None:
                 ri, rj = get_raw_frame(i), get_raw_frame(j)
                 ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
+                valid_ties = (np.isfinite(ti_vals) & np.isfinite(tj_vals) &
+                              (ti_vals > -273.15) & (tj_vals > -273.15) &
+                              (ti_vals != NODATA) & (tj_vals != NODATA))
+                if int(valid_ties.sum()) < 10:
+                    continue
+                pi_in, pj_in = pi_in[valid_ties], pj_in[valid_ties]
+                ti_vals, tj_vals = ti_vals[valid_ties], tj_vals[valid_ties]
                 stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
                 for p1, p2 in zip(pi_in[::stride], pj_in[::stride]):
                     tie_i_l.append(i)
@@ -1342,7 +1367,8 @@ def main() -> None:
         iu = np.clip(np.floor(u), 0, fw - 1).astype(np.int32)
         iv = np.clip(np.floor(v), 0, fh - 1).astype(np.int32)
         vals = raw[iv, iu]
-        pv = inside & np.isfinite(vals)
+        valid_input = np.isfinite(raw) & (raw > -273.15) & (raw != NODATA)
+        pv = inside & valid_input[iv, iu] & np.isfinite(vals)
         if cov is not None:
             sc = cov[y0_:y1_, x0_:x1_]
             sc[pv] = np.minimum(65535, sc[pv].astype(np.int32) + 1).astype(np.uint16)
@@ -1350,8 +1376,10 @@ def main() -> None:
         # Pure geometry-only nadir selection with aisle-aware edge-avoidance weighting:
         # nudges the strip seam smoothly into low-gradient ground aisles (never depends on
         # whether pixel temperature is hot or cold -> zero hotspot-suppression bias!)
-        gx_e = cv2.Sobel(raw, cv2.CV_32F, 1, 0, ksize=3)
-        gy_e = cv2.Sobel(raw, cv2.CV_32F, 0, 1, ksize=3)
+        valid_values = raw[valid_input]
+        edge_source = np.where(valid_input, raw, float(np.median(valid_values))).astype(np.float32, copy=False)
+        gx_e = cv2.Sobel(edge_source, cv2.CV_32F, 1, 0, ksize=3)
+        gy_e = cv2.Sobel(edge_source, cv2.CV_32F, 0, 1, ksize=3)
         edge_mag = np.hypot(gx_e, gy_e)
         e_norm = edge_mag[iv, iu] / max(float(np.percentile(edge_mag, 90)), 1.0)
         geom_d2 = (u - cx) ** 2 + (v - cy) ** 2
