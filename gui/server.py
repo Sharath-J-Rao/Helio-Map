@@ -70,8 +70,8 @@ DEFAULT_SETTINGS = {
 
 API_CATALOG = [
     ("GET", "/api/v1/heliorise/health", "Service version, engine readiness, sensor count, active job flag"),
-    ("GET", "/api/v1/heliorise/runs", "List completed runs with COG/mask/manifest artifact URLs"),
-    ("GET", "/api/v1/heliorise/runs/<run_id>/artifacts/<file>", "Stream GeoTIFF COG, mask, JSON manifest, or PNG preview"),
+    ("GET", "/api/v1/heliorise/runs", "List completed runs with COG, quality report, calibration tables, and debug bundle URLs"),
+    ("GET", "/api/v1/heliorise/runs/<run_id>/artifacts/<file>", "Stream any run artifact including PDF/HTML report, diagnostics, CSV evidence, debug ZIP, COGs, and previews"),
     ("POST", "/api/v1/heliorise/jobs", "Start orthomosaic pipeline using saved settings + overrides"),
     ("POST", "/api/v1/heliorise/jobs/cancel", "Request cancellation of the active job"),
     ("GET", "/api/v1/heliorise/jobs/current", "Poll active/last job status, stage, progress, and log"),
@@ -423,8 +423,26 @@ def _run_subprocess_stream(cmd: list[str], cwd: str) -> int:
     return rc
 
 
+def _write_failure_diagnostics(run_id: str, return_code: int) -> None:
+    """Keep actionable logs/environment evidence when a pipeline run exits early."""
+    if not run_id:
+        return
+    candidates = []
+    if OUTPUTS_DIR.exists():
+        candidates = [p for p in OUTPUTS_DIR.iterdir() if p.is_dir() and (p.name == run_id or p.name.startswith(run_id + "-"))]
+    run_dir = max(candidates, key=lambda p: p.stat().st_mtime) if candidates else (OUTPUTS_DIR / run_id)
+    log_path = run_dir / "pipeline.log"
+    try:
+        sys.path.insert(0, str(ROOT / "sidecars"))
+        import diagnostics_report
+        diagnostics_report.write_failure_bundle(run_dir, run_dir.name, return_code, log_path)
+    except Exception as exc:
+        _append_log(f"Could not package failure diagnostics: {type(exc).__name__}: {exc}", "Warning")
+
+
 def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
     rc = 1
+    run_id = ""
     try:
         if kind == "test":
             _append_log("Running synthetic vertical-slice check…", "Synthetic Test", 25)
@@ -491,6 +509,8 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
         _append_log(f"Error: {exc}", "Failed", 0)
         rc = 1
     finally:
+        if kind != "test" and rc != 0 and run_id:
+            _write_failure_diagnostics(run_id, rc)
         with STATE_LOCK:
             JOB_STATE["last_exit"] = rc
             JOB_STATE["running"] = False
