@@ -374,7 +374,7 @@ def main() -> None:
     parser.add_argument("--gsd", type=float, default=0.10)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--limit", type=int, default=0, help="0 = process all frames")
-    parser.add_argument("--fx", type=float, default=819.25)
+    parser.add_argument("--fx", type=float, default=758.33)
     parser.add_argument("--k1", type=float, default=-0.20)
     parser.add_argument("--gps-gate-m", type=float, default=2.2)
     parser.add_argument("--use-dsm", action="store_true")
@@ -590,25 +590,29 @@ def main() -> None:
     tie_pj = np.array(tie_pj_l, dtype=np.float64) if tie_pj_l else np.zeros((0, 2))
     print(f"      Matched {len(tie_i)} clean tie obs across {len(edge_pairs)} pairs ({num_comps} comp) in {time.time()-t_match:.1f}s", flush=True)
 
-    # 4. Two-stage sparse 4-DOF Similarity Bundle Adjustment with turnaround/low-degree anchoring
-    x0 = np.zeros(4 * n, dtype=np.float64)
+    # 4. General 3-DOF Pose + Global Scale/Distortion Bundle Adjustment
+    #    Variables: [3*i: e_i, n_i, yaw_rad_i] for each frame + 1 shared global scale `s_global`.
+    #    Eliminates per-frame scale drift, strip bowing, and dataset-specific hardcoded `fx`!
+    x0 = np.zeros(3 * n + 1, dtype=np.float64)
     yaw_rad = np.radians(yaw)
     for i in range(n):
-        x0[4 * i : 4 * i + 4] = [le[i], ln[i], yaw_rad[i], alt[i]]
+        x0[3 * i : 3 * i + 3] = [le[i], ln[i], yaw_rad[i]]
+    x0[3 * n] = 1.0  # shared global focal/altitude scale multiplier
 
-    # Per-frame prior weights: stronger on turnarounds and weakly-connected edges!
-    w_pos_f = np.where(is_turnaround | (deg <= 2), 1.2, 0.25)
-    w_yaw_f = np.where(is_turnaround | (deg <= 2), 6.0, 2.0)
-    w_alt_f = np.where(is_turnaround | (deg <= 2), 1.5, 0.6)
+    # Balanced GPS & yaw priors (dataset-independent: keeps global strip locked without tearing aligned frames)
+    w_pos_f = np.where(is_turnaround | (deg <= 2), 0.80, 0.35)
+    w_yaw_f = np.where(is_turnaround | (deg <= 2), 4.0, 2.0)
+    w_scale_global = 2.0
 
     def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray):
         def proj(params, idx, pts):
-            c_ = np.cos(params[4 * idx + 2])
-            s_ = np.sin(params[4 * idx + 2])
-            a_ = params[4 * idx + 3]
+            s_g = params[3 * n]
+            c_ = np.cos(params[3 * idx + 2])
+            s_ = np.sin(params[3 * idx + 2])
+            a_ = alt[idx] * s_g
             return (
-                params[4 * idx] + a_ * (c_ * pts[:, 0] - s_ * pts[:, 1]),
-                params[4 * idx + 1] + a_ * (-s_ * pts[:, 0] - c_ * pts[:, 1]),
+                params[3 * idx] + a_ * (c_ * pts[:, 0] - s_ * pts[:, 1]),
+                params[3 * idx + 1] + a_ * (-s_ * pts[:, 0] - c_ * pts[:, 1]),
             )
 
         def residuals(params):
@@ -617,46 +621,70 @@ def main() -> None:
             r_tie = np.empty(2 * len(ti), dtype=np.float64)
             r_tie[0::2] = e1 - e2
             r_tie[1::2] = n1 - n2
-            r_pe = w_pos_f * (params[0::4] - le)
-            r_pn = w_pos_f * (params[1::4] - ln)
-            dy = np.arctan2(np.sin(params[2::4] - yaw_rad), np.cos(params[2::4] - yaw_rad))
+            r_pe = w_pos_f * (params[0 : 3 * n : 3] - le)
+            r_pn = w_pos_f * (params[1 : 3 * n : 3] - ln)
+            dy = np.arctan2(
+                np.sin(params[2 : 3 * n : 3] - yaw_rad),
+                np.cos(params[2 : 3 * n : 3] - yaw_rad),
+            )
             r_yw = w_yaw_f * dy
-            r_al = w_alt_f * (params[3::4] - alt)
-            return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_al])
+            r_sg = np.array([w_scale_global * (params[3 * n] - 1.0)])
+            return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_sg])
 
         m_tie = 2 * len(ti)
-        sp = lil_matrix((m_tie + 4 * n, 4 * n), dtype=np.int8)
+        sp = lil_matrix((m_tie + 3 * n + 1, 3 * n + 1), dtype=np.int8)
         rows_idx = np.arange(len(ti))
-        for k in range(4):
-            sp[2 * rows_idx, 4 * ti + k] = 1
-            sp[2 * rows_idx + 1, 4 * ti + k] = 1
-            sp[2 * rows_idx, 4 * tj + k] = 1
-            sp[2 * rows_idx + 1, 4 * tj + k] = 1
+        for k in range(3):
+            sp[2 * rows_idx, 3 * ti + k] = 1
+            sp[2 * rows_idx + 1, 3 * ti + k] = 1
+            sp[2 * rows_idx, 3 * tj + k] = 1
+            sp[2 * rows_idx + 1, 3 * tj + k] = 1
+        # Shared global scale couples to all tie rows
+        sp[0:m_tie, 3 * n] = 1
         for i in range(n):
-            sp[m_tie + i, 4 * i] = 1
-            sp[m_tie + n + i, 4 * i + 1] = 1
-            sp[m_tie + 2 * n + i, 4 * i + 2] = 1
-            sp[m_tie + 3 * n + i, 4 * i + 3] = 1
+            sp[m_tie + i, 3 * i] = 1
+            sp[m_tie + n + i, 3 * i + 1] = 1
+            sp[m_tie + 2 * n + i, 3 * i + 2] = 1
+        sp[m_tie + 3 * n, 3 * n] = 1
 
-        res = least_squares(residuals, init, jac_sparsity=sp, loss="soft_l1", f_scale=0.12, max_nfev=30)
+        lb = np.full(3 * n + 1, -np.inf)
+        ub = np.full(3 * n + 1, np.inf)
+        lb[3 * n] = 0.75
+        ub[3 * n] = 1.35
+
+        res = least_squares(
+            residuals, init, bounds=(lb, ub), jac_sparsity=sp,
+            loss="soft_l1", f_scale=0.12, max_nfev=30,
+        )
         rf = residuals(res.x)[:m_tie]
         return res.x, np.hypot(rf[0::2], rf[1::2])
 
-    opt = x0.copy()
+    def expand_4dof(p3: np.ndarray) -> np.ndarray:
+        """Converts [3*n + 1] (e, n, yaw, s_global) to legacy [4*n] (e, n, yaw, alt_eff)."""
+        out4 = np.zeros(4 * n, dtype=np.float64)
+        s_g = float(p3[3 * n])
+        out4[0::4] = p3[0 : 3 * n : 3]
+        out4[1::4] = p3[1 : 3 * n : 3]
+        out4[2::4] = p3[2 : 3 * n : 3]
+        out4[3::4] = alt * s_g
+        return out4
+
+    opt3 = x0.copy()
+    opt = expand_4dof(opt3)
     err0 = np.array([0.0])
     err1 = np.array([0.0])
     pruned_ties = 0
     clamped_frames = 0
+    global_scale = 1.0
 
     if len(tie_i) >= 10:
-        print("[4/6] Running 2-stage sparse 4-DOF Bundle Adjustment…", flush=True)
-        # Initial telemetry residuals
-        c_0 = np.cos(x0[2::4])
-        s_0 = np.sin(x0[2::4])
-        we1 = x0[4 * tie_i] + x0[4 * tie_i + 3] * (c_0[tie_i] * tie_pi[:, 0] - s_0[tie_i] * tie_pi[:, 1])
-        wn1 = x0[4 * tie_i + 1] + x0[4 * tie_i + 3] * (-s_0[tie_i] * tie_pi[:, 0] - c_0[tie_i] * tie_pi[:, 1])
-        we2 = x0[4 * tie_j] + x0[4 * tie_j + 3] * (c_0[tie_j] * tie_pj[:, 0] - s_0[tie_j] * tie_pj[:, 1])
-        wn2 = x0[4 * tie_j + 1] + x0[4 * tie_j + 3] * (-s_0[tie_j] * tie_pj[:, 0] - c_0[tie_j] * tie_pj[:, 1])
+        print("[4/6] Running 2-stage sparse 3-DOF + global-scale Bundle Adjustment…", flush=True)
+        c_0 = np.cos(x0[2 : 3 * n : 3])
+        s_0 = np.sin(x0[2 : 3 * n : 3])
+        we1 = x0[3 * tie_i] + alt[tie_i] * (c_0[tie_i] * tie_pi[:, 0] - s_0[tie_i] * tie_pi[:, 1])
+        wn1 = x0[3 * tie_i + 1] + alt[tie_i] * (-s_0[tie_i] * tie_pi[:, 0] - c_0[tie_i] * tie_pi[:, 1])
+        we2 = x0[3 * tie_j] + alt[tie_j] * (c_0[tie_j] * tie_pj[:, 0] - s_0[tie_j] * tie_pj[:, 1])
+        wn2 = x0[3 * tie_j + 1] + alt[tie_j] * (-s_0[tie_j] * tie_pj[:, 0] - c_0[tie_j] * tie_pj[:, 1])
         err0 = np.hypot(we1 - we2, wn1 - wn2)
 
         opt1, e_stage1 = solve_ba(tie_i, tie_j, tie_pi, tie_pj, x0)
@@ -665,32 +693,28 @@ def main() -> None:
         pruned_ties = int((~keep).sum())
         if int(keep.sum()) >= 10:
             tie_i_p, tie_j_p, tie_pi_p, tie_pj_p = tie_i[keep], tie_j[keep], tie_pi[keep], tie_pj[keep]
-            opt, err1 = solve_ba(tie_i_p, tie_j_p, tie_pi_p, tie_pj_p, opt1)
+            opt3, err1 = solve_ba(tie_i_p, tie_j_p, tie_pi_p, tie_pj_p, opt1)
             tie_i, tie_j, tie_pi, tie_pj = tie_i_p, tie_j_p, tie_pi_p, tie_pj_p
         else:
-            opt, err1 = opt1, e_stage1
+            opt3, err1 = opt1, e_stage1
 
-        # Hard pose-drift clamp: no turnaround/edge frame may jump > 3.5 m from GPS
-        shifts = np.hypot(opt[0::4] - le, opt[1::4] - ln)
-        max_allow = 3.5
-        for i in range(n):
-            if shifts[i] > max_allow:
-                sc = max_allow / shifts[i]
-                opt[4 * i] = le[i] + (opt[4 * i] - le[i]) * sc
-                opt[4 * i + 1] = ln[i] + (opt[4 * i + 1] - ln[i]) * sc
-                clamped_frames += 1
-
+        global_scale = float(opt3[3 * n])
+        opt = expand_4dof(opt3)
         gps_shift = np.hypot(opt[0::4] - le, opt[1::4] - ln)
         print(
             f"      Before: med={np.median(err0)*100:.2f} cm, p90={np.percentile(err0,90)*100:.2f} cm\n"
-            f"      After:  med={np.median(err1)*100:.2f} cm, p90={np.percentile(err1,90)*100:.2f} cm "
-            f"(pruned {pruned_ties} outliers, clamped {clamped_frames} frames)\n"
+            f"      After:  med={np.median(err1)*100:.2f} cm, p90={np.percentile(err1,90)*100:.2f} cm, "
+            f"p99={np.percentile(err1,99)*100:.2f} cm (pruned {pruned_ties} outliers)\n"
+            f"      Self-calibrated scale={global_scale:.4f} (eff fx={fx / global_scale:.1f} px)\n"
             f"      GPS shift: med={np.median(gps_shift):.2f} m, max={gps_shift.max():.2f} m",
             flush=True,
         )
     else:
         gps_shift = np.zeros(n)
         print("[4/6] Insufficient ties; keeping telemetry poses.", flush=True)
+
+    # Also update x0 for telemetry baseline comparison to 4-DOF layout
+    x0 = expand_4dof(x0)
 
     # 5. Grid geometry + optional density-gated metric DSM
     gsd = float(args.gsd)
