@@ -207,7 +207,7 @@ def generate_quality_report(
     )
 
     frame_columns = [
-        "frame_index", "file_name", "latitude", "longitude", "relative_altitude_m",
+        "frame_index", "file_name", "decoded_content_sha256_prefix", "latitude", "longitude", "relative_altitude_m",
         "gps_easting_m", "gps_northing_m", "optimized_easting_m", "optimized_northing_m",
         "optimized_altitude_m", "yaw_deg", "optimized_yaw_deg", "pitch_deg", "roll_deg",
         "gps_shift_m", "keypoint_count", "matched_pair_degree", "accepted_tie_count", "rendered",
