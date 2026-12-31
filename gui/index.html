@@ -294,6 +294,10 @@
       <label class="field-label" style="margin-block-start:0.65rem;">DJI Thermal SDK Executable (<code>dji_irp.exe</code>)</label>
       <div class="token-row"><input id="set-dji-sdk" class="input mono" type="text" placeholder="Automatically installed under files/runtime/dji_thermal_sdk"><button type="button" id="browse-sdk-btn" class="btn btn-ghost btn-small">Browse</button><button type="button" id="install-sdk-btn" class="btn btn-ghost btn-small">Install / Repair</button></div>
       <p id="sdk-status" class="status-text">The launcher checks for and installs the Windows DJI Thermal SDK automatically.</p>
+      <label class="check-row" style="margin-block-start:0.35rem;">
+        <input id="set-dji-sdk-auto-install" type="checkbox" checked>
+        <span>Automatically download and install the DJI Thermal SDK on launch when it is missing (Windows)</span>
+      </label>
       <label class="check-row" style="margin-block-start:0.55rem;">
         <input id="set-correct-offsets" type="checkbox">
         <span>Apply optional zero-mean per-frame thermal offset correction (keeps uncorrected COG too)</span>
