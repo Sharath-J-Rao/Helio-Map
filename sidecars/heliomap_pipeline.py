@@ -46,6 +46,7 @@ from rasterio.transform import from_origin
 from scipy.ndimage import distance_transform_edt, gaussian_filter, median_filter
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
+from scipy.spatial import cKDTree
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
@@ -69,12 +70,83 @@ def resolve_dji_irp() -> Path:
     return Path(found) if found else DEFAULT_DJI_IRP
 
 
+def apply_wallis_filter(
+    img_f32: np.ndarray,
+    win: int = 31,
+    target_mean: float = 127.0,
+    target_std: float = 50.0,
+    c: float = 0.85,
+    b: float = 0.75,
+) -> np.ndarray:
+    """Classic photogrammetric Wallis adaptive filter (strictly for feature matching!).
+
+    Equalizes local mean and variance across thermal imagery so subtle module corners,
+    busbars, torque-tube mounts, and ground texture yield crisp, well-distributed ties
+    without ever modifying the radiometric Float32 °C source samples.
+    """
+    src = img_f32.astype(np.float32, copy=False)
+    finite = np.isfinite(src)
+    if not finite.all():
+        med = float(np.median(src[finite])) if finite.any() else 0.0
+        src = np.where(finite, src, med)
+    ksize = (win, win)
+    mu = cv2.blur(src, ksize, borderType=cv2.BORDER_REFLECT_101)
+    sq_mu = cv2.blur(src * src, ksize, borderType=cv2.BORDER_REFLECT_101)
+    var = np.maximum(sq_mu - mu * mu, 1e-4)
+    sigma = np.sqrt(var)
+    gain = (c * target_std) / (c * sigma + (1.0 - c) * target_std)
+    out = (src - mu) * gain + b * target_mean + (1.0 - b) * mu
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
 def get_xmp_value(xmp: str, tag: str) -> str:
     m = re.search(rf'{tag}="([^"]+)"', xmp)
     return m.group(1) if m else ""
 
 
-def extract_metadata(input_dir: Path, start: int, limit: int) -> tuple[list[dict], list[dict]]:
+def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
+    try:
+        head = fp.read_bytes()[:262144]
+    except OSError as exc:
+        return None, {"file_name": fp.name, "reason": f"read_error: {exc}"}
+    m = re.search(rb"<x:xmpmeta.*?</x:xmpmeta>", head, re.DOTALL)
+    if not m:
+        return None, {"file_name": fp.name, "reason": "missing_dji_xmp_metadata"}
+    xmp = m.group(0).decode("utf-8", errors="replace")
+    try:
+        lat = float(get_xmp_value(xmp, "drone-dji:GpsLatitude"))
+        lon = float(get_xmp_value(xmp, "drone-dji:GpsLongitude"))
+        rel_alt = float(get_xmp_value(xmp, "drone-dji:RelativeAltitude"))
+        yaw = float(get_xmp_value(xmp, "drone-dji:GimbalYawDegree"))
+        pitch = float(get_xmp_value(xmp, "drone-dji:GimbalPitchDegree") or -90.0)
+        roll = float(get_xmp_value(xmp, "drone-dji:GimbalRollDegree") or 0.0)
+    except ValueError:
+        return None, {"file_name": fp.name, "reason": "non_numeric_gps_or_attitude"}
+    if not all(math.isfinite(v) for v in (lat, lon, rel_alt, yaw, pitch, roll)):
+        return None, {"file_name": fp.name, "reason": "non_finite_gps_or_attitude"}
+    if not (-80.0 <= lat <= 84.0 and -180.0 <= lon <= 180.0):
+        return None, {"file_name": fp.name, "reason": f"out_of_utm_domain: {lat},{lon}"}
+    if rel_alt <= 1.0:
+        return None, {"file_name": fp.name, "reason": f"low_altitude={rel_alt:.2f}m"}
+    if pitch > -85.0:
+        return None, {"file_name": fp.name, "reason": f"oblique_pitch={pitch:.2f}deg, rel_alt={rel_alt:.2f}m"}
+    model = get_xmp_value(xmp, "tiff:Model") or get_xmp_value(xmp, "drone-dji:Model") or "M3T"
+    return {
+        "SourceFile": str(fp).replace("\\", "/"),
+        "FileName": fp.name,
+        "GPSLatitude": lat,
+        "GPSLongitude": lon,
+        "RelativeAltitude": rel_alt,
+        "GimbalYawDegree": yaw,
+        "GimbalPitchDegree": pitch,
+        "GimbalRollDegree": roll,
+        "Model": model,
+        "ImageWidth": 1280 if "H30T" in model.upper() else 640,
+        "ImageHeight": 1024 if "H30T" in model.upper() else 512,
+    }, None
+
+
+def extract_metadata(input_dir: Path, start: int, limit: int, workers: int = 8) -> tuple[list[dict], list[dict]]:
     files = sorted(
         p for p in input_dir.iterdir()
         if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg") and (
@@ -90,54 +162,12 @@ def extract_metadata(input_dir: Path, start: int, limit: int) -> tuple[list[dict
 
     valid_rows = []
     quarantine = []
-    for fp in files:
-        try:
-            head = fp.read_bytes()[:262144]
-        except OSError as exc:
-            quarantine.append({"file_name": fp.name, "reason": f"read_error: {exc}"})
-            continue
-        m = re.search(rb"<x:xmpmeta.*?</x:xmpmeta>", head, re.DOTALL)
-        if not m:
-            quarantine.append({"file_name": fp.name, "reason": "missing_dji_xmp_metadata"})
-            continue
-        xmp = m.group(0).decode("utf-8", errors="replace")
-        try:
-            lat = float(get_xmp_value(xmp, "drone-dji:GpsLatitude"))
-            lon = float(get_xmp_value(xmp, "drone-dji:GpsLongitude"))
-            rel_alt = float(get_xmp_value(xmp, "drone-dji:RelativeAltitude"))
-            yaw = float(get_xmp_value(xmp, "drone-dji:GimbalYawDegree"))
-            pitch = float(get_xmp_value(xmp, "drone-dji:GimbalPitchDegree") or -90.0)
-            roll = float(get_xmp_value(xmp, "drone-dji:GimbalRollDegree") or 0.0)
-        except ValueError:
-            quarantine.append({"file_name": fp.name, "reason": "non_numeric_gps_or_attitude"})
-            continue
-        if not all(math.isfinite(v) for v in (lat, lon, rel_alt, yaw, pitch, roll)):
-            quarantine.append({"file_name": fp.name, "reason": "non_finite_gps_or_attitude"})
-            continue
-        if not (-80.0 <= lat <= 84.0 and -180.0 <= lon <= 180.0):
-            quarantine.append({"file_name": fp.name, "reason": f"out_of_utm_domain: {lat},{lon}"})
-            continue
-        if rel_alt <= 1.0:
-            quarantine.append({"file_name": fp.name, "reason": f"low_altitude={rel_alt:.2f}m"})
-            continue
-        if pitch > -85.0:
-            quarantine.append({"file_name": fp.name, "reason": f"oblique_pitch={pitch:.2f}deg, rel_alt={rel_alt:.2f}m"})
-            continue
-
-        model = get_xmp_value(xmp, "tiff:Model") or get_xmp_value(xmp, "drone-dji:Model") or "M3T"
-        valid_rows.append({
-            "SourceFile": str(fp).replace("\\", "/"),
-            "FileName": fp.name,
-            "GPSLatitude": lat,
-            "GPSLongitude": lon,
-            "RelativeAltitude": rel_alt,
-            "GimbalYawDegree": yaw,
-            "GimbalPitchDegree": pitch,
-            "GimbalRollDegree": roll,
-            "Model": model,
-            "ImageWidth": 1280 if "H30T" in model.upper() else 640,
-            "ImageHeight": 1024 if "H30T" in model.upper() else 512,
-        })
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for row, q in pool.map(_read_one_xmp, files):
+            if row is not None:
+                valid_rows.append(row)
+            elif q is not None:
+                quarantine.append(q)
     return valid_rows, quarantine
 
 
@@ -402,7 +432,7 @@ def main() -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"[1/6] Scanning XMP metadata in {input_dir}…", flush=True)
-    rows, quar_entries = extract_metadata(input_dir, args.start, args.limit)
+    rows, quar_entries = extract_metadata(input_dir, args.start, args.limit, workers=args.workers)
     if not rows:
         quar_path.write_text(json.dumps({"entries": quar_entries}, indent=2), encoding="utf-8")
         raise SystemExit("No valid nadir frames found after metadata validation.")
@@ -480,101 +510,108 @@ def main() -> None:
         if max(dprev, dnext) > 20.0:
             is_turnaround[i] = True
 
-    print(f"[3/6] Detecting CLAHE-SIFT features & telemetry-gated matches (gate={args.gps_gate_m:.1f} m)…", flush=True)
+    print(f"[3/6] Parallel Wallis-SIFT & cKDTree telemetry-gated matching (gate={args.gps_gate_m:.1f} m, {args.workers} threads)…", flush=True)
     t_match = time.time()
-    sift = cv2.SIFT_create(nfeatures=900)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    bf = cv2.BFMatcher(cv2.NORM_L2)
-    kps_norm, descs = [], []
-    raw_cache_mem: list[np.ndarray] = []
-    for r in rows:
-        stem = Path(r["FileName"]).stem
+
+    def _extract_one(idx_r):
+        idx_, r_ = idx_r
+        stem = Path(r_["FileName"]).stem
         raw = np.fromfile(cache_dir / f"{stem}_f32.raw", dtype=np.float32).reshape((fh, fw))
-        if n <= 450:
-            raw_cache_mem.append(raw)
         p2, p98 = np.percentile(raw, [2, 98])
-        u8 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0, 255).astype(np.uint8)
-        u8 = clahe.apply(u8)
-        kps, des = sift.detectAndCompute(u8, None)
+        lin_f32 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
+        u8 = apply_wallis_filter(lin_f32, win=31, target_mean=127.0, target_std=50.0, c=0.85, b=0.75)
+        sift_l = cv2.SIFT_create(nfeatures=650)
+        kps, des = sift_l.detectAndCompute(u8, None)
         if kps:
             pts = np.array([k.pt for k in kps], dtype=np.float64)
-            kps_norm.append(undistort_norm(pts, cx, cy, fx, k1))
+            kn = undistort_norm(pts, cx, cy, fx, k1)
         else:
-            kps_norm.append(np.zeros((0, 2), dtype=np.float64))
-        descs.append(des)
+            kn = np.zeros((0, 2), dtype=np.float64)
+        return idx_, (raw if n <= 450 else None), kn, des
 
-    footprints = []
+    kps_norm = [None] * n
+    descs = [None] * n
+    raw_cache_mem: list[np.ndarray] = [None] * n if n <= 450 else []
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        for idx_, raw_opt, kn, des in pool.map(_extract_one, enumerate(rows)):
+            kps_norm[idx_] = kn
+            descs[idx_] = des
+            if n <= 450:
+                raw_cache_mem[idx_] = raw_opt
+
+    # Fast O(N log N) spatial neighbor discovery via cKDTree (replaces O(N^2) loop!)
+    coords_en = np.column_stack([le, ln])
+    max_fp = float(max(math.hypot((cx / fx) * a, (cy / fx) * a) for a in alt))
+    tree = cKDTree(coords_en)
+    cand_pairs = []
+    seen_p = set()
     for i in range(n):
-        hw, hh = (cx / fx) * alt[i], (cy / fx) * alt[i]
-        rad = math.radians(yaw[i])
-        be = hw * abs(math.cos(rad)) + hh * abs(math.sin(rad))
-        bn = hw * abs(math.sin(rad)) + hh * abs(math.cos(rad))
-        footprints.append((le[i] - be, ln[i] - bn, le[i] + be, ln[i] + bn))
+        idxs = tree.query_ball_point(coords_en[i], r=max_fp * 1.9)
+        # Prioritize sequential + closest cross-track neighbors (max 6 pairs/frame)
+        idxs = [j for j in idxs if j > i]
+        idxs.sort(key=lambda j: (0 if j == i + 1 else 1, float(np.hypot(le[j] - le[i], ln[j] - ln[i]))))
+        for j in idxs[:6]:
+            key = (i, j)
+            if key not in seen_p:
+                seen_p.add(key)
+                cand_pairs.append(key)
+
+    cos_y = np.cos(np.radians(yaw))
+    sin_y = np.sin(np.radians(yaw))
+
+    def _match_one_pair(pair):
+        i, j = pair
+        di, dj = descs[i], descs[j]
+        if di is None or dj is None or len(di) < 15 or len(dj) < 15:
+            return None
+        bf_l = cv2.BFMatcher(cv2.NORM_L2)
+        knn = bf_l.knnMatch(di, dj, k=2)
+        pi, pj = [], []
+        for pr in knn:
+            if len(pr) == 2 and pr[0].distance < 0.72 * pr[1].distance:
+                pi.append(kps_norm[i][pr[0].queryIdx])
+                pj.append(kps_norm[j][pr[0].trainIdx])
+        if len(pi) < 12:
+            return None
+        pi = np.array(pi, dtype=np.float64)
+        pj = np.array(pj, dtype=np.float64)
+        wi_e = le[i] + alt[i] * (cos_y[i] * pi[:, 0] - sin_y[i] * pi[:, 1])
+        wi_n = ln[i] + alt[i] * (-sin_y[i] * pi[:, 0] - cos_y[i] * pi[:, 1])
+        wj_e = le[j] + alt[j] * (cos_y[j] * pj[:, 0] - sin_y[j] * pj[:, 1])
+        wj_n = ln[j] + alt[j] * (-sin_y[j] * pj[:, 0] - cos_y[j] * pj[:, 1])
+        gate = np.hypot(wi_e - wj_e, wi_n - wj_n) <= args.gps_gate_m
+        if int(gate.sum()) < 10:
+            return None
+        pi, pj = pi[gate], pj[gate]
+        M, inl = cv2.estimateAffinePartial2D(
+            pi.astype(np.float32), pj.astype(np.float32),
+            method=cv2.RANSAC, ransacReprojThreshold=0.015,
+        )
+        if M is None or inl is None or int(inl.sum()) < 10:
+            return None
+        mask = inl.ravel() == 1
+        pi_in, pj_in = pi[mask], pj[mask]
+        wi_e = le[i] + alt[i] * (cos_y[i] * pi_in[:, 0] - sin_y[i] * pi_in[:, 1])
+        wi_n = ln[i] + alt[i] * (-sin_y[i] * pi_in[:, 0] - cos_y[i] * pi_in[:, 1])
+        wj_e = le[j] + alt[j] * (cos_y[j] * pj_in[:, 0] - sin_y[j] * pj_in[:, 1])
+        wj_n = ln[j] + alt[j] * (-sin_y[j] * pj_in[:, 0] - cos_y[j] * pj_in[:, 1])
+        de_med = float(np.median(wi_e - wj_e))
+        dn_med = float(np.median(wi_n - wj_n))
+        mad = float(np.median(np.hypot((wi_e - wj_e) - de_med, (wi_n - wj_n) - dn_med)))
+        if mad > 0.30 or math.hypot(de_med, dn_med) > args.gps_gate_m:
+            return None
+        stride = max(1, len(pi_in) // 16)
+        return i, j, pi_in[::stride], pj_in[::stride]
 
     tie_i_l, tie_j_l, tie_pi_l, tie_pj_l = [], [], [], []
     edge_pairs: list[tuple[int, int]] = []
     deg = np.zeros(n, dtype=np.int32)
-    cos_y = np.cos(np.radians(yaw))
-    sin_y = np.sin(np.radians(yaw))
-
-    for i in range(n):
-        ei0, ni0, ei1, ni1 = footprints[i]
-        ai = (ei1 - ei0) * (ni1 - ni0)
-        nbrs = []
-        for j in range(i + 1, n):
-            ej0, nj0, ej1, nj1 = footprints[j]
-            iw = min(ei1, ej1) - max(ei0, ej0)
-            ih = min(ni1, nj1) - max(ni0, nj0)
-            if iw <= 0 or ih <= 0:
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        for res in pool.map(_match_one_pair, cand_pairs):
+            if res is None:
                 continue
-            ov = (iw * ih) / min(ai, (ej1 - ej0) * (nj1 - nj0))
-            if ov >= 0.15:
-                nbrs.append((ov, j))
-        nbrs.sort(reverse=True)
-        for _ov, j in nbrs[:8]:
-            di, dj = descs[i], descs[j]
-            if di is None or dj is None or len(di) < 15 or len(dj) < 15:
-                continue
-            knn = bf.knnMatch(di, dj, k=2)
-            pi, pj = [], []
-            for pr in knn:
-                if len(pr) == 2 and pr[0].distance < 0.72 * pr[1].distance:
-                    pi.append(kps_norm[i][pr[0].queryIdx])
-                    pj.append(kps_norm[j][pr[0].trainIdx])
-            if len(pi) < 12:
-                continue
-            pi = np.array(pi, dtype=np.float64)
-            pj = np.array(pj, dtype=np.float64)
-            # Pre-gate against telemetry world coordinates BEFORE geometric fit!
-            wi_e = le[i] + alt[i] * (cos_y[i] * pi[:, 0] - sin_y[i] * pi[:, 1])
-            wi_n = ln[i] + alt[i] * (-sin_y[i] * pi[:, 0] - cos_y[i] * pi[:, 1])
-            wj_e = le[j] + alt[j] * (cos_y[j] * pj[:, 0] - sin_y[j] * pj[:, 1])
-            wj_n = ln[j] + alt[j] * (-sin_y[j] * pj[:, 0] - cos_y[j] * pj[:, 1])
-            wd = np.hypot(wi_e - wj_e, wi_n - wj_n)
-            gate = wd <= args.gps_gate_m
-            if int(gate.sum()) < 10:
-                continue
-            pi, pj = pi[gate], pj[gate]
-            M, inl = cv2.estimateAffinePartial2D(
-                pi.astype(np.float32), pj.astype(np.float32),
-                method=cv2.RANSAC, ransacReprojThreshold=0.015,
-            )
-            if M is None or inl is None or int(inl.sum()) < 10:
-                continue
-            mask = inl.ravel() == 1
-            pi_in, pj_in = pi[mask], pj[mask]
-            # World shift MAD check blocks periodic row aliasing cleanly
-            wi_e = le[i] + alt[i] * (cos_y[i] * pi_in[:, 0] - sin_y[i] * pi_in[:, 1])
-            wi_n = ln[i] + alt[i] * (-sin_y[i] * pi_in[:, 0] - cos_y[i] * pi_in[:, 1])
-            wj_e = le[j] + alt[j] * (cos_y[j] * pj_in[:, 0] - sin_y[j] * pj_in[:, 1])
-            wj_n = ln[j] + alt[j] * (-sin_y[j] * pj_in[:, 0] - cos_y[j] * pj_in[:, 1])
-            de_med = float(np.median(wi_e - wj_e))
-            dn_med = float(np.median(wi_n - wj_n))
-            mad = float(np.median(np.hypot((wi_e - wj_e) - de_med, (wi_n - wj_n) - dn_med)))
-            if mad > 0.30 or math.hypot(de_med, dn_med) > args.gps_gate_m:
-                continue
-            stride = max(1, len(pi_in) // 16)
-            for p1, p2 in zip(pi_in[::stride], pj_in[::stride]):
+            i, j, p1s, p2s = res
+            for p1, p2 in zip(p1s, p2s):
                 tie_i_l.append(i)
                 tie_j_l.append(j)
                 tie_pi_l.append(p1)
@@ -599,10 +636,14 @@ def main() -> None:
         x0[3 * i : 3 * i + 3] = [le[i], ln[i], yaw_rad[i]]
     x0[3 * n] = 1.0  # shared global focal/altitude scale multiplier
 
-    # Balanced GPS & yaw priors (dataset-independent: keeps global strip locked without tearing aligned frames)
+    # Balanced GPS & yaw priors + smooth per-strip yaw consistency + firm physical scale prior
     w_pos_f = np.where(is_turnaround | (deg <= 2), 0.80, 0.35)
     w_yaw_f = np.where(is_turnaround | (deg <= 2), 4.0, 2.0)
-    w_scale_global = 2.0
+    w_scale_global = 8.0
+    # Consecutive non-turnaround frame indices for smooth yaw continuity (kills strip slant!)
+    seq_prev = np.array([i - 1 for i in range(1, n) if not is_turnaround[i] and not is_turnaround[i - 1]], dtype=np.int32)
+    seq_curr = seq_prev + 1
+    w_yaw_smooth = 4.0
 
     def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray):
         def proj(params, idx, pts):
@@ -629,10 +670,22 @@ def main() -> None:
             )
             r_yw = w_yaw_f * dy
             r_sg = np.array([w_scale_global * (params[3 * n] - 1.0)])
+            if len(seq_prev) > 0:
+                d_opt = np.arctan2(
+                    np.sin(params[3 * seq_curr + 2] - params[3 * seq_prev + 2]),
+                    np.cos(params[3 * seq_curr + 2] - params[3 * seq_prev + 2]),
+                )
+                d_gps = np.arctan2(
+                    np.sin(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
+                    np.cos(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
+                )
+                r_ys = w_yaw_smooth * np.arctan2(np.sin(d_opt - d_gps), np.cos(d_opt - d_gps))
+                return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_sg, r_ys])
             return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_sg])
 
         m_tie = 2 * len(ti)
-        sp = lil_matrix((m_tie + 3 * n + 1, 3 * n + 1), dtype=np.int8)
+        m_ys = len(seq_prev)
+        sp = lil_matrix((m_tie + 3 * n + 1 + m_ys, 3 * n + 1), dtype=np.int8)
         rows_idx = np.arange(len(ti))
         for k in range(3):
             sp[2 * rows_idx, 3 * ti + k] = 1
@@ -646,11 +699,15 @@ def main() -> None:
             sp[m_tie + n + i, 3 * i + 1] = 1
             sp[m_tie + 2 * n + i, 3 * i + 2] = 1
         sp[m_tie + 3 * n, 3 * n] = 1
+        base_ys = m_tie + 3 * n + 1
+        for k_s in range(m_ys):
+            sp[base_ys + k_s, 3 * seq_prev[k_s] + 2] = 1
+            sp[base_ys + k_s, 3 * seq_curr[k_s] + 2] = 1
 
         lb = np.full(3 * n + 1, -np.inf)
         ub = np.full(3 * n + 1, np.inf)
-        lb[3 * n] = 0.75
-        ub[3 * n] = 1.35
+        lb[3 * n] = 0.88
+        ub[3 * n] = 1.15
 
         res = least_squares(
             residuals, init, bounds=(lb, ub), jac_sparsity=sp,
@@ -811,8 +868,15 @@ def main() -> None:
             sub_cov = cov[y0_:y1_, x0_:x1_]
             sub_cov[pv] = np.minimum(65535, sub_cov[pv].astype(np.int32) + 1).astype(np.uint16)
 
-            # Global Nadir-Closest Voronoi metric (pixel radius from optical center -> eliminates sawtooth!)
-            r2 = (u - cx) ** 2 + (v - cy) ** 2
+            # Global Aisle-Aware Nadir-Closest Voronoi metric:
+            # Hot/bright foreground objects (e.g., solar modules/rooftops) strongly prefer
+            # the camera viewing them closest to nadir so cross-strip seams snap into dark
+            # ground aisles instead of splitting bright module rows!
+            r2_norm = ((u - cx) ** 2 + (v - cy) ** 2) / max(cx * cx + cy * cy, 1.0)
+            p_lo, p_hi = np.percentile(raw, [50, 90])
+            is_obj = (vals >= p_lo + 0.35 * max(float(p_hi - p_lo), 0.5)).astype(np.float32)
+            # Squared radial penalty on outer border of foreground objects
+            r2 = r2_norm * (1.0 + 1.8 * is_obj * r2_norm)
             sub_best = best_r2[y0_:y1_, x0_:x1_]
             take = pv & (r2 < sub_best)
             if take.any():
