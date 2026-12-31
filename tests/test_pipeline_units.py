@@ -17,6 +17,7 @@ from heliomap_pipeline import (
     detect_periodic_shift_risk,
     select_balanced_pairs,
     select_seam_lock_frame,
+    segment_flight_strips,
     settings_hash,
     undistort_norm,
 )
@@ -111,6 +112,13 @@ class TestPipelineHelpers(unittest.TestCase):
         # Edge energy must also be shift-invariant
         img = np.linspace(20.0, 50.0, 32 * 32, dtype=np.float32).reshape((32, 32))
         np.testing.assert_allclose(compute_edge_energy(img), compute_edge_energy(img + 100.0), atol=1e-4)
+
+    def test_segment_flight_strips(self):
+        le = np.array([0, 0, 0, 4, 4, 4], dtype=np.float64)
+        ln = np.array([0, 2, 4, 4, 2, 0], dtype=np.float64)
+        yaw = np.array([0, 1, -1, 180, 179, -179], dtype=np.float64)
+        sid = segment_flight_strips(le, ln, yaw, max_yaw_jump_deg=20.0, max_gap_m=25.0)
+        np.testing.assert_array_equal(sid, [0, 0, 0, 1, 1, 1])
 
 
 if __name__ == "__main__":

@@ -319,6 +319,26 @@ def ang_diff_deg(a: float, b: float) -> float:
     return abs(((a - b + 180.0) % 360.0) - 180.0)
 
 
+def segment_flight_strips(
+    le: np.ndarray,
+    ln: np.ndarray,
+    yaw: np.ndarray,
+    max_yaw_jump_deg: float = 20.0,
+    max_gap_m: float = 25.0,
+) -> np.ndarray:
+    """Segment sequential frames into rigid flight strips based on heading & spacing."""
+    n_f = len(yaw)
+    strip_id = np.zeros(n_f, dtype=np.int32)
+    cur = 0
+    for i in range(1, n_f):
+        dy = ang_diff_deg(float(yaw[i]), float(yaw[i - 1]))
+        gap = float(math.hypot(le[i] - le[i - 1], ln[i] - ln[i - 1]))
+        if dy > max_yaw_jump_deg or gap > max_gap_m:
+            cur += 1
+        strip_id[i] = cur
+    return strip_id
+
+
 def compute_edge_energy(raw_f32: np.ndarray) -> np.ndarray:
     """Symmetric, temperature-blind local gradient magnitude (panel borders, skylights, row edges).
 
@@ -843,12 +863,19 @@ def main() -> None:
         rf = residuals(res.x)[:m_tie]
         return res.x, np.hypot(rf[0::2], rf[1::2])
 
+    strip_id = segment_flight_strips(le, ln, yaw, max_yaw_jump_deg=20.0, max_gap_m=25.0)
+    num_strips = int(strip_id.max()) + 1 if n > 0 else 0
+    strip_stage_a_s = 0.0
+    strip_stage_b_s = 0.0
     opt3 = x0.copy()
     err0 = np.array([0.0])
     err1 = np.array([0.0])
     pruned_ties = 0
     if len(tie_i) >= 10:
-        print("[4/6] Running 2-stage 3-DOF + global-scale + boresight Bundle Adjustment…", flush=True)
+        print(
+            f"[4/6] Hierarchical 2-stage Strip-First -> Cross-Strip Block BA ({num_strips} strips)…",
+            flush=True,
+        )
         c0, s0 = np.cos(x0[2 : 3 * n : 3]), np.sin(x0[2 : 3 * n : 3])
         err0 = np.hypot(
             (x0[3 * tie_i] + alt[tie_i] * (c0[tie_i] * tie_pi[:, 0] - s0[tie_i] * tie_pi[:, 1]))
@@ -856,13 +883,111 @@ def main() -> None:
             (x0[3 * tie_i + 1] + alt[tie_i] * (-s0[tie_i] * tie_pi[:, 0] - c0[tie_i] * tie_pi[:, 1]))
             - (x0[3 * tie_j + 1] + alt[tie_j] * (-s0[tie_j] * tie_pj[:, 0] - c0[tie_j] * tie_pj[:, 1])),
         )
-        opt1, e1 = solve_ba(tie_i, tie_j, tie_pi, tie_pj, x0)
-        keep = e1 <= max(0.35, 3.5 * float(np.median(e1)))
-        pruned_ties = int((~keep).sum())
-        if int(keep.sum()) >= 10:
-            opt3, err1 = solve_ba(tie_i[keep], tie_j[keep], tie_pi[keep], tie_pj[keep], opt1)
+        intra_mask = strip_id[tie_i] == strip_id[tie_j]
+        cross_mask = ~intra_mask
+
+        # Stage A: Rigid along-strip alignment (N-S first on M17, automatic on any site)
+        ta0 = time.time()
+        if int(intra_mask.sum()) >= 10:
+            opt_a, ea = solve_ba(
+                tie_i[intra_mask], tie_j[intra_mask], tie_pi[intra_mask], tie_pj[intra_mask], x0
+            )
+            keep_a = ea <= max(0.35, 3.5 * float(np.median(ea)))
+            pruned_ties += int((~keep_a).sum())
+            if int(keep_a.sum()) >= 10:
+                idx_a = np.where(intra_mask)[0][keep_a]
+                opt_a, _ = solve_ba(tie_i[idx_a], tie_j[idx_a], tie_pi[idx_a], tie_pj[idx_a], opt_a)
         else:
-            opt3, err1 = opt1, e1
+            opt_a = x0.copy()
+        strip_stage_a_s = round(time.time() - ta0, 2)
+
+        # Stage B: Rigid cross-strip block alignment (E-W side-by-side on M17)
+        # Freezes internal shape of each strip -> only 3 params per strip (dE, dN, dYaw)!
+        tb0 = time.time()
+        opt3 = opt_a.copy()
+        if num_strips >= 2 and int(cross_mask.sum()) >= 10:
+            ti_c, tj_c = tie_i[cross_mask], tie_j[cross_mask]
+            tpi_c, tpj_c = tie_pi[cross_mask], tie_pj[cross_mask]
+            s_g_a = float(opt_a[3 * n])
+            dp_a = float(opt_a[3 * n + 1])
+            dr_a = float(opt_a[3 * n + 2])
+            cpb_a, spb_a = math.cos(dp_a), math.sin(dp_a)
+            crb_a, srb_a = math.cos(dr_a), math.sin(dr_a)
+            rb_a = np.array([[1.0, 0.0, 0.0], [0.0, cpb_a, -spb_a], [0.0, spb_a, cpb_a]], dtype=np.float64) @ np.array(
+                [[crb_a, 0.0, srb_a], [0.0, 1.0, 0.0], [-srb_a, 0.0, crb_a]], dtype=np.float64
+            )
+            # Precompute strip centroids and each tie point's ground offset in Stage-A frame
+            sc_e = np.zeros(num_strips, dtype=np.float64)
+            sc_n = np.zeros(num_strips, dtype=np.float64)
+            for sid in range(num_strips):
+                sm = strip_id == sid
+                if sm.any():
+                    sc_e[sid] = float(np.mean(opt_a[0 : 3 * n : 3][sm]))
+                    sc_n[sid] = float(np.mean(opt_a[1 : 3 * n : 3][sm]))
+
+            def _stage_a_world(idx_arr: np.ndarray, pts_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                m = m_pr[idx_arr]
+                rx, ry = pts_arr[:, 0], pts_arr[:, 1]
+                v = np.stack([
+                    m[:, 0, 0] * rx + m[:, 0, 1] * ry + m[:, 0, 2],
+                    m[:, 1, 0] * rx + m[:, 1, 1] * ry + m[:, 1, 2],
+                    m[:, 2, 0] * rx + m[:, 2, 1] * ry + m[:, 2, 2],
+                ], axis=1) @ rb_a.T
+                yw = opt_a[3 * idx_arr + 2]
+                cy, sy = np.cos(yw), np.sin(yw)
+                de = cy * v[:, 0] + sy * v[:, 1]
+                dn = -sy * v[:, 0] + cy * v[:, 1]
+                t = -(alt[idx_arr] * s_g_a) / np.minimum(v[:, 2], -1e-4)
+                return opt_a[3 * idx_arr] + de * t, opt_a[3 * idx_arr + 1] + dn * t
+
+            we1, wn1 = _stage_a_world(ti_c, tpi_c)
+            we2, wn2 = _stage_a_world(tj_c, tpj_c)
+            si_c, sj_c = strip_id[ti_c], strip_id[tj_c]
+            rel_e1, rel_n1 = we1 - sc_e[si_c], wn1 - sc_n[si_c]
+            rel_e2, rel_n2 = we2 - sc_e[sj_c], wn2 - sc_n[sj_c]
+
+            def strip_res(sp_p: np.ndarray) -> np.ndarray:
+                de_s = sp_p[0::3]
+                dn_s = sp_p[1::3]
+                dy_s = sp_p[2::3]
+                c1, s1 = np.cos(dy_s[si_c]), np.sin(dy_s[si_c])
+                c2, s2 = np.cos(dy_s[sj_c]), np.sin(dy_s[sj_c])
+                pe1 = sc_e[si_c] + de_s[si_c] + c1 * rel_e1 - s1 * rel_n1
+                pn1 = sc_n[si_c] + dn_s[si_c] + s1 * rel_e1 + c1 * rel_n1
+                pe2 = sc_e[sj_c] + de_s[sj_c] + c2 * rel_e2 - s2 * rel_n2
+                pn2 = sc_n[sj_c] + dn_s[sj_c] + s2 * rel_e2 + c2 * rel_n2
+                r_c = np.empty(2 * len(ti_c), dtype=np.float64)
+                r_c[0::2] = pe1 - pe2
+                r_c[1::2] = pn1 - pn2
+                # Gentle prior keeps overall site anchored to Stage-A GPS frame
+                r_p = np.concatenate([1.5 * de_s, 1.5 * dn_s, 15.0 * dy_s])
+                return np.concatenate([r_c, r_p])
+
+            sp0 = np.zeros(3 * num_strips, dtype=np.float64)
+            lb_s = np.tile([-3.0, -3.0, math.radians(-2.0)], num_strips)
+            ub_s = np.tile([3.0, 3.0, math.radians(2.0)], num_strips)
+            res_s = least_squares(strip_res, sp0, bounds=(lb_s, ub_s), loss="soft_l1", f_scale=0.15, max_nfev=40)
+            de_s = res_s.x[0::3]
+            dn_s = res_s.x[1::3]
+            dy_s = res_s.x[2::3]
+            for i in range(n):
+                sid = int(strip_id[i])
+                c_s, s_s = math.cos(dy_s[sid]), math.sin(dy_s[sid])
+                re_i = opt_a[3 * i] - sc_e[sid]
+                rn_i = opt_a[3 * i + 1] - sc_n[sid]
+                opt3[3 * i] = sc_e[sid] + de_s[sid] + c_s * re_i - s_s * rn_i
+                opt3[3 * i + 1] = sc_n[sid] + dn_s[sid] + s_s * re_i + c_s * rn_i
+                opt3[3 * i + 2] = opt_a[3 * i + 2] + dy_s[sid]
+            rc_final = strip_res(res_s.x)[: 2 * len(ti_c)]
+            err1 = np.hypot(rc_final[0::2], rc_final[1::2])
+            pruned_ties += int((err1 > max(0.35, 3.5 * float(np.median(err1)))).sum())
+        else:
+            err1 = err0.copy()
+        strip_stage_b_s = round(time.time() - tb0, 2)
+        print(
+            f"      Stage A (along-strip): {strip_stage_a_s}s | Stage B (cross-strip block, {num_strips} strips): {strip_stage_b_s}s",
+            flush=True,
+        )
     global_scale = float(opt3[3 * n])
     pitch_bias_rad = float(opt3[3 * n + 1])
     roll_bias_rad = float(opt3[3 * n + 2])
@@ -1174,7 +1299,10 @@ def main() -> None:
         "matcher": args.matcher,
         "eloftr_fallback_pairs": eloftr_fallback_pairs,
         "geometry_backend": args.geometry_backend,
-        "solver": "3-DOF per frame (e, n, yaw) + shared global scale + shared pitch/roll boresight",
+        "solver": "Hierarchical 2-stage Strip-First (along-strip) -> Cross-Strip Block BA",
+        "num_strips": num_strips,
+        "strip_stage_a_s": strip_stage_a_s,
+        "strip_stage_b_s": strip_stage_b_s,
         "cross_strip_pairs": len(cross_pairs),
         "cross_strip_gate_m": args.cross_strip_gate_m,
         "pitch_boresight_deg": round(math.degrees(pitch_bias_rad), 4),
