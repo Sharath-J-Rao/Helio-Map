@@ -87,6 +87,158 @@ def _recommendations(manifest: dict) -> list[dict]:
     return findings
 
 
+
+def _triage_score(findings: list[dict], quality_gate_details: dict, failed: bool = False) -> int:
+    """Deterministic investigation priority; not a spatial or radiometric quality score."""
+    critical = sum(1 for item in findings if item.get("level") == "critical")
+    warnings = sum(1 for item in findings if item.get("level") == "warning")
+    failed_gates = sum(1 for item in quality_gate_details.values()
+                       if isinstance(item, dict) and item.get("passed") is False)
+    return int((1000 if failed else 0) + critical * 200 + failed_gates * 25 + warnings * 5)
+
+
+def _update_worst_runs_index(run_dir: Path, record: dict) -> Path:
+    """Maintain a small workspace index without deleting any per-run evidence."""
+    diagnostics_dir = Path(run_dir).parent.parent / "diagnostics"
+    diagnostics_dir.mkdir(parents=True, exist_ok=True)
+    json_path = diagnostics_dir / "worst_runs.json"
+    text_path = diagnostics_dir / "WORST_RUNS_COPY.txt"
+    try:
+        existing = json.loads(json_path.read_text(encoding="utf-8")) if json_path.exists() else []
+        if not isinstance(existing, list):
+            existing = []
+    except (OSError, json.JSONDecodeError):
+        existing = []
+    rows = [item for item in existing if item.get("run_id") != record.get("run_id")]
+    rows.append(record)
+    rows.sort(key=lambda item: (
+        int(item.get("triage_score") or 0),
+        str(item.get("created_utc") or ""),
+    ), reverse=True)
+    rows = rows[:10]
+    tmp_json = json_path.with_suffix(".json.tmp")
+    tmp_json.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    tmp_json.replace(json_path)
+
+    lines = [
+        "HELIO MAP - WORST RECENT RUNS (COPY/PASTE INTO AN LLM CHAT)",
+        "Triage score is an investigation-priority heuristic, NOT a geometry, map, or temperature accuracy score.",
+        "Paste this text first. Do not upload the debug ZIP unless the text evidence shows it is necessary.",
+        f"Index updated UTC: {dt.datetime.now(dt.timezone.utc).isoformat()}",
+        "",
+    ]
+    for index, item in enumerate(rows, 1):
+        lines.extend([
+            f"{index}. RUN {item.get('run_id')} | status={item.get('status')} | triage_score={item.get('triage_score')} | created_utc={item.get('created_utc')}",
+            f"   commit={item.get('commit_sha') or 'not recorded'} | frames={item.get('frames_ingested', 'unknown')} | components={item.get('connected_components', 'unknown')} | residual_p90_cm={item.get('residual_after_p90_cm', 'not measured')}",
+        ])
+        for finding in item.get("top_findings", [])[:5]:
+            lines.append(f"   - {finding}")
+        for error in item.get("error_lines", [])[-5:]:
+            lines.append(f"   ERROR> {error}")
+        lines.append(f"   Per-run copy/paste file: files/outputs/{item.get('run_id')}/llm_handoff.txt")
+        lines.append("")
+    lines.extend([
+        "LLM instructions: diagnose using only supplied evidence; do not invent missing values.",
+        "Ask for a specific small frame/crop/log range only when required. Do not request source ZIPs or full rasters by default.",
+        "Separate implemented code, runtime checks, CI checks, dataset validation, and independent accuracy validation.",
+    ])
+    text_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return text_path
+
+
+def _write_llm_handoff(
+    run_dir: Path, manifest: dict, diagnostics: dict, findings: list[dict],
+    gate_details: dict, log_path: Path | None = None, status: str = "completed",
+    return_code: int = 0,
+) -> str:
+    """Create a plain-text, quota-free copy/paste diagnostic handoff for this run."""
+    run_id = manifest.get("run_id", Path(run_dir).name)
+    timings = manifest.get("timings_s") or {}
+    failed_gates = [
+        f"{key}: actual={value.get('actual')} threshold={value.get('threshold')}"
+        for key, value in gate_details.items()
+        if isinstance(value, dict) and value.get("passed") is False
+    ]
+    log_lines = diagnostics.get("log_tail") or []
+    log_signals = diagnostics.get("runtime_log_signals") or []
+    surface = manifest.get("surface_3d") or {}
+    radiometry = manifest.get("radiometry") or {}
+    transfer = manifest.get("sample_transfer") or {}
+    performance = diagnostics.get("performance_insights") or []
+    code_hashes = manifest.get("source_code_sha256") or {}
+    lines = [
+        "HELIO MAP - COPY/PASTE LLM RUN HANDOFF",
+        "Receiving LLM: read docs/LLM_HANDOFF_PLAYBOOK.pdf, docs/PIPELINE_GEOMETRY_REFERENCE.pdf,",
+        "and docs/FAILURE_TRIAGE_AND_EVIDENCE.pdf before proposing code changes.",
+        "Diagnose from supplied evidence; do not invent missing values. Request only the smallest extra evidence needed.",
+        "Do not request source ZIPs/full GeoTIFFs by default. This text file is provided to avoid file-upload quota.",
+        "",
+        f"RUN_ID: {run_id}",
+        f"STATUS: {status}",
+        f"RETURN_CODE: {return_code}",
+        f"CREATED_UTC: {diagnostics.get('report_created_utc') or dt.datetime.now(dt.timezone.utc).isoformat()}",
+        f"APPLICATION_MODE: {manifest.get('mode', 'unknown')}",
+        f"COMMIT_SHA: {manifest.get('commit_sha') or 'not recorded in run manifest'}",
+        f"CODE_SHA256: {json.dumps(code_hashes, sort_keys=True)}",
+        f"SOURCE_CONTEXT: {json.dumps(manifest.get('run_input_context', {}), sort_keys=True)}",
+        "",
+        "DATASET / SENSOR",
+        f"frames_ingested={manifest.get('frames_ingested')}; input_frame_count_estimate={manifest.get('input_frame_count_estimate')}; frames_quarantined={manifest.get('frames_quarantined')}",
+        f"sensor_models={manifest.get('sensor_models')}; image={manifest.get('image_width')}x{manifest.get('image_height')}; epsg={manifest.get('epsg')}; gsd_m={manifest.get('gsd_m')}",
+        f"camera_intrinsics={json.dumps(manifest.get('camera_intrinsics', {}), sort_keys=True)}",
+        "",
+        "MATCHING / CALIBRATION",
+        f"connected_components={manifest.get('connected_components')}; tie_observations={manifest.get('tie_observations')}; pruned_outlier_ties={manifest.get('pruned_outlier_ties')}",
+        f"residual_median_cm={manifest.get('residual_after_median_cm')}; residual_p90_cm={manifest.get('residual_after_p90_cm')}; residual_p99_cm={manifest.get('residual_after_p99_cm')}",
+        f"gps_shift_median_m={manifest.get('gps_shift_median_m')}; gps_shift_p90_m={manifest.get('gps_shift_p90_m')}; gps_shift_p99_m={manifest.get('gps_shift_p99_m')}; gps_shift_max_m={manifest.get('gps_shift_max_m')}",
+        f"global_scale={manifest.get('global_scale')}; calibration_gate_passed={diagnostics.get('quality_gate_passed')}",
+        f"failed_quality_gates={json.dumps(failed_gates)}",
+        "",
+        "3D / ORTHOMOSAIC",
+        f"surface_3d={json.dumps(surface, sort_keys=True)}",
+        f"sample_transfer={json.dumps(transfer, sort_keys=True)}",
+        f"grid_georeference={json.dumps(diagnostics.get('grid_georeference', {}), sort_keys=True)}",
+        f"valid_pixel_percent={diagnostics.get('valid_pixel_percent')}",
+        "NOTE: a sparse surface is not a dense DSM or full 6-DOF SfM. Flat-ground fallback may remain in unsupported areas.",
+        "",
+        "RADIOMETRY",
+        f"radiometry={json.dumps(radiometry, sort_keys=True)}",
+        "NOTE: overlap tie temperature consistency is not independent reference-target temperature accuracy.",
+        "",
+        "PERFORMANCE",
+        f"timings_s={json.dumps(timings, sort_keys=True)}",
+        f"raw_memmap_cache={json.dumps(manifest.get('raw_memmap_cache', {}), sort_keys=True)}",
+        f"performance_stage_ranking={json.dumps(diagnostics.get('performance_stage_ranking', []), sort_keys=True)}",
+    ]
+    for item in performance:
+        lines.append(f"PERFORMANCE_HINT: {item}")
+    lines.extend(["", "AUTOMATED FINDINGS"])
+    for item in findings:
+        lines.append(f"[{item.get('level', 'info').upper()}] {item.get('title')}: {item.get('detail')}")
+    lines.extend(["", "WARNING / ERROR LOG SIGNALS"])
+    if log_signals:
+        lines.extend(log_signals[-60:])
+    else:
+        lines.append("No warning/error pattern was detected in the retained log tail.")
+    lines.extend(["", "LAST PIPELINE LOG LINES"])
+    lines.extend(log_lines[-60:] if log_lines else ["No pipeline log tail available."])
+    lines.extend([
+        "",
+        "RELEVANT ARTIFACTS",
+        "quality_report.pdf, quality_report.html, diagnostics.json, run_manifest.json, grid_georef.json,",
+        "frame_diagnostics.csv, camera_poses.csv, tie_network.csv, pipeline.log, debug_bundle.zip (optional).",
+        "The debug ZIP excludes original thermal source photos and full-size GeoTIFFs by default.",
+        "",
+        "NEXT DIAGNOSTIC ACTION",
+        "Identify the most likely failing stage from the evidence above. Cite the exact metrics/log lines.",
+        "Recommend one targeted code/data change and the minimum regression/runtime check. Do not run broad evaluations mid-implementation.",
+        "Do not claim geospatial or temperature accuracy without independent checkpoints/reference targets.",
+        "",
+        "END OF COPY/PASTE HANDOFF",
+    ])
+    return "\n".join(str(line) for line in lines) + "\n"
+
 def _write_csv(path: Path, rows: list[dict], columns: list[str]) -> None:
     with path.open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
