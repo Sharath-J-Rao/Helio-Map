@@ -155,7 +155,8 @@ def get_xmp_value(xmp: str, tag: str) -> str:
 
 def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
     try:
-        head = fp.read_bytes()[:262144]
+        with fp.open("rb") as stream:
+            head = stream.read(262144)
     except OSError as exc:
         return None, {"file_name": fp.name, "reason": f"read_error: {exc}"}
     m = re.search(rb"<x:xmpmeta.*?</x:xmpmeta>", head, re.DOTALL)
@@ -166,7 +167,9 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
         lat = float(get_xmp_value(xmp, "drone-dji:GpsLatitude"))
         lon = float(get_xmp_value(xmp, "drone-dji:GpsLongitude"))
         rel_alt = float(get_xmp_value(xmp, "drone-dji:RelativeAltitude"))
-        yaw = float(get_xmp_value(xmp, "drone-dji:GimbalYawDegree"))
+        gimbal_yaw = get_xmp_value(xmp, "drone-dji:GimbalYawDegree")
+        flight_yaw = get_xmp_value(xmp, "drone-dji:FlightYawDegree")
+        yaw = float(gimbal_yaw if gimbal_yaw else flight_yaw)
         pitch = float(get_xmp_value(xmp, "drone-dji:GimbalPitchDegree") or -90.0)
         roll = float(get_xmp_value(xmp, "drone-dji:GimbalRollDegree") or 0.0)
     except ValueError:
@@ -199,6 +202,7 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
         "GPSLongitude": lon,
         "RelativeAltitude": rel_alt,
         "GimbalYawDegree": yaw,
+        "FlightYawDegree": float(get_xmp_value(xmp, "drone-dji:FlightYawDegree") or yaw),
         "GimbalPitchDegree": pitch,
         "GimbalRollDegree": roll,
         "Model": model,
