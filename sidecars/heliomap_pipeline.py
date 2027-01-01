@@ -1025,10 +1025,16 @@ def main() -> None:
         di, dj = descs[i], descs[j]
         if di is None or dj is None or len(di) < 15 or len(dj) < 15:
             return None
-        knn = _get_thread_bf().knnMatch(di, dj, k=2)
+        bf = _get_thread_bf()
+        knn = bf.knnMatch(di, dj, k=2)
+        # Mutual nearest-neighbour agreement reduces one-way repeated-row aliases.
+        reverse_best = {int(m.queryIdx): int(m.trainIdx) for m in bf.match(dj, di)}
         pi, pj, ui, uj, match_quality = [], [], [], [], []
         for pr in knn:
-            if len(pr) == 2 and pr[0].distance < 0.72 * pr[1].distance:
+            if (
+                len(pr) == 2 and pr[0].distance < 0.72 * pr[1].distance and
+                reverse_best.get(int(pr[0].trainIdx)) == int(pr[0].queryIdx)
+            ):
                 pi.append(kps_norm[i][pr[0].queryIdx])
                 pj.append(kps_norm[j][pr[0].trainIdx])
                 ui.append(kps_px[i][pr[0].queryIdx])
