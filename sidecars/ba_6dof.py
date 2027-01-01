@@ -149,10 +149,45 @@ def solve_6dof_bundle_adjustment(
     w_sm_xy_rate = 0.45
     w_sm_xy_curve = 10.0
 
+    def _robust_sigma(values) -> float:
+        values = np.asarray(values, dtype=np.float64)
+        if values.size == 0:
+            return float("nan")
+        med = float(np.median(values))
+        return float(1.4826 * np.median(np.abs(values - med)))
+
+    if len(seq_triplets) >= 20:
+        tri_a, tri_b, tri_c = seq_triplets.T
+        d2_e = le[tri_a] - 2.0 * le[tri_b] + le[tri_c]
+        d2_n = ln[tri_a] - 2.0 * ln[tri_b] + ln[tri_c]
+        gps_sigma_xy = float(math.hypot(
+            _robust_sigma(d2_e) / math.sqrt(6.0),
+            _robust_sigma(d2_n) / math.sqrt(6.0),
+        ))
+        d2_yaw = np.arctan2(
+            np.sin(yaw_rad[tri_a] - 2.0 * yaw_rad[tri_b] + yaw_rad[tri_c]),
+            np.cos(yaw_rad[tri_a] - 2.0 * yaw_rad[tri_b] + yaw_rad[tri_c]),
+        )
+        heading_sigma_deg = math.degrees(_robust_sigma(d2_yaw) / math.sqrt(6.0))
+    else:
+        gps_sigma_xy, heading_sigma_deg = 0.75, 0.5
+    median_agl_m = max(1.0, float(np.median(np.abs(alt))))
+    max_position_adjustment_m = float(np.clip(
+        0.35 + 3.0 * gps_sigma_xy, 0.60, max(1.5, min(8.0, 0.15 * median_agl_m))
+    ))
+    max_yaw_adjustment_deg = float(np.clip(0.25 + 3.0 * heading_sigma_deg, 0.75, 5.0))
+
     # Safe physical bounds around telemetry priors (prevents gimbal flip / underground cameras)
     lb = np.full(n_params, -np.inf, dtype=np.float64)
     ub = np.full(n_params, np.inf, dtype=np.float64)
     alt_margin = np.maximum(1.5, 0.15 * np.abs(alt))
+    lb[0::6] = le - max_position_adjustment_m
+    ub[0::6] = le + max_position_adjustment_m
+    lb[1::6] = ln - max_position_adjustment_m
+    ub[1::6] = ln + max_position_adjustment_m
+    yaw_margin = math.radians(max_yaw_adjustment_deg)
+    lb[3::6] = yaw_rad - yaw_margin
+    ub[3::6] = yaw_rad + yaw_margin
     lb[2::6] = np.maximum(1.5, alt - alt_margin)
     ub[2::6] = np.maximum(lb[2::6] + 1.0, alt + alt_margin)
     att_tol = math.radians(6.0)
