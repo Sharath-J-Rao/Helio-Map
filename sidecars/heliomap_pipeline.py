@@ -799,8 +799,17 @@ def main() -> None:
         fx = float(args.fx) * (fw / 640.0)
         fy = fx
         cx, cy = fw * 0.5, fh * 0.5
-        bc = BrownConradyCoeffs(k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1))
-        fx_source = "manual fallback value scaled to decoded image width"
+        learned_scale = float(learned_profile.get("fx_scale", 1.0)) if learned_profile else 1.0
+        fx *= learned_scale
+        fy *= learned_scale
+        bc = BrownConradyCoeffs(
+            k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1),
+            k2=float(learned_profile.get("k2", 0.0)) if learned_profile else 0.0,
+            p1=float(learned_profile.get("p1", 0.0)) if learned_profile else 0.0,
+            p2=float(learned_profile.get("p2", 0.0)) if learned_profile else 0.0,
+            k3=float(learned_profile.get("k3", 0.0)) if learned_profile else 0.0,
+        )
+        fx_source = "manual fallback value scaled to decoded image width" + (" + approved camera profile" if learned_profile else "")
         cal_date = None
     elif dewarp_cal is not None:
         fx, fy, cx, cy = dewarp_cal.fx, dewarp_cal.fy, dewarp_cal.cx, dewarp_cal.cy
@@ -808,18 +817,32 @@ def main() -> None:
         fx_source = f"dji_xmp_dewarp_data ({dewarp_cal.calibration_date or 'undated'})"
         cal_date = dewarp_cal.calibration_date
     elif spec_fx is not None:
-        fx = float(spec_fx)
+        learned_scale = float(learned_profile.get("fx_scale", 1.0)) if learned_profile else 1.0
+        fx = float(spec_fx) * learned_scale
         fy = fx
         cx, cy = fw * 0.5, fh * 0.5
-        bc = BrownConradyCoeffs(k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1))
-        fx_source = spec_fx_source
+        bc = BrownConradyCoeffs(
+            k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1),
+            k2=float(learned_profile.get("k2", 0.0)) if learned_profile else 0.0,
+            p1=float(learned_profile.get("p1", 0.0)) if learned_profile else 0.0,
+            p2=float(learned_profile.get("p2", 0.0)) if learned_profile else 0.0,
+            k3=float(learned_profile.get("k3", 0.0)) if learned_profile else 0.0,
+        )
+        fx_source = spec_fx_source + (" + approved camera profile" if learned_profile else "")
         cal_date = None
     else:
-        fx = float(args.fx) * (fw / 640.0)
+        learned_scale = float(learned_profile.get("fx_scale", 1.0)) if learned_profile else 1.0
+        fx = float(args.fx) * (fw / 640.0) * learned_scale
         fy = fx
         cx, cy = fw * 0.5, fh * 0.5
-        bc = BrownConradyCoeffs(k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1))
-        fx_source = "manual fallback; no manufacturer thermal DFOV available for this model"
+        bc = BrownConradyCoeffs(
+            k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1),
+            k2=float(learned_profile.get("k2", 0.0)) if learned_profile else 0.0,
+            p1=float(learned_profile.get("p1", 0.0)) if learned_profile else 0.0,
+            p2=float(learned_profile.get("p2", 0.0)) if learned_profile else 0.0,
+            k3=float(learned_profile.get("k3", 0.0)) if learned_profile else 0.0,
+        )
+        fx_source = "manual fallback; no manufacturer thermal DFOV available for this model" + (" + approved camera profile" if learned_profile else "")
         cal_date = None
         if args.fx_source == "spec":
             print(f"      [warn] No documented thermal DFOV for {camera_model}; using configured manual fx fallback.", flush=True)
