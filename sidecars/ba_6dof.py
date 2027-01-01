@@ -130,6 +130,11 @@ def solve_6dof_bundle_adjustment(
         dtype=np.int32,
     )
     seq_curr = seq_prev + 1
+    seq_triplets = np.asarray(
+        [(i - 1, i, i + 1) for i in range(1, n - 1)
+         if not (near_turn[i - 1] or near_turn[i] or near_turn[i + 1])],
+        dtype=np.int32,
+    ).reshape(-1, 3)
     d_gps_yaw = np.arctan2(
         np.sin(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
         np.cos(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
@@ -141,6 +146,8 @@ def solve_6dof_bundle_adjustment(
     w_sm_z = 3.0
     w_sm_yaw = 4.0
     w_sm_att = 18.0
+    w_sm_xy_rate = 0.40
+    w_sm_xy_curve = 6.0
 
     # Safe physical bounds around telemetry priors (prevents gimbal flip / underground cameras)
     lb = np.full(n_params, -np.inf, dtype=np.float64)
@@ -158,7 +165,8 @@ def solve_6dof_bundle_adjustment(
     def _run_stage(ti, tj, tpi, tpj, init_vec, zg, nfev):
         m_tie = 2 * len(ti)
         m_seq = len(seq_prev)
-        m_total = m_tie + 6 * n + 4 * m_seq
+        m_trip = len(seq_triplets)
+        m_total = m_tie + 6 * n + 6 * m_seq + 2 * m_trip
 
         def residuals(params):
             e1, n1 = _project_6dof_np(params, ti, tpi, z_ground=zg)
@@ -175,16 +183,27 @@ def solve_6dof_bundle_adjustment(
             r_p = w_att * (params[4::6] - pitch_rad)
             r_r = w_att * (params[5::6] - roll_rad)
 
-            if m_seq == 0:
-                return np.concatenate([r_tie, r_e, r_n, r_z, r_y, r_p, r_r])
+            if m_seq > 0:
+                dy_s = params[6 * seq_curr + 3] - params[6 * seq_prev + 3]
+                d_opt_y = np.arctan2(np.sin(dy_s), np.cos(dy_s))
+                r_sy = w_sm_yaw * np.arctan2(np.sin(d_opt_y - d_gps_yaw), np.cos(d_opt_y - d_gps_yaw))
+                r_sz = w_sm_z * ((params[6 * seq_curr + 2] - params[6 * seq_prev + 2]) - d_gps_z)
+                r_sp = w_sm_att * ((params[6 * seq_curr + 4] - params[6 * seq_prev + 4]) - d_gps_pitch)
+                r_sr = w_sm_att * ((params[6 * seq_curr + 5] - params[6 * seq_prev + 5]) - d_gps_roll)
+            else:
+                r_sz = r_sy = r_sp = r_sr = np.zeros(0, dtype=np.float64)
 
-            dy_s = params[6 * seq_curr + 3] - params[6 * seq_prev + 3]
-            d_opt_y = np.arctan2(np.sin(dy_s), np.cos(dy_s))
-            r_sy = w_sm_yaw * np.arctan2(np.sin(d_opt_y - d_gps_yaw), np.cos(d_opt_y - d_gps_yaw))
-            r_sz = w_sm_z * ((params[6 * seq_curr + 2] - params[6 * seq_prev + 2]) - d_gps_z)
-            r_sp = w_sm_att * ((params[6 * seq_curr + 4] - params[6 * seq_prev + 4]) - d_gps_pitch)
-            r_sr = w_sm_att * ((params[6 * seq_curr + 5] - params[6 * seq_prev + 5]) - d_gps_roll)
-            return np.concatenate([r_tie, r_e, r_n, r_z, r_y, r_p, r_r, r_sz, r_sy, r_sp, r_sr])
+            corr_e = params[0::6] - le
+            corr_n = params[1::6] - ln
+            r_erate = w_sm_xy_rate * (corr_e[seq_curr] - corr_e[seq_prev])
+            r_nrate = w_sm_xy_rate * (corr_n[seq_curr] - corr_n[seq_prev])
+            tri_a, tri_b, tri_c = seq_triplets.T if m_trip else (np.zeros(0, dtype=np.int32),) * 3
+            r_ecurve = w_sm_xy_curve * (corr_e[tri_a] - 2.0 * corr_e[tri_b] + corr_e[tri_c])
+            r_ncurve = w_sm_xy_curve * (corr_n[tri_a] - 2.0 * corr_n[tri_b] + corr_n[tri_c])
+            return np.concatenate([
+                r_tie, r_e, r_n, r_z, r_y, r_p, r_r,
+                r_sz, r_sy, r_sp, r_sr, r_erate, r_nrate, r_ecurve, r_ncurve,
+            ])
 
         # Pure sparse graph-colored Jacobian (no dense global columns!)
         sp = lil_matrix((m_total, n_params), dtype=np.int8)
@@ -197,12 +216,27 @@ def solve_6dof_bundle_adjustment(
         frame_idx = np.arange(n)
         for k in range(6):
             sp[m_tie + k * n + frame_idx, 6 * frame_idx + k] = 1
+        base_s = m_tie + 6 * n
         if m_seq > 0:
-            base_s = m_tie + 6 * n
             s_rows = np.arange(m_seq)
             for slot, dof in enumerate((2, 3, 4, 5)):
                 sp[base_s + slot * m_seq + s_rows, 6 * seq_prev + dof] = 1
                 sp[base_s + slot * m_seq + s_rows, 6 * seq_curr + dof] = 1
+        base_xy_rate = base_s + 4 * m_seq
+        if m_seq > 0:
+            s_rows = np.arange(m_seq)
+            sp[base_xy_rate + s_rows, 6 * seq_prev] = 1
+            sp[base_xy_rate + s_rows, 6 * seq_curr] = 1
+            sp[base_xy_rate + m_seq + s_rows, 6 * seq_prev + 1] = 1
+            sp[base_xy_rate + m_seq + s_rows, 6 * seq_curr + 1] = 1
+        base_xy_curve = base_xy_rate + 2 * m_seq
+        if m_trip > 0:
+            s_rows = np.arange(m_trip)
+            tri_a, tri_b, tri_c = seq_triplets.T
+            for row_offset, dof in ((0, 0), (m_trip, 1)):
+                sp[base_xy_curve + row_offset + s_rows, 6 * tri_a + dof] = 1
+                sp[base_xy_curve + row_offset + s_rows, 6 * tri_b + dof] = 1
+                sp[base_xy_curve + row_offset + s_rows, 6 * tri_c + dof] = 1
 
         res = least_squares(
             residuals,
