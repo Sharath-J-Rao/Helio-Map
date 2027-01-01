@@ -2488,8 +2488,9 @@ def main() -> None:
             "distortion_source": (
                 "DJI XMP DewarpData" if dewarp_cal is not None
                 else ("stored per-camera calibration profile" if learned_profile is not None and "k1" in learned_profile
-                      else ("explicit manual k1" if abs(float(args.k1)) > 1e-12
-                            else "conservative zero-distortion fallback"))
+                      else ("per-flight self-calibrated radial k1" if self_calibration_info.get("accepted") and self_calibration_info.get("k1_released")
+                            else ("explicit manual k1" if abs(float(args.k1)) > 1e-12
+                                  else "conservative zero-distortion fallback")))
             ),
             "distortion_model": "Brown-Conrady k1,k2,p1,p2,k3",
             "per_flight_intrinsics_self_calibration": bool(self_calibration_info.get("accepted")),
@@ -2511,6 +2512,7 @@ def main() -> None:
                 "heliomap_pipeline.py": Path(__file__),
                 "geometry3d.py": Path(__file__).with_name("geometry3d.py"),
                 "camera_distortion.py": Path(__file__).with_name("camera_distortion.py"),
+                "camera_self_calibration.py": Path(__file__).with_name("camera_self_calibration.py"),
                 "thermal_qc.py": Path(__file__).with_name("thermal_qc.py"),
                 "geo_qa.py": Path(__file__).with_name("geo_qa.py"),
                 "compute_backend.py": Path(__file__).with_name("compute_backend.py"),
