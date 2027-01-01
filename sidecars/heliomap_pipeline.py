@@ -828,18 +828,35 @@ def main() -> None:
         if max(dp, dn) > 20.0:
             is_turnaround[i] = True
 
+    # Keep only the actual yaw-detected turn frames out of rendering; the broader
+    # GPS manoeuvre window below is a smoothness boundary, not a reason to discard
+    # potentially useful thermal coverage.
+    render_exclude_mask = is_turnaround.copy()
+
     # Detect gradual U-turns from the GPS course across a short adaptive window.
     # This complements per-frame gimbal-yaw jumps and avoids assuming a particular
     # sensor, line count, or frame count per pass.
     turn_window = min(10, max(3, int(round(n * 0.01))))
     gps_turn_centers = []
+    gps_turn_candidate_mask = np.zeros(n, dtype=bool)
     for i in range(turn_window, n - turn_window):
         before = np.array([le[i] - le[i - turn_window], ln[i] - ln[i - turn_window]], dtype=np.float64)
         after = np.array([le[i + turn_window] - le[i], ln[i + turn_window] - ln[i]], dtype=np.float64)
         nb, na = float(np.linalg.norm(before)), float(np.linalg.norm(after))
         if nb > 0.5 and na > 0.5 and float(np.dot(before, after) / (nb * na)) < math.cos(math.radians(110.0)):
             gps_turn_centers.append(i)
+            gps_turn_candidate_mask[i] = True
             is_turnaround[max(0, i - turn_window - 1):min(n, i + turn_window + 2)] = True
+
+    # Collapse contiguous course-reversal candidates to their local centre and
+    # exclude only that tiny core from rendering. Keep the wider region solely for
+    # segmentation/lag/smoothness boundaries.
+    reversal_idx = np.flatnonzero(gps_turn_candidate_mask)
+    if len(reversal_idx):
+        groups = np.split(reversal_idx, np.where(np.diff(reversal_idx) > 1)[0] + 1)
+        for group in groups:
+            center = int(round(float(np.median(group))))
+            render_exclude_mask[max(0, center - 1):min(n, center + 2)] = True
 
     # 1-frame buffer around both yaw-detected and GPS-detected turnaround regions.
     near_turn = is_turnaround.copy()
@@ -1195,8 +1212,10 @@ def main() -> None:
 
     # Trust the telemetry enough to prevent tie-point overfit, while allowing a
     # smooth correction where the image network provides stronger local evidence.
-    w_pos_f = np.where(near_turn | (deg <= 3), 3.20, 2.40)
-    w_yaw_f = np.where(near_turn | (deg <= 3), 6.5, 4.0)
+    # Coarse GPS anchors: image ties refine the track, while the local correction
+    # smoothness and adaptive trust region prevent it from bending between frames.
+    w_pos_f = np.where(near_turn | (deg <= 3), 1.20, 0.65)
+    w_yaw_f = np.where(near_turn | (deg <= 3), 4.0, 2.5)
     w_scale_global = 12.0
     w_alt_drift = 18.0
     w_boresight = 24.0
@@ -1237,10 +1256,18 @@ def main() -> None:
     else:
         gps_sigma_xy, heading_sigma_deg = 0.75, 0.5
     median_agl_m = max(1.0, float(np.median(np.abs(alt))))
+    # Estimate the image's ground-footprint diagonal from this run's calibrated /
+    # nominal intrinsics. This scales the correction trust region across sensor sizes,
+    # lens FOVs and flight altitudes rather than using an M17-specific metre limit.
+    camera_footprint_diagonal_m = 2.0 * median_agl_m * math.hypot(
+        fw / (2.0 * max(float(fx), 1.0)), fh / (2.0 * max(float(fy), 1.0))
+    )
+    position_limit_ceiling_m = max(1.5, min(8.0, 0.12 * median_agl_m))
     max_position_adjustment_m = float(np.clip(
-        0.35 + 3.0 * gps_sigma_xy, 0.60, max(1.5, min(8.0, 0.15 * median_agl_m))
+        max(0.03 * camera_footprint_diagonal_m, 0.35 + 3.0 * gps_sigma_xy),
+        0.75, position_limit_ceiling_m,
     ))
-    max_yaw_adjustment_deg = float(np.clip(0.25 + 3.0 * heading_sigma_deg, 0.75, 5.0))
+    max_yaw_adjustment_deg = float(np.clip(0.50 + 3.0 * heading_sigma_deg, 2.0, 5.0))
     d_gps_yaw = np.arctan2(
         np.sin(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
         np.cos(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
@@ -1676,10 +1703,14 @@ def main() -> None:
         cx, cy, fx, fy, bc,
     )
     has_straight = bool((~near_turn).any())
-    render_indices = [i for i in range(n) if not (has_straight and near_turn[i])]
+    render_indices = [i for i in range(n) if not render_exclude_mask[i]]
     skipped_turnarounds = n - len(render_indices)
     if skipped_turnarounds > 0:
-        print(f"      Skipping {skipped_turnarounds} turnaround/transition frame(s) in render for clean borders.", flush=True)
+        print(
+            f"      Excluding only {skipped_turnarounds} central turn frame(s) from rendering; "
+            "the wider transition zone remains available for coverage.",
+            flush=True,
+        )
 
     boxes = []
     for i in range(n):
@@ -2262,7 +2293,8 @@ def main() -> None:
             "max_position_adjustment_m": round(float(max_position_adjustment_m), 3),
             "max_yaw_adjustment_deg": round(float(max_yaw_adjustment_deg), 3),
             "median_agl_m": round(float(median_agl_m), 2),
-            "estimation_method": "robust MAD of non-turnaround GPS/heading second differences; altitude-scaled ceiling",
+            "camera_footprint_diagonal_m": round(float(camera_footprint_diagonal_m), 3),
+            "estimation_method": "robust MAD of non-turnaround GPS/heading second differences; camera-footprint-scaled floor and altitude-scaled ceiling",
         },
         "global_scale": round(global_scale, 5),
         "altitude_drift_frac": round(altitude_drift_frac, 5),
