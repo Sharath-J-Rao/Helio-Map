@@ -23,9 +23,35 @@ from sfm_backend import parse_colmap_cameras_txt, parse_colmap_images_txt
 from geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
                          sample_surface_height, triangulate_tie_points)
 from calibration_memory import evaluate_quality_gates, load_profile, suggest_next_settings, update_profile_from_manifest
+from overlap_graph import build_footprint_candidates, spatially_distributed_indices
 
 
 class TestPipelineHelpers(unittest.TestCase):
+    def test_footprint_overlap_graph_keeps_low_overlap_cross_strip_pair(self):
+        # Two 10x10m frames with only 20% overlap must still become candidates.
+        footprints = [
+            np.array([[0, 0], [10, 0], [10, 10], [0, 10]], dtype=np.float64),
+            np.array([[8, 0], [18, 0], [18, 10], [8, 10]], dtype=np.float64),
+            np.array([[40, 0], [50, 0], [50, 10], [40, 10]], dtype=np.float64),
+        ]
+        centers = np.array([[5, 5], [13, 5], [45, 5]], dtype=np.float64)
+        pairs, metrics = build_footprint_candidates(
+            footprints, centers, max_neighbors=4, min_overlap_fraction=0.15
+        )
+        self.assertIn((0, 1), pairs)
+        self.assertGreaterEqual(metrics["projected_overlap_pairs"], 1)
+        self.assertAlmostEqual(metrics["median_projected_overlap_fraction"], 0.2, places=3)
+
+    def test_tie_sampling_spreads_points_instead_of_regular_stride(self):
+        x, y = np.meshgrid(np.linspace(0, 99, 10), np.linspace(0, 99, 10))
+        points = np.column_stack([x.ravel(), y.ravel()])
+        selected = spatially_distributed_indices(points, np.zeros(len(points)), max_points=12)
+        self.assertEqual(len(selected), 12)
+        self.assertEqual(len(np.unique(selected)), 12)
+        chosen = points[selected]
+        self.assertGreater(float(np.ptp(chosen[:, 0])), 70.0)
+        self.assertGreater(float(np.ptp(chosen[:, 1])), 70.0)
+
     def test_sparse_3d_triangulates_known_point(self):
         centers = np.array([[0.0, 0.0, 10.0], [1.0, 0.0, 10.0]])
         rotations = [build_r_c2w(0.0), build_r_c2w(0.0)]
