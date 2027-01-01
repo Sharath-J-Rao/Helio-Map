@@ -1695,7 +1695,8 @@ def main() -> None:
         self_calibration_info = estimate_shared_camera_calibration(
             tie_i, tie_j, tie_pi, tie_pj, fx=fx, fy=fy, cx=cx, cy=cy, coeffs=bc,
             centers=centers, yaws_deg=yaws_opt, pitch_deg=pitch_opt, roll_deg=roll_opt,
-            image_width=fw, image_height=fh)
+            image_width=fw, image_height=fh,
+            observability_pitch_deg=pitch, observability_roll_deg=roll)
         print("      Camera self-calibration: " + str(self_calibration_info.get("status")), flush=True)
         if self_calibration_info.get("accepted"):
             old_intrinsics = (fx, fy, cx, cy, bc)
