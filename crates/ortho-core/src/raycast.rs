@@ -1,3 +1,4 @@
+use crate::brown_conrady::BrownConrady;
 use crate::camera::PinholeIntrinsics;
 use crate::elevation::ElevationSource;
 use crate::error::OrthoError;
@@ -190,6 +191,85 @@ pub fn project_pixel_to_ground_distorted(
         return Err(OrthoError::RayMiss);
     }
     Ok((pose.easting + t * de, pose.northing + t * dn, ground_z))
+}
+
+
+/// Projects an ENU world point to pixels using the full OpenCV Brown-Conrady model.
+pub fn project_ground_to_pixel_brown_conrady(
+    e: f64,
+    n: f64,
+    z: f64,
+    intrinsics: &PinholeIntrinsics,
+    pose: &FramePose,
+    distortion: &BrownConrady,
+) -> Option<PixelCoord> {
+    if ![e, n, z].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (rx, ry, rz) = rotate_enu_to_cam(
+        e - pose.easting,
+        n - pose.northing,
+        z - pose.elevation_m,
+        pose,
+    );
+    if !rz.is_finite() || rz <= 1e-3 {
+        return None;
+    }
+    let xu = rx / rz;
+    let yu = ry / rz;
+    if !xu.is_finite() || !yu.is_finite() {
+        return None;
+    }
+    distortion.norm_to_pixel(xu, yu, intrinsics)
+}
+
+/// Intersects a full Brown-Conrady undistorted camera ray with an elevation source.
+///
+/// Uses damped fixed-point height iteration. A missing initial DEM sample, ray
+/// directed above the horizon, or non-convergent terrain intersection is rejected
+/// instead of silently substituting a zero-elevation plane.
+pub fn project_pixel_to_ground_brown_conrady(
+    pixel: PixelCoord,
+    intrinsics: &PinholeIntrinsics,
+    pose: &FramePose,
+    elevation: &dyn ElevationSource,
+    distortion: &BrownConrady,
+) -> Result<(f64, f64, f64), OrthoError> {
+    if !pixel.u.is_finite()
+        || !pixel.v.is_finite()
+        || pixel.u < 0.0
+        || pixel.v < 0.0
+        || pixel.u >= f64::from(intrinsics.width)
+        || pixel.v >= f64::from(intrinsics.height)
+    {
+        return Err(OrthoError::RayMiss);
+    }
+    let (rx, ry) = distortion
+        .pixel_to_norm(pixel, intrinsics)
+        .ok_or(OrthoError::RayMiss)?;
+    let (de, dn, du) = rotate_cam_to_enu(rx, ry, 1.0, pose);
+    if !de.is_finite() || !dn.is_finite() || !du.is_finite() || du >= -1e-6 {
+        return Err(OrthoError::RayMiss);
+    }
+
+    let mut ground_z = elevation
+        .sample_elevation(pose.easting, pose.northing)
+        .ok_or(OrthoError::RayMiss)?;
+    for _ in 0..16 {
+        let t = (ground_z - pose.elevation_m) / du;
+        if !t.is_finite() || t <= 0.0 {
+            return Err(OrthoError::RayMiss);
+        }
+        let ge = pose.easting + t * de;
+        let gn = pose.northing + t * dn;
+        let next_z = elevation.sample_elevation(ge, gn).ok_or(OrthoError::RayMiss)?;
+        if (next_z - ground_z).abs() <= 1e-4 {
+            return Ok((ge, gn, next_z));
+        }
+        // Damping suppresses oscillation where the terrain gradient is steep.
+        ground_z = 0.5 * ground_z + 0.5 * next_z;
+    }
+    Err(OrthoError::RayMiss)
 }
 
 /// Computes the axis-aligned footprint bounding box of the four image corners.
