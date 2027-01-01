@@ -1739,7 +1739,8 @@ def main() -> None:
                 tie_pi, tie_pj = old_all_ties
                 self_calibration_info.update({"accepted": False, "status": "pose_refinement_rejected", "pose_refinement_candidate_median_m": new_med, "pose_refinement_candidate_p90_m": new_p90})
 
-    if ext_dem is not None:        if args.geometry_backend != "colmap" and len(err1) > 0 and len(ba_tie_i) >= 10:
+    if ext_dem is not None:
+        if args.geometry_backend != "colmap" and len(err1) > 0 and len(ba_tie_i) >= 10:
             em_i, nm_i = _project_current_poses_enu(ba_tie_i, ba_tie_pi)
             em_j, nm_j = _project_current_poses_enu(ba_tie_j, ba_tie_pj)
             z_tie, z_ok = sample_dem_height(ext_dem, orig_e + 0.5 * (em_i + em_j), orig_n + 0.5 * (nm_i + nm_j), zero_base_m=ext_dem_base_m)
