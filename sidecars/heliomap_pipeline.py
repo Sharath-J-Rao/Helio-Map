@@ -621,7 +621,7 @@ def main() -> None:
     parser.add_argument("--camera-model", default="auto", help="Use auto to detect the thermal camera from XMP; otherwise explicit override")
     parser.add_argument("--profiles-dir", default="files/calibration_profiles")
     parser.add_argument("--use-calibration-memory", action="store_true")
-    parser.add_argument("--k1", type=float, default=-0.20)
+    parser.add_argument("--k1", type=float, default=0.0, help="Radial k1 fallback only when no embedded or stored camera calibration exists; defaults to zero rather than inventing distortion.")
     parser.add_argument("--gps-gate-m", type=float, default=2.2)
     parser.add_argument("--emissivity", type=float, default=0.95)
     parser.add_argument("--reflected-temp", type=float, default=25.0)
@@ -811,6 +811,12 @@ def main() -> None:
         if args.fx_source == "spec":
             print(f"      [warn] No documented thermal DFOV for {camera_model}; using configured manual fx fallback.", flush=True)
     k1 = float(bc.k1)
+    if dewarp_cal is None and learned_profile is None and abs(k1) < 1e-12:
+        print(
+            "      [calibration] No embedded/stored distortion calibration; using neutral k1=0. "
+            "This avoids forcing a guessed lens model onto weakly convergent imagery.",
+            flush=True,
+        )
     print(f"      Camera: {camera_model} ({camera_model_source}); fx={fx:.3f}px, fy={fy:.3f}px, cx={cx:.2f}, cy={cy:.2f} ({fx_source}); "
           f"bc=({bc.k1:.5f},{bc.k2:.5f},{bc.p1:.5f},{bc.p2:.5f},{bc.k3:.5f})" +
           (f"; approved profile learned from {learned_profile.get('runs_learned', 0)} run(s)" if learned_profile else ""), flush=True)
@@ -1176,7 +1182,18 @@ def main() -> None:
     w_boresight = 18.0
     seq_prev = np.array([i - 1 for i in range(1, n) if not is_turnaround[i] and not is_turnaround[i - 1]], dtype=np.int32)
     seq_curr = seq_prev + 1
+    # Smooth only the *corrections relative to the source trajectory*. This preserves
+    # genuine curved flight paths while suppressing frame-to-frame pose bending. near_turn
+    # is derived from the current dataset's telemetry; no line count or frames-per-line
+    # assumptions are made, and constraints never bridge detected turnarounds.
+    smooth_triplets = np.asarray(
+        [(i - 1, i, i + 1) for i in range(1, n - 1)
+         if not (near_turn[i - 1] or near_turn[i] or near_turn[i + 1])],
+        dtype=np.int32,
+    ).reshape(-1, 3)
     w_yaw_smooth = 4.0
+    w_xy_curve_smooth = 6.0
+    w_xy_rate_smooth = 0.40
     d_gps_yaw = np.arctan2(
         np.sin(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
         np.cos(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
@@ -1227,12 +1244,24 @@ def main() -> None:
                 dy_s = params[3 * seq_curr + 2] - params[3 * seq_prev + 2]
                 d_opt = np.arctan2(np.sin(dy_s), np.cos(dy_s))
                 r_ys = w_yaw_smooth * np.arctan2(np.sin(d_opt - d_gps_yaw), np.cos(d_opt - d_gps_yaw))
-                return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_glob, r_ys])
-            return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_glob])
+            else:
+                r_ys = np.zeros(0, dtype=np.float64)
+
+            # Second-difference regularisation acts on pose corrections, not the
+            # GPS path itself; adjacent-difference regularisation limits slow drift.
+            corr_e = params[0 : 3 * n : 3] - le
+            corr_n = params[1 : 3 * n : 3] - ln
+            tri_a, tri_b, tri_c = smooth_triplets.T if len(smooth_triplets) else (np.zeros(0, dtype=np.int32),) * 3
+            r_es = w_xy_curve_smooth * (corr_e[tri_a] - 2.0 * corr_e[tri_b] + corr_e[tri_c])
+            r_ns = w_xy_curve_smooth * (corr_n[tri_a] - 2.0 * corr_n[tri_b] + corr_n[tri_c])
+            r_erate = w_xy_rate_smooth * (corr_e[seq_curr] - corr_e[seq_prev])
+            r_nrate = w_xy_rate_smooth * (corr_n[seq_curr] - corr_n[seq_prev])
+            return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_glob, r_ys, r_es, r_ns, r_erate, r_nrate])
 
         m_tie = 2 * len(ti)
         m_ys = len(seq_prev)
-        sp = lil_matrix((m_tie + 3 * n + 4 + m_ys, n_params), dtype=np.int8)
+        m_trip = len(smooth_triplets)
+        sp = lil_matrix((m_tie + 3 * n + 4 + m_ys + 2 * m_trip + 2 * m_ys, n_params), dtype=np.int8)
         rows_idx = np.arange(len(ti))
         for k in range(3):
             sp[2 * rows_idx, 3 * ti + k] = 1
@@ -1250,6 +1279,20 @@ def main() -> None:
         for k_s in range(m_ys):
             sp[base_ys + k_s, 3 * seq_prev[k_s] + 2] = 1
             sp[base_ys + k_s, 3 * seq_curr[k_s] + 2] = 1
+        base_xy_curve = base_ys + m_ys
+        for k_s, (a, b, c) in enumerate(smooth_triplets):
+            sp[base_xy_curve + k_s, 3 * a] = 1
+            sp[base_xy_curve + k_s, 3 * b] = 1
+            sp[base_xy_curve + k_s, 3 * c] = 1
+            sp[base_xy_curve + m_trip + k_s, 3 * a + 1] = 1
+            sp[base_xy_curve + m_trip + k_s, 3 * b + 1] = 1
+            sp[base_xy_curve + m_trip + k_s, 3 * c + 1] = 1
+        base_xy_rate = base_xy_curve + 2 * m_trip
+        for k_s in range(m_ys):
+            sp[base_xy_rate + k_s, 3 * seq_prev[k_s]] = 1
+            sp[base_xy_rate + k_s, 3 * seq_curr[k_s]] = 1
+            sp[base_xy_rate + m_ys + k_s, 3 * seq_prev[k_s] + 1] = 1
+            sp[base_xy_rate + m_ys + k_s, 3 * seq_curr[k_s] + 1] = 1
         lb = np.full(n_params, -np.inf)
         ub = np.full(n_params, np.inf)
         lb[idx_sg], ub[idx_sg] = 0.88, 1.15
@@ -2081,6 +2124,27 @@ def main() -> None:
             "fx_px": float(fx), "fy_px": float(fy), "cx_px": float(cx), "cy_px": float(cy),
             "k1": float(bc.k1), "k2": float(bc.k2), "p1": float(bc.p1), "p2": float(bc.p2), "k3": float(bc.k3),
             "calibration_date": cal_date,
+        },
+        "camera_calibration_policy": {
+            "intrinsics_source": fx_source,
+            "dji_dewarp_data_present": bool(dewarp_cal is not None),
+            "stored_camera_profile_used": bool(learned_profile is not None),
+            "distortion_source": (
+                "DJI XMP DewarpData" if dewarp_cal is not None
+                else ("stored per-camera calibration profile" if learned_profile is not None and "k1" in learned_profile
+                      else ("explicit manual k1" if abs(float(args.k1)) > 1e-12
+                            else "conservative zero-distortion fallback"))
+            ),
+            "distortion_model": "Brown-Conrady k1,k2,p1,p2,k3",
+            "per_flight_radial_self_calibration": False,
+            "self_calibration_note": (
+                "Unprovided distortion coefficients are not estimated from weakly convergent or near-planar imagery. "
+                "Use embedded DewarpData, a validated per-camera profile, or independently calibrated targets."
+            ),
+            "nominal_focal_length_warning": (
+                "Focal length derived from published diagonal FOV is nominal, not a measured camera calibration."
+                if dewarp_cal is None and spec_fx is not None else None
+            ),
         },
         "source_code_sha256": {
             name: hashlib.sha256(path.read_bytes()).hexdigest()
