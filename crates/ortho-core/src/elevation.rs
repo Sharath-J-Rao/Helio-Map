@@ -91,9 +91,12 @@ impl ExternalDem {
         values: Vec<f32>,
         datum: VerticalDatum,
     ) -> Result<Self, OrthoError> {
+        let expected_len = width.checked_mul(height);
         if width == 0
             || height == 0
-            || values.len() != width.saturating_mul(height)
+            || expected_len != Some(values.len())
+            || !origin_easting.is_finite()
+            || !origin_northing.is_finite()
             || !pixel_size_x.is_finite()
             || !pixel_size_y.is_finite()
             || pixel_size_x <= 0.0
