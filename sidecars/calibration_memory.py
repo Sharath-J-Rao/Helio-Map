@@ -142,11 +142,18 @@ def update_profile_from_manifest(
     existing = load_profile(cam_key, profiles_dir) or {}
     runs = int(existing.get("runs_learned", 0))
 
+    camera = manifest.get("camera_intrinsics") or {}
+    calibration_policy = manifest.get("camera_calibration_policy") or {}
     new_obs = {
         "pitch_bias_deg": float(manifest.get("pitch_boresight_deg", 0.0)),
         "roll_bias_deg": float(manifest.get("roll_boresight_deg", 0.0)),
         "global_scale": float(manifest.get("global_scale", 1.0)),
-        "k1": float(k1 if k1 is not None else manifest.get("k1", existing.get("k1", -0.20))),
+        "fx_scale": float(calibration_policy.get("learned_focal_scale", existing.get("fx_scale", 1.0))),
+        "k1": float(k1 if k1 is not None else camera.get("k1", existing.get("k1", 0.0))),
+        "k2": float(camera.get("k2", existing.get("k2", 0.0))),
+        "p1": float(camera.get("p1", existing.get("p1", 0.0))),
+        "p2": float(camera.get("p2", existing.get("p2", 0.0))),
+        "k3": float(camera.get("k3", existing.get("k3", 0.0))),
     }
     w = 1.0 if runs == 0 else max(0.05, min(0.95, float(alpha)))
     merged = {}
