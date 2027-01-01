@@ -133,7 +133,7 @@ fn undistort_normalized_checked(xd: f64, yd: f64, k1: f64) -> Option<(f64, f64)>
 pub fn undistort_normalized(xd: f64, yd: f64, k1: f64) -> (f64, f64) {
     undistort_normalized_checked(xd, yd, k1)
         .unwrap_or((f64::NAN, f64::NAN))
-
+}
 
 /// Projects a 3D world point `(e, n, z)` back to distorted pixel coordinates `(u, v)`.
 /// Guards against radial distortion fold-back outside the calibrated field (`1 + 3*k1*r^2 <= 0`).
