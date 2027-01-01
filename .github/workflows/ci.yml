@@ -30,3 +30,25 @@ jobs:
       - run: python -m unittest tests/test_pipeline_units.py
       - run: python -m unittest tests/test_camera_self_calibration.py
       - run: python scripts/smoke_test_pipeline.py
+
+  source-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create source archive
+        shell: bash
+        run: |
+          short_sha="${GITHUB_SHA:0:7}"
+          git archive --format=zip --prefix=Helio-Map/ "${GITHUB_SHA}" -o "Helio-Map-main-${short_sha}.zip"
+          sha256sum "Helio-Map-main-${short_sha}.zip" > "Helio-Map-main-${short_sha}.zip.sha256"
+      - name: Upload source archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: Helio-Map-main-source
+          path: |
+            Helio-Map-main-*.zip
+            Helio-Map-main-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
