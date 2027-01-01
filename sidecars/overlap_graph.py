@@ -185,9 +185,31 @@ def spatially_distributed_indices(
     for idx in order:
         key = (int(cells[idx, 0]), int(cells[idx, 1]))
         best_by_cell.setdefault(key, int(idx))
-    selected = list(best_by_cell.values())[:max_points]
+    representatives = list(best_by_cell.values())
+    # Farthest-point order the occupied cells before truncating. A simple row-major
+    # slice can otherwise select only the upper part of the image when max_points
+    # is smaller than the number of occupied cells.
+    if representatives:
+        rep_pts = pts[representatives]
+        rep_q = q[representatives]
+        first = int(np.argmin(rep_q))
+        selected = [representatives[first]]
+        remaining = np.ones(len(representatives), dtype=bool)
+        remaining[first] = False
+        min_d2_rep = np.sum((rep_pts - rep_pts[first]) ** 2, axis=1)
+        while len(selected) < min(max_points, len(representatives)):
+            candidates = np.where(remaining)[0]
+            scale = max(float(np.max(min_d2_rep[candidates])), 1.0)
+            q_scale = max(float(np.max(rep_q[candidates])), 1.0)
+            score = min_d2_rep[candidates] / scale - 1e-3 * rep_q[candidates] / q_scale
+            pick = int(candidates[int(np.argmax(score))])
+            selected.append(representatives[pick])
+            remaining[pick] = False
+            min_d2_rep = np.minimum(min_d2_rep, np.sum((rep_pts - rep_pts[pick]) ** 2, axis=1))
+    else:
+        selected = []
     if len(selected) >= max_points:
-        return np.asarray(selected, dtype=np.int64)
+        return np.asarray(selected[:max_points], dtype=np.int64)
     chosen = np.zeros(len(pts), dtype=bool)
     chosen[selected] = True
     min_d2 = np.full(len(pts), np.inf, dtype=np.float64)
@@ -200,7 +222,9 @@ def spatially_distributed_indices(
             break
         # Quality breaks near-ties, while distance ensures spatial coverage.
         scale = max(float(np.max(min_d2[candidates])), 1.0)
-        score = min_d2[candidates] / scale - 1e-3 * (q[candidates] / max(float(np.nanmax(q[np.isfinite(q)]) if np.isfinite(q).any() else 1.0), 1.0))
+        q_finite = q[np.isfinite(q)]
+        q_scale = max(float(np.max(q_finite)) if len(q_finite) else 1.0, 1.0)
+        score = min_d2[candidates] / scale - 1e-3 * (q[candidates] / q_scale)
         idx = int(candidates[int(np.argmax(score))])
         selected.append(idx)
         chosen[idx] = True
