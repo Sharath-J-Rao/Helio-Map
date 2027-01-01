@@ -1175,11 +1175,13 @@ def main() -> None:
     x0[idx_pb] = init_pb_rad
     x0[idx_rb] = init_rb_rad
 
-    w_pos_f = np.where(near_turn | (deg <= 3), 3.20, 1.20)
-    w_yaw_f = np.where(near_turn | (deg <= 3), 6.5, 3.0)
-    w_scale_global = 8.0
-    w_alt_drift = 16.0
-    w_boresight = 18.0
+    # Trust the telemetry enough to prevent tie-point overfit, while allowing a
+    # smooth correction where the image network provides stronger local evidence.
+    w_pos_f = np.where(near_turn | (deg <= 3), 3.20, 2.40)
+    w_yaw_f = np.where(near_turn | (deg <= 3), 6.5, 4.0)
+    w_scale_global = 12.0
+    w_alt_drift = 18.0
+    w_boresight = 24.0
     seq_prev = np.array([i - 1 for i in range(1, n) if not is_turnaround[i] and not is_turnaround[i - 1]], dtype=np.int32)
     seq_curr = seq_prev + 1
     # Smooth only the *corrections relative to the source trajectory*. This preserves
@@ -1191,9 +1193,9 @@ def main() -> None:
          if not (near_turn[i - 1] or near_turn[i] or near_turn[i + 1])],
         dtype=np.int32,
     ).reshape(-1, 3)
-    w_yaw_smooth = 4.0
-    w_xy_curve_smooth = 6.0
-    w_xy_rate_smooth = 0.40
+    w_yaw_smooth = 6.0
+    w_xy_curve_smooth = 10.0
+    w_xy_rate_smooth = 0.45
     d_gps_yaw = np.arctan2(
         np.sin(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
         np.cos(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
