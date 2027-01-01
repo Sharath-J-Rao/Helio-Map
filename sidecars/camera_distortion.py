@@ -98,6 +98,8 @@ def parse_dji_dewarp_data(
 
 def distort_scalar(xu: float, yu: float, c: BrownConradyCoeffs) -> Optional[tuple[float, float]]:
     """Forward OpenCV Brown-Conrady distortion with radial monotonicity fold-back guard."""
+    if not (math.isfinite(xu) and math.isfinite(yu)):
+        return None
     r2 = xu * xu + yu * yu
     r4 = r2 * r2
     r6 = r4 * r2
@@ -177,18 +179,37 @@ def undistort_norm_np(
     fx: float,
     fy: float,
     c: BrownConradyCoeffs,
-    max_iter: int = 10,
+    max_iter: int = 12,
 ):
-    """Vectorized analytic 2x2 Jacobian Newton-Raphson undistortion of pixel coords (N, 2)."""
+    """Vectorized Newton undistortion. Non-converged/invalid points are returned as NaN.
+
+    The solver uses the analytic Brown-Conrady Jacobian and per-point convergence
+    masks; it never leaks an unconverged iterate into matching or GCP projection.
+    """
     import numpy as np
 
     pts = np.asarray(pts_uv, dtype=np.float64).reshape(-1, 2)
+    out = np.full((len(pts), 2), np.nan, dtype=np.float64)
+    if (
+        not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(fx) and math.isfinite(fy))
+        or fx <= 0.0 or fy <= 0.0 or max_iter < 1
+    ):
+        return out
+
     xd = (pts[:, 0] - cx) / fx
     yd = (pts[:, 1] - cy) / fy
-    if c.is_zero() or len(pts) == 0:
-        return np.column_stack([xd, yd])
+    finite = np.isfinite(xd) & np.isfinite(yd)
+    if not finite.any():
+        return out
+    if c.is_zero():
+        out[finite, 0] = xd[finite]
+        out[finite, 1] = yd[finite]
+        return out
+
     xu, yu = xd.copy(), yd.copy()
-    for _ in range(max_iter):
+    active = finite.copy()
+    tol = 1e-10
+    for _ in range(min(int(max_iter), 30)):
         r2 = xu * xu + yu * yu
         r4 = r2 * r2
         r6 = r4 * r2
@@ -198,20 +219,47 @@ def undistort_norm_np(
         fy_d = yu * radial + c.p1 * (r2 + 2.0 * yu * yu) + 2.0 * c.p2 * xu * yu
         ex = fx_d - xd
         ey = fy_d - yd
-        max_err = float(np.max(np.hypot(ex, ey)))
-        if max_err < 1e-10:
+        residual = np.hypot(ex, ey)
+        good_now = active & np.isfinite(residual) & (residual <= tol)
+        active[good_now] = False
+        if not active.any():
             break
+
         drad = 2.0 * c.k1 + 4.0 * c.k2 * r2 + 6.0 * c.k3 * r4
         j00 = radial + xu * xu * drad + 2.0 * c.p1 * yu + 6.0 * c.p2 * xu
         j01 = xu * yu * drad + 2.0 * c.p1 * xu + 2.0 * c.p2 * yu
         j11 = radial + yu * yu * drad + 6.0 * c.p1 * yu + 2.0 * c.p2 * xu
         det = j00 * j11 - j01 * j01
-        ok = (deriv > 0.0) & np.isfinite(det) & (np.abs(det) >= 1e-12)
-        if not ok.any():
+        step_ok = (
+            active & (deriv > 0.0) & np.isfinite(deriv)
+            & np.isfinite(det) & (np.abs(det) >= 1e-12)
+            & np.isfinite(ex) & np.isfinite(ey)
+        )
+        active &= step_ok
+        if not active.any():
             break
-        safe_det = np.where(ok, det, 1.0)
-        dx = np.where(ok, (j11 * ex - j01 * ey) / safe_det, 0.0)
-        dy = np.where(ok, (-j01 * ex + j00 * ey) / safe_det, 0.0)
-        xu = np.where(ok, xu - dx, xu)
-        yu = np.where(ok, yu - dy, yu)
-    return np.column_stack([xu, yu])
+
+        safe_det = np.where(active, det, 1.0)
+        dx = (j11 * ex - j01 * ey) / safe_det
+        dy = (-j01 * ex + j00 * ey) / safe_det
+        step = np.hypot(dx, dy)
+        scale = np.minimum(1.0, np.divide(1.0, step, out=np.ones_like(step), where=step > 1.0))
+        nx = xu - dx * scale
+        ny = yu - dy * scale
+        next_ok = np.isfinite(nx) & np.isfinite(ny) & (np.hypot(nx, ny) <= 10.0)
+        active &= next_ok
+        xu = np.where(active, nx, xu)
+        yu = np.where(active, ny, yu)
+
+    # A final residual check is mandatory; iteration count alone is not convergence.
+    r2 = xu * xu + yu * yu
+    r4 = r2 * r2
+    r6 = r4 * r2
+    radial = 1.0 + c.k1 * r2 + c.k2 * r4 + c.k3 * r6
+    fx_d = xu * radial + 2.0 * c.p1 * xu * yu + c.p2 * (r2 + 2.0 * xu * xu)
+    fy_d = yu * radial + c.p1 * (r2 + 2.0 * yu * yu) + 2.0 * c.p2 * xu * yu
+    final_error = np.hypot(fx_d - xd, fy_d - yd)
+    converged = finite & np.isfinite(final_error) & (final_error <= 1e-6) & (np.hypot(xu, yu) <= 10.0)
+    out[converged, 0] = xu[converged]
+    out[converged, 1] = yu[converged]
+    return out
