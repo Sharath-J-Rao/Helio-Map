@@ -82,22 +82,58 @@ pub fn rotate_enu_to_cam(de: f64, dn: f64, du: f64, pose: &FramePose) -> (f64, f
 }
 
 /// Undistorts normalized image coordinates `(xd, yd)` with radial `k1`.
-pub fn undistort_normalized(xd: f64, yd: f64, k1: f64) -> (f64, f64) {
+fn undistort_normalized_checked(xd: f64, yd: f64, k1: f64) -> Option<(f64, f64)> {
+    if !xd.is_finite() || !yd.is_finite() || !k1.is_finite() {
+        return None;
+    }
     if k1 == 0.0 {
-        return (xd, yd);
+        return Some((xd, yd));
     }
     let (mut xu, mut yu) = (xd, yd);
-    for _ in 0..5 {
+    for _ in 0..16 {
         let r2 = xu * xu + yu * yu;
-        let f = 1.0 + k1 * r2;
-        if f.abs() < 1e-4 {
-            break;
+        let radial = 1.0 + k1 * r2;
+        let derivative = 1.0 + 3.0 * k1 * r2;
+        if !radial.is_finite() || !derivative.is_finite() || derivative <= 0.0 {
+            return None;
         }
-        xu = xd / f;
-        yu = yd / f;
+        let ex = xu * radial - xd;
+        let ey = yu * radial - yd;
+        if ex.hypot(ey) <= 1e-10 {
+            return Some((xu, yu));
+        }
+        let j00 = radial + 2.0 * k1 * xu * xu;
+        let j01 = 2.0 * k1 * xu * yu;
+        let j11 = radial + 2.0 * k1 * yu * yu;
+        let det = j00 * j11 - j01 * j01;
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let dx = (j11 * ex - j01 * ey) / det;
+        let dy = (-j01 * ex + j00 * ey) / det;
+        let step = dx.hypot(dy);
+        let scale = if step > 1.0 { 1.0 / step } else { 1.0 };
+        xu -= dx * scale;
+        yu -= dy * scale;
+        if !xu.is_finite() || !yu.is_finite() || xu.hypot(yu) > 10.0 {
+            return None;
+        }
     }
-    (xu, yu)
+    let r2 = xu * xu + yu * yu;
+    let radial = 1.0 + k1 * r2;
+    let error = (xu * radial - xd).hypot(yu * radial - yd);
+    if error <= 1e-6 && (1.0 + 3.0 * k1 * r2) > 0.0 {
+        Some((xu, yu))
+    } else {
+        None
+    }
 }
+
+/// Undistorts normalized coordinates using radial k1. Failed inversions return NaNs.
+pub fn undistort_normalized(xd: f64, yd: f64, k1: f64) -> (f64, f64) {
+    undistort_normalized_checked(xd, yd, k1)
+        .unwrap_or((f64::NAN, f64::NAN))
+
 
 /// Projects a 3D world point `(e, n, z)` back to distorted pixel coordinates `(u, v)`.
 /// Guards against radial distortion fold-back outside the calibrated field (`1 + 3*k1*r^2 <= 0`).
@@ -160,7 +196,7 @@ pub fn project_pixel_to_ground_distorted(
 ) -> Result<(f64, f64, f64), OrthoError> {
     let xd = (pixel.u - intrinsics.cx) / intrinsics.fx;
     let yd = (pixel.v - intrinsics.cy) / intrinsics.fy;
-    let (rx, ry) = undistort_normalized(xd, yd, k1);
+    let (rx, ry) = undistort_normalized_checked(xd, yd, k1).ok_or(OrthoError::RayMiss)?;
     let (de, dn, du) = rotate_cam_to_enu(rx, ry, 1.0, pose);
     if du >= -1e-6 {
         return Err(OrthoError::RayMiss);
@@ -168,9 +204,9 @@ pub fn project_pixel_to_ground_distorted(
 
     let mut ground_z = elevation
         .sample_elevation(pose.easting, pose.northing)
-        .unwrap_or(0.0);
+        .ok_or(OrthoError::RayMiss)?;
 
-    for _ in 0..8 {
+    for _ in 0..16 {
         let t = (ground_z - pose.elevation_m) / du;
         if t <= 0.0 || !t.is_finite() {
             return Err(OrthoError::RayMiss);
@@ -180,17 +216,14 @@ pub fn project_pixel_to_ground_distorted(
         let next_z = elevation
             .sample_elevation(ge, gn)
             .ok_or(OrthoError::RayMiss)?;
-        if (next_z - ground_z).abs() < 1e-4 {
+        if (next_z - ground_z).abs() <= 1e-4 {
             return Ok((ge, gn, next_z));
         }
-        ground_z = next_z;
+        ground_z = 0.5 * ground_z + 0.5 * next_z;
     }
 
-    let t = (ground_z - pose.elevation_m) / du;
-    if t <= 0.0 || !t.is_finite() {
-        return Err(OrthoError::RayMiss);
-    }
-    Ok((pose.easting + t * de, pose.northing + t * dn, ground_z))
+    // Do not return an approximate intersection when the surface iteration failed.
+    Err(OrthoError::RayMiss)
 }
 
 
