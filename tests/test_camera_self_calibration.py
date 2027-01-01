@@ -51,6 +51,17 @@ class TestCameraSelfCalibration(unittest.TestCase):
         self.assertLess(result["candidate_validation"]["p90_m"],
                         result["baseline_validation"]["p90_m"] * 0.05)
 
+        # BA-adjusted angles can vary even when capture telemetry remains nadir.
+        # Those solver-induced tilts must not unlock radial distortion estimation.
+        guarded = estimate_shared_camera_calibration(
+            np.asarray(tie_i), np.asarray(tie_j), np.asarray(tie_pi), np.asarray(tie_pj),
+            fx=fx_initial, fy=fx_initial, cx=cx, cy=cy, coeffs=coeffs,
+            centers=centers, yaws_deg=yaws, pitch_deg=np.linspace(-90.0, -80.0, len(centers)),
+            roll_deg=roll, image_width=640, image_height=512,
+            observability_pitch_deg=pitch, observability_roll_deg=roll)
+        self.assertFalse(guarded.get("k1_released", False))
+        self.assertAlmostEqual(guarded.get("k1_candidate", 0.0), 0.0, places=8)
+
     def test_skips_network_with_too_few_ties(self):
         result = estimate_shared_camera_calibration(
             np.zeros(20, dtype=np.int32), np.ones(20, dtype=np.int32),
