@@ -1651,8 +1651,57 @@ def main() -> None:
             return _project_6dof_np(p6, idx, pts)
         return project_enu(opt3, idx, pts)
 
-    if ext_dem is not None:
-        if args.geometry_backend != "colmap" and len(err1) > 0 and len(ba_tie_i) >= 10:
+    # Metashape-style confidence-gated shared-camera self-calibration.
+    self_calibration_info = {"attempted": False, "accepted": False, "status": "not_requested"}
+    if args.self_calibration and args.geometry_backend != "colmap" and dewarp_cal is None and len(tie_i) >= 500 and args.ba_mode != "3dof":
+        self_calibration_info = estimate_shared_camera_calibration(
+            tie_i, tie_j, tie_pi, tie_pj, fx=fx, fy=fy, cx=cx, cy=cy, coeffs=bc,
+            centers=centers, yaws_deg=yaws_opt, pitch_deg=pitch_opt, roll_deg=roll_opt,
+            image_width=fw, image_height=fh)
+        print("      Camera self-calibration: " + str(self_calibration_info.get("status")), flush=True)
+        if self_calibration_info.get("accepted"):
+            old_intrinsics = (fx, fy, cx, cy, bc)
+            old_poses = (centers.copy(), yaws_opt.copy(), pitch_opt.copy(), roll_opt.copy(), list(r_c2ws))
+            old_err = np.asarray(err1, dtype=np.float64).copy()
+            old_ba_ties = (ba_tie_pi.copy(), ba_tie_pj.copy())
+            old_all_ties = (tie_pi.copy(), tie_pj.copy())
+            calibrated_pi = np.asarray(self_calibration_info.pop("tie_pi"), dtype=np.float64)
+            calibrated_pj = np.asarray(self_calibration_info.pop("tie_pj"), dtype=np.float64)
+            fx, fy = float(self_calibration_info["fx_px"]), float(self_calibration_info["fy_px"])
+            cx, cy = float(self_calibration_info["cx_px"]), float(self_calibration_info["cy_px"])
+            bc = BrownConradyCoeffs(**self_calibration_info["coeffs"])
+            tie_pi, tie_pj = calibrated_pi, calibrated_pj
+            if len(ba_tie_i) == len(tie_i):
+                ba_tie_pi, ba_tie_pj = tie_pi, tie_pj
+            else:
+                ba_tie_pi, ba_tie_pj = tie_pi[keep], tie_pj[keep]
+            res_cal = solve_6dof_bundle_adjustment(
+                le, ln, alt, yaw, pitch, roll, ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj,
+                near_turn, is_turnaround, deg, init_centers=centers, init_yaws_deg=yaws_opt,
+                init_pitch_deg=pitch_opt, init_roll_deg=roll_opt, max_nfev=16, prune_outliers=False,
+                max_position_adjustment_m=max_position_adjustment_m, max_yaw_adjustment_deg=max_yaw_adjustment_deg)
+            new_err = np.asarray(res_cal["err1"], dtype=np.float64)
+            new_med = float(np.median(new_err)) if len(new_err) else float("inf")
+            new_p90 = float(np.percentile(new_err, 90)) if len(new_err) else float("inf")
+            old_med = float(np.median(old_err)) if len(old_err) else float("inf")
+            old_p90 = float(np.percentile(old_err, 90)) if len(old_err) else float("inf")
+            if len(new_err) == len(ba_tie_i) and np.isfinite(new_err).all() and new_med <= max(old_med * 1.01, old_med + 0.005) and new_p90 <= max(old_p90 * 1.02, old_p90 + 0.01):
+                centers = res_cal["centers"]
+                yaws_opt, pitch_opt, roll_opt = res_cal["yaws_deg"], res_cal["pitch_deg"], res_cal["roll_deg"]
+                r_c2ws = [build_r_c2w(yaws_opt[i], pitch_opt[i], roll_opt[i]) for i in range(n)]
+                err1 = new_err
+                ba_6dof_used = True
+                fx_source += " + per-flight self-calibration"
+                self_calibration_info.update({"pose_refinement_accepted": True, "pose_refinement_median_m": new_med, "pose_refinement_p90_m": new_p90})
+            else:
+                fx, fy, cx, cy, bc = old_intrinsics
+                centers, yaws_opt, pitch_opt, roll_opt, r_c2ws = old_poses
+                err1 = old_err
+                ba_tie_pi, ba_tie_pj = old_ba_ties
+                tie_pi, tie_pj = old_all_ties
+                self_calibration_info.update({"accepted": False, "status": "pose_refinement_rejected", "pose_refinement_candidate_median_m": new_med, "pose_refinement_candidate_p90_m": new_p90})
+
+    if ext_dem is not None:        if args.geometry_backend != "colmap" and len(err1) > 0 and len(ba_tie_i) >= 10:
             em_i, nm_i = _project_current_poses_enu(ba_tie_i, ba_tie_pi)
             em_j, nm_j = _project_current_poses_enu(ba_tie_j, ba_tie_pj)
             z_tie, z_ok = sample_dem_height(ext_dem, orig_e + 0.5 * (em_i + em_j), orig_n + 0.5 * (nm_i + nm_j), zero_base_m=ext_dem_base_m)
@@ -2390,10 +2439,12 @@ def main() -> None:
                             else "conservative zero-distortion fallback"))
             ),
             "distortion_model": "Brown-Conrady k1,k2,p1,p2,k3",
-            "per_flight_radial_self_calibration": False,
+            "per_flight_radial_self_calibration": bool(self_calibration_info.get("accepted") and self_calibration_info.get("k1_released")),
+            "per_flight_self_calibration": self_calibration_info,
+            "learned_focal_scale": float(self_calibration_info.get("focal_scale", learned_profile.get("fx_scale", 1.0) if learned_profile else 1.0)),
             "self_calibration_note": (
-                "Unprovided distortion coefficients are not estimated from weakly convergent or near-planar imagery. "
-                "Use embedded DewarpData, a validated per-camera profile, or independently calibrated targets."
+                "Shared focal scale and radial k1 are estimated from tie points only when held-out image pairs validate the change. "
+                "Unobservable distortion terms remain fixed rather than being guessed."
             ),
             "nominal_focal_length_warning": (
                 "Focal length derived from published diagonal FOV is nominal, not a measured camera calibration."
