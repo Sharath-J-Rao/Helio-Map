@@ -378,3 +378,82 @@ fn utm_zone_special_cases_and_projection_reference() {
     assert!((utm.easting - 687_071.44).abs() < 0.02);
     assert!((utm.northing - 6_210_141.33).abs() < 0.02);
 }
+
+
+#[test]
+fn skew_ray_triangulation_accepts_near_targets_and_rejects_invalid_inputs() {
+    use ortho_core::triangulate_two_rays;
+
+    let near = triangulate_two_rays(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.05, 0.0, 0.0],
+        [-0.05, 0.0, 0.1],
+        2.0,
+        1e-8,
+    ).expect("positive-depth near intersection is valid");
+    assert!((near.elevation.0 - 0.1).abs() < 1e-8);
+    assert!(near.ray_gap_m < 1e-8);
+    assert!(triangulate_two_rays(
+        [f64::NAN, 0.0, 0.0], [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0], [-1.0, 0.0, 1.0], 2.0, 1.0
+    ).is_none());
+    assert!(triangulate_two_rays(
+        [0.0, 0.0, 0.0], [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0], [-1.0, 0.0, 1.0], 2.0, f64::NAN
+    ).is_none());
+}
+
+#[test]
+fn full_brown_conrady_ground_projection_roundtrip() {
+    use ortho_core::{
+        project_ground_to_pixel_brown_conrady, project_pixel_to_ground_brown_conrady,
+        BrownConrady,
+    };
+    let intr = PinholeIntrinsics::new(758.33, 761.2, 319.5, 255.5, 640, 512)
+        .expect("finite camera intrinsics");
+    let pose = FramePose {
+        easting: 100.0,
+        northing: 200.0,
+        elevation_m: 28.0,
+        yaw_deg: 37.5,
+        pitch_deg: -87.0,
+        roll_deg: 1.5,
+    };
+    let distortion = BrownConrady {
+        k1: -0.20,
+        k2: 0.04,
+        p1: 0.001,
+        p2: -0.001,
+        k3: 0.002,
+    };
+    let plane = FlatPlane::new(0.0, VerticalDatum::LocalArbitrary);
+    let source = PixelCoord { u: 180.0, v: 350.0 };
+    let (e, n, z) = project_pixel_to_ground_brown_conrady(
+        source, &intr, &pose, &plane, &distortion
+    ).expect("camera ray intersects the plane");
+    let back = project_ground_to_pixel_brown_conrady(
+        e, n, z, &intr, &pose, &distortion
+    ).expect("ground point reprojects into the image");
+    assert!((back.u - source.u).abs() < 1e-4);
+    assert!((back.v - source.v).abs() < 1e-4);
+}
+
+#[test]
+fn geoid_grid_rejects_invalid_coordinates_and_bad_bounds() {
+    use ortho_core::GeoidGrid;
+    let grid = GeoidGrid::new(
+        "test-grid", 10.0, 12.0, 70.0, 72.0, 2, 2, vec![10.0, 11.0, 12.0, 13.0]
+    ).expect("valid test grid");
+    assert!(grid.sample_undulation_m(f64::NAN, 71.0).is_none());
+    assert!(grid.sample_undulation_m(11.0, f64::INFINITY).is_none());
+    assert!(GeoidGrid::new(
+        "bad-grid", f64::NAN, 12.0, 70.0, 72.0, 2, 2, vec![10.0, 11.0, 12.0, 13.0]
+    ).is_err());
+}
+
+#[test]
+fn camera_intrinsics_reject_non_finite_values() {
+    assert!(PinholeIntrinsics::new(f64::NAN, 700.0, 320.0, 256.0, 640, 512).is_err());
+    assert!(PinholeIntrinsics::new(700.0, 700.0, 320.0, f64::INFINITY, 640, 512).is_err());
+}
