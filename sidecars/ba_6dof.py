@@ -122,9 +122,9 @@ def solve_6dof_bundle_adjustment(
 
     # Tighter anchors on turnaround/low-degree edge frames prevent periodic-row drift
     edge_frame = np.asarray(near_turn, dtype=bool) | (np.asarray(deg) <= 3)
-    w_xy = np.where(edge_frame, 3.2, 2.4)
+    w_xy = np.where(edge_frame, 1.20, 0.65)
     w_z = np.where(edge_frame, 2.8, 1.4)
-    w_yaw = np.where(edge_frame, 6.5, 3.0)
+    w_yaw = np.where(edge_frame, 4.0, 2.5)
     w_att = np.where(edge_frame, 24.0, 14.0)
 
     seq_prev = np.array(
