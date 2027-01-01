@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -184,16 +185,19 @@ def _call_tool(root: Path, mode: str, name: str, args: dict[str, Any]) -> str:
         run_id = str(args.get("run_id", "")).strip()
         gates = None
         if run_id:
-            mp = PROJECT_DIR / "files" / "outputs" / run_id / "run_manifest.json"
+            outputs_root = (PROJECT_DIR / "files" / "outputs").resolve()
+            mp = _resolve_contained(outputs_root, f"{run_id}/run_manifest.json")
             if mp.exists():
-                ok, details = calibration_memory.evaluate_quality_gates(json.loads(mp.read_text(encoding="utf-8")))
+                gates_raw = json.loads(mp.read_text(encoding="utf-8"))
+                ok, details = calibration_memory.evaluate_quality_gates(gates_raw)
                 gates = {"passed": ok, "details": details}
         return json.dumps({"profiles": profs, "run_gates": gates}, indent=2)
 
     if name == "suggest_settings":
         import calibration_memory
         run_id = str(args["run_id"]).strip()
-        mp = PROJECT_DIR / "files" / "outputs" / run_id / "run_manifest.json"
+        outputs_root = (PROJECT_DIR / "files" / "outputs").resolve()
+        mp = _resolve_contained(outputs_root, f"{run_id}/run_manifest.json")
         if not mp.exists():
             raise FileNotFoundError(f"Manifest not found: {mp}")
         sp = PROJECT_DIR / "files" / "settings.json"
@@ -204,7 +208,10 @@ def _call_tool(root: Path, mode: str, name: str, args: dict[str, Any]) -> str:
         if mode != "full":
             raise PermissionError("run_command requires --mode full.")
         cwd = _resolve_contained(root, str(args.get("cwd", ".")))
-        res = subprocess.run(str(args["command"]), shell=True, cwd=str(cwd), capture_output=True, text=True, timeout=120)
+        argv = shlex.split(str(args["command"]), posix=(os.name != "nt"))
+        if not argv:
+            raise ValueError("Empty command.")
+        res = subprocess.run(argv, shell=False, cwd=str(cwd), capture_output=True, text=True, timeout=120)
         return json.dumps({"returncode": res.returncode, "stdout": res.stdout[-8000:], "stderr": res.stderr[-4000:]}, indent=2)
 
     raise ValueError(f"Unknown tool: {name}")

@@ -86,22 +86,25 @@ def build_sparse_height_grid(xyz, resolution_m=2.0, support_radius_m=4.0,
         return None
     distance, nearest = distance_transform_edt(~observed, sampling=(resolution_m, resolution_m), return_indices=True)
     support = distance <= support_radius_m
+    taper_m = max(float(support_radius_m), float(resolution_m))
+    taper_t = np.clip((distance - float(support_radius_m)) / taper_m, 0.0, 1.0)
+    weight = np.where(support, 1.0, 0.5 * (1.0 + np.cos(np.pi * taper_t))).astype(np.float32)
     filled = raw[nearest[0], nearest[1]].astype(np.float32, copy=False)
-    return {"height_m": filled, "support": support, "observed": observed,
+    return {"height_m": filled, "support": support, "weight": weight, "observed": observed,
             "min_e": float(min_e), "max_n": float(max_n), "resolution_m": float(resolution_m),
+            "support_radius_m": float(support_radius_m), "taper_m": float(taper_m),
             "width": int(width), "height": int(height),
             "observed_cells": int(observed.sum()), "supported_cells": int(support.sum())}
 
 
 def sample_surface_height(surface, east, north):
-    """Bilinearly sample supported heights; unsupported cells use flat-ground z=0."""
+    """Bilinearly sample supported heights with a smooth cosine taper to flat-ground z=0."""
     east, north = np.broadcast_arrays(np.asarray(east, dtype=np.float64), np.asarray(north, dtype=np.float64))
     if surface is None:
         return np.zeros(east.shape, dtype=np.float64)
     res = float(surface["resolution_m"])
     cf, rf = (east - surface["min_e"]) / res, (surface["max_n"] - north) / res
     w, h = int(surface["width"]), int(surface["height"])
-    inside = (cf >= 0) & (rf >= 0) & (cf <= w - 1) & (rf <= h - 1)
     c0, r0 = np.clip(np.floor(cf).astype(np.int64), 0, w - 1), np.clip(np.floor(rf).astype(np.int64), 0, h - 1)
     c1, r1 = np.minimum(c0 + 1, w - 1), np.minimum(r0 + 1, h - 1)
     wx, wy = np.clip(cf - c0, 0, 1), np.clip(rf - r0, 0, 1)
@@ -109,6 +112,18 @@ def sample_surface_height(surface, east, north):
     z0 = grid[r0, c0] * (1 - wx) + grid[r0, c1] * wx
     z1 = grid[r1, c0] * (1 - wx) + grid[r1, c1] * wx
     z = z0 * (1 - wy) + z1 * wy
+    if "weight" in surface:
+        wgrid = surface["weight"]
+        sw0 = wgrid[r0, c0] * (1 - wx) + wgrid[r0, c1] * wx
+        sw1 = wgrid[r1, c0] * (1 - wx) + wgrid[r1, c1] * wx
+        sw = sw0 * (1 - wy) + sw1 * wy
+        taper_m = max(float(surface.get("taper_m", res)), res)
+        dx_out = np.maximum(0.0, np.maximum(-cf, cf - (w - 1))) * res
+        dy_out = np.maximum(0.0, np.maximum(-rf, rf - (h - 1))) * res
+        out_t = np.clip(np.hypot(dx_out, dy_out) / taper_m, 0.0, 1.0)
+        edge_w = 0.5 * (1.0 + np.cos(np.pi * out_t))
+        return z * sw * edge_w
+    inside = (cf >= 0) & (rf >= 0) & (cf <= w - 1) & (rf <= h - 1)
     nc, nr = np.clip(np.rint(cf).astype(np.int64), 0, w - 1), np.clip(np.rint(rf).astype(np.int64), 0, h - 1)
     return np.where(inside & surface["support"][nr, nc], z, 0.0)
 

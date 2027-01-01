@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from functools import lru_cache
@@ -76,9 +77,33 @@ class _TeeStream:
 try:
     from .geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
                              sample_surface_height, triangulate_tie_points)
+    from .camera_distortion import (BrownConradyCoeffs, distort_norm_np, parse_dji_dewarp_data,
+                                    undistort_norm_np)
+    from .thermal_qc import (ContaminationFlag, QcStatus, SelectionReason,
+                             estimate_solar_position_meeus, export_defects_geojson,
+                             panel_normal_enu, score_view_reflection,
+                             specular_reflection_enu, sun_vector_enu)
+    from .geo_qa import (build_continuous_aoi_mosaic, evaluate_checkpoints_rmse,
+                         evaluate_pair_spatial_distribution, load_external_dem,
+                         load_gcps_csv, sample_dem_height, suggest_bridge_pairs)
+    from .compute_backend import (build_tile_grid, configure_cpu_threads,
+                                  project_and_distort_gpu_optional, select_compute_backend)
+    from .ba_6dof import solve_6dof_bundle_adjustment
 except ImportError:  # direct Windows script execution
     from geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
                             sample_surface_height, triangulate_tie_points)
+    from camera_distortion import (BrownConradyCoeffs, distort_norm_np, parse_dji_dewarp_data,
+                                   undistort_norm_np)
+    from thermal_qc import (ContaminationFlag, QcStatus, SelectionReason,
+                            estimate_solar_position_meeus, export_defects_geojson,
+                            panel_normal_enu, score_view_reflection,
+                            specular_reflection_enu, sun_vector_enu)
+    from geo_qa import (build_continuous_aoi_mosaic, evaluate_checkpoints_rmse,
+                        evaluate_pair_spatial_distribution, load_external_dem,
+                        load_gcps_csv, sample_dem_height, suggest_bridge_pairs)
+    from compute_backend import (build_tile_grid, configure_cpu_threads,
+                                 project_and_distort_gpu_optional, select_compute_backend)
+    from ba_6dof import solve_6dof_bundle_adjustment
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
@@ -195,6 +220,9 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
         image_height = int(height_raw) if height_raw else int(profile.get("height") or 0)
     except (TypeError, ValueError):
         image_width, image_height = int(profile.get("width") or 0), int(profile.get("height") or 0)
+    dewarp_raw = get_xmp_value(xmp, "drone-dji:DewarpData") or ""
+    capture_time = (get_xmp_value(xmp, "exif:DateTimeOriginal") or get_xmp_value(xmp, "xmp:CreateDate")
+                    or get_xmp_value(xmp, "drone-dji:CreateDate") or "")
     return {
         "SourceFile": str(fp).replace("\\", "/"),
         "FileName": fp.name,
@@ -209,6 +237,8 @@ def _read_one_xmp(fp: Path) -> tuple[dict | None, dict | None]:
         "ModelRaw": model_raw or "unknown",
         "ImageWidth": image_width,
         "ImageHeight": image_height,
+        "DewarpData": dewarp_raw,
+        "CaptureTime": capture_time,
     }, None
 
 
@@ -305,10 +335,20 @@ def match_pair_eloftr(sess, img_i_u8: np.ndarray, img_j_u8: np.ndarray, max_matc
 def undistort_norm(pts_uv: np.ndarray, cx: float, cy: float, fx: float, k1: float) -> np.ndarray:
     xd = (pts_uv[:, 0] - cx) / fx
     yd = (pts_uv[:, 1] - cy) / fx
+    if k1 == 0.0:
+        return np.column_stack([xd, yd])
     xu, yu = xd.copy(), yd.copy()
-    for _ in range(4):
+    for _ in range(5):
         f = 1.0 + k1 * (xu * xu + yu * yu)
-        xu, yu = xd / f, yd / f
+        valid = np.abs(f) >= 1e-4
+        if not valid.any():
+            break
+        nxu = np.where(valid, xd / np.where(valid, f, 1.0), xu)
+        nyu = np.where(valid, yd / np.where(valid, f, 1.0), yu)
+        delta = max(float(np.max(np.abs(nxu - xu))), float(np.max(np.abs(nyu - yu)))) if len(xu) else 0.0
+        xu, yu = nxu, nyu
+        if delta < 1e-10:
+            break
     return np.column_stack([xu, yu])
 
 
@@ -446,10 +486,12 @@ def estimate_along_track_lag_m(
             ok = z > 1e-3
             xn = np.where(ok, ray[..., 0] / np.where(ok, z, 1.0), 99.0)
             yn = np.where(ok, ray[..., 1] / np.where(ok, z, 1.0), 99.0)
-            rad = 1.0 + k1 * (xn * xn + yn * yn)
+            r2 = xn * xn + yn * yn
+            monotonic = (k1 >= 0.0) | ((1.0 + 3.0 * k1 * r2) > 0.0)
+            rad = 1.0 + k1 * r2
             u = np.rint(cx + fx * xn * rad).astype(np.int32)
             v = np.rint(cy + fx * yn * rad).astype(np.int32)
-            inside = ok & (u >= 0) & (u < fw) & (v >= 0) & (v < fh)
+            inside = ok & monotonic & (u >= 0) & (u < fw) & (v >= 0) & (v < fh)
             if not inside.any():
                 continue
             rr, cc = gg_r[inside], gg_c[inside]
@@ -466,7 +508,7 @@ def estimate_along_track_lag_m(
         lf = float(round(lag, 3))
         m1 = _splat(pos_sel, lf)
         m2 = _splat(neg_sel, lf)
-        ov = (m1 != NODATA) & (m2 != NODATA)
+        ov = (m1 != NODATA) & (m2 != NODATA) & np.isfinite(m1) & np.isfinite(m2)
         if int(ov.sum()) < 2000:
             continue
         mad = float(np.median(np.abs(m1[ov] - m2[ov])))
@@ -591,11 +633,33 @@ def main() -> None:
     parser.add_argument("--matcher", choices=("hybrid", "sift", "eloftr"), default="hybrid", help="Feature matcher: hybrid runs fast Wallis-SIFT + eLoFTR ONNX fallback on weak/disconnected frames")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--correct-offsets", action="store_true", help="Solve zero-mean per-frame thermal offsets and save separate corrected COG")
-    parser.add_argument("--debug-layers", action="store_true", help="Also emit continuous/mask/coverage/source_index layers")
+    parser.add_argument("--debug-layers", action="store_true", help="Also emit extra debug layers (continuous raw, coverage, source_index)")
+    parser.add_argument("--emit-qa-layers", action="store_true", default=True, help="Emit v17.3 QA/provenance rasters (qc_status, selection_reason, valid_obs_count, uncertainty_std, reflection_prob, contamination_mask, estimated_fill_mask)")
+    parser.add_argument("--no-qa-layers", dest="emit_qa_layers", action="store_false")
+    parser.add_argument("--export-defects", action="store_true", default=True, help="Export candidate anomaly polygons to defects.geojson from measured Float32 raster")
+    parser.add_argument("--no-defects", dest="export_defects", action="store_false")
+    parser.add_argument("--dem", default="", help="Optional external georeferenced GeoTIFF DEM/DSM path")
+    parser.add_argument("--gcps", default="", help="Optional surveyed GCP/checkpoint CSV path")
+    parser.add_argument("--reflection-mode", choices=("off", "geometry"), default="geometry", help="Physics-based specular glare/platform reflection scoring (never alters source Float32 values)")
+    parser.add_argument("--panel-tilt-deg", type=float, default=20.0, help="Assumed PV module tilt from horizontal (deg) for reflection geometry")
+    parser.add_argument("--panel-azimuth-deg", type=float, default=180.0, help="Assumed PV module face azimuth CW from North (deg) for reflection geometry")
+    parser.add_argument("--ba-mode", choices=("3dof", "6dof"), default="3dof", help="Bundle adjustment mode: fast 3-DOF+boresight (default) or per-frame 6-DOF (e,n,z,yaw,pitch,roll)")
+    parser.add_argument("--geometry-backend", choices=("internal", "colmap"), default="internal", help="Pose solver backend: internal BA (default) or precomputed COLMAP 6-DOF poses")
+    parser.add_argument("--colmap-dir", default="", help="Directory containing COLMAP cameras.txt and images.txt when --geometry-backend colmap")
+    parser.add_argument("--device", choices=("auto", "cpu", "gpu", "cuda", "directml"), default="auto", help="Compute backend (CPU is primary focus; auto uses GPU only when available)")
+    parser.add_argument("--tile-size", type=int, default=512, help="Spatial tile size (px) for lock-free parallel rendering and blending")
     parser.add_argument("--cache-dir", default="", help="Optional shared decoded raw cache dir (content-hashed)")
     args = parser.parse_args()
     if args.surface_resolution_m <= 0 or args.surface_support_radius_m <= 0 or args.surface_max_ties <= 0:
         raise SystemExit("Surface resolution, support radius, and tie cap must be positive.")
+    if args.tile_size < 128:
+        raise SystemExit("--tile-size must be >= 128.")
+
+    compute_backend = select_compute_backend(args.device, args.workers)
+    effective_workers = compute_backend.recommended_workers
+    args.workers = effective_workers
+    configure_cpu_threads(effective_workers)
+    print(f"[cfg] Compute={compute_backend.active_device} (req={compute_backend.requested}, cores={compute_backend.cpu_cores}, workers={effective_workers}, ba={args.ba_mode}, tile={args.tile_size})", flush=True)
 
     t_all = time.time()
     timings: dict[str, float] = {}
@@ -711,21 +775,44 @@ def main() -> None:
             learned_profile = load_profile(camera_model, profiles_dir)
         except Exception as exc:
             print(f"      [warn] Learned camera profile unavailable: {type(exc).__name__}: {exc}", flush=True)
+    dewarp_cal = None
+    if args.fx_source == "auto":
+        for _r in rows:
+            dewarp_cal = parse_dji_dewarp_data(_r.get("DewarpData", ""), fw, fh)
+            if dewarp_cal is not None:
+                break
     spec_fx, spec_fx_source = nominal_fx_px(camera_model, fw, fh)
     if args.fx_source == "manual":
         fx = float(args.fx) * (fw / 640.0)
+        fy = fx
+        cx, cy = fw * 0.5, fh * 0.5
+        bc = BrownConradyCoeffs(k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1))
         fx_source = "manual fallback value scaled to decoded image width"
+        cal_date = None
+    elif dewarp_cal is not None:
+        fx, fy, cx, cy = dewarp_cal.fx, dewarp_cal.fy, dewarp_cal.cx, dewarp_cal.cy
+        bc = dewarp_cal.coeffs
+        fx_source = f"dji_xmp_dewarp_data ({dewarp_cal.calibration_date or 'undated'})"
+        cal_date = dewarp_cal.calibration_date
     elif spec_fx is not None:
         fx = float(spec_fx)
+        fy = fx
+        cx, cy = fw * 0.5, fh * 0.5
+        bc = BrownConradyCoeffs(k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1))
         fx_source = spec_fx_source
+        cal_date = None
     else:
         fx = float(args.fx) * (fw / 640.0)
+        fy = fx
+        cx, cy = fw * 0.5, fh * 0.5
+        bc = BrownConradyCoeffs(k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1))
         fx_source = "manual fallback; no manufacturer thermal DFOV available for this model"
+        cal_date = None
         if args.fx_source == "spec":
             print(f"      [warn] No documented thermal DFOV for {camera_model}; using configured manual fx fallback.", flush=True)
-    cx, cy = fw * 0.5, fh * 0.5
-    k1 = float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1)
-    print(f"      Camera: {camera_model} ({camera_model_source}); optics fx={fx:.3f}px ({fx_source}); k1={k1:.5f}" +
+    k1 = float(bc.k1)
+    print(f"      Camera: {camera_model} ({camera_model_source}); fx={fx:.3f}px, fy={fy:.3f}px, cx={cx:.2f}, cy={cy:.2f} ({fx_source}); "
+          f"bc=({bc.k1:.5f},{bc.k2:.5f},{bc.p1:.5f},{bc.p2:.5f},{bc.k3:.5f})" +
           (f"; approved profile learned from {learned_profile.get('runs_learned', 0)} run(s)" if learned_profile else ""), flush=True)
 
     is_turnaround = np.zeros(n, dtype=bool)
@@ -760,18 +847,40 @@ def main() -> None:
     t3 = time.time()
     print(f"[3/6] Parallel Wallis-SIFT & cKDTree matching (gate={args.gps_gate_m:.1f} m, {args.workers} threads)…", flush=True)
 
+    _tls = threading.local()
+    _memmap_lock = threading.Lock()
+    _sift_nfeatures = max(150, int(args.max_features))
+
+    def _get_thread_sift():
+        sift_inst = getattr(_tls, "sift", None)
+        if sift_inst is None:
+            sift_inst = cv2.SIFT_create(nfeatures=_sift_nfeatures)
+            _tls.sift = sift_inst
+        return sift_inst
+
+    def _get_thread_bf():
+        bf_inst = getattr(_tls, "bf", None)
+        if bf_inst is None:
+            bf_inst = cv2.BFMatcher(cv2.NORM_L2)
+            _tls.bf = bf_inst
+        return bf_inst
+
     def _extract_one(idx_r):
         idx_, r_ = idx_r
         raw_path = decoded_frame_path(r_, raw_paths)
         raw = (np.memmap(raw_path, dtype=np.float32, mode="r", shape=(fh, fw))
                if n > 450 else np.fromfile(raw_path, dtype=np.float32).reshape((fh, fw)))
-        p2, p98 = np.percentile(raw, [2, 98])
-        lin_f32 = np.clip((raw - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
+        finite_raw = np.isfinite(raw) & (raw > NODATA + 1.0)
+        if not finite_raw.any():
+            return idx_, raw, np.zeros((fh, fw), dtype=np.uint8), np.zeros((0, 2)), np.zeros((0, 2)), None
+        p2, p98 = np.percentile(raw[finite_raw], [2, 98])
+        raw_clean = raw if finite_raw.all() else np.where(finite_raw, raw, float(p2))
+        lin_f32 = np.clip((raw_clean - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32)
         u8 = apply_wallis_filter(lin_f32, win=31, target_mean=127.0, target_std=50.0, c=0.85, b=0.75)
-        kps, des = cv2.SIFT_create(nfeatures=max(150, int(args.max_features))).detectAndCompute(u8, None)
+        kps, des = _get_thread_sift().detectAndCompute(u8, None)
         if kps:
             pts = np.array([k.pt for k in kps], dtype=np.float64)
-            kn = undistort_norm(pts, cx, cy, fx, k1)
+            kn = undistort_norm_np(pts, cx, cy, fx, fy, bc)
         else:
             pts = np.zeros((0, 2), dtype=np.float64)
             kn = np.zeros((0, 2), dtype=np.float64)
@@ -783,9 +892,9 @@ def main() -> None:
     raw_cache_mem: list[np.ndarray | None] = [None] * n if n <= 450 else []
     wallis_cache_mem: list[np.ndarray | None] = [None] * n if n <= 450 else []
 
-    @lru_cache(maxsize=128)
+    @lru_cache(maxsize=256)
     def _raw_memmap_for_frame(frame_index: int) -> np.ndarray:
-        """Keep at most 128 file-backed thermal rasters open during large runs."""
+        """Keep at most 256 file-backed thermal rasters open during large runs."""
         raw_path = decoded_frame_path(rows[int(frame_index)], raw_paths)
         expected_bytes = fw * fh * np.dtype(np.float32).itemsize
         if raw_path.stat().st_size != expected_bytes:
@@ -795,7 +904,8 @@ def main() -> None:
     def get_raw_frame(frame_index: int) -> np.ndarray:
         if raw_cache_mem:
             return raw_cache_mem[int(frame_index)]
-        return _raw_memmap_for_frame(int(frame_index))
+        with _memmap_lock:
+            return _raw_memmap_for_frame(int(frame_index))
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         for idx_, raw_opt, u8_opt, pts, kn, des in pool.map(_extract_one, enumerate(rows)):
             kps_px[idx_] = pts
@@ -806,7 +916,7 @@ def main() -> None:
                 wallis_cache_mem[idx_] = u8_opt
 
     coords_en = np.column_stack([le, ln])
-    max_fp = float(max(math.hypot((cx / fx) * a, (cy / fx) * a) for a in alt))
+    max_fp = float(max(math.hypot((cx / fx) * a, (cy / fy) * a) for a in alt))
     tree = cKDTree(coords_en)
     cand_pairs = []
     seen_p = set()
@@ -831,7 +941,7 @@ def main() -> None:
         di, dj = descs[i], descs[j]
         if di is None or dj is None or len(di) < 15 or len(dj) < 15:
             return None
-        knn = cv2.BFMatcher(cv2.NORM_L2).knnMatch(di, dj, k=2)
+        knn = _get_thread_bf().knnMatch(di, dj, k=2)
         pi, pj, ui, uj = [], [], [], []
         for pr in knn:
             if len(pr) == 2 and pr[0].distance < 0.72 * pr[1].distance:
@@ -868,20 +978,25 @@ def main() -> None:
         ri, rj = get_raw_frame(i), get_raw_frame(j)
         ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
-        tdiffs = np.abs(ti_vals - tj_vals)
+        t_ok = np.isfinite(ti_vals) & np.isfinite(tj_vals) & (ti_vals > NODATA + 1.0) & (tj_vals > NODATA + 1.0)
+        tdiffs = np.abs(ti_vals[t_ok] - tj_vals[t_ok]) if t_ok.any() else np.zeros(0, dtype=np.float32)
         stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
         ti_s = ti_vals[::stride].astype(np.float64)
         tj_s = tj_vals[::stride].astype(np.float64)
-        return i, j, pi_in[::stride], pj_in[::stride], tdiffs, (ti_s - tj_s)
+        ts_ok = np.isfinite(ti_s) & np.isfinite(tj_s) & (ti_s > NODATA + 1.0) & (tj_s > NODATA + 1.0)
+        ts_diff = np.where(ts_ok, ti_s - tj_s, 0.0)
+        sp_dist = evaluate_pair_spatial_distribution(ui_in, fw, fh)
+        return i, j, pi_in[::stride], pj_in[::stride], tdiffs, ts_diff, sp_dist
 
     tie_i_l, tie_j_l, tie_pi_l, tie_pj_l, tdiff_l, tsigned_l = [], [], [], [], [], []
     edge_pairs: list[tuple[int, int]] = []
+    pair_spatial_stats: list[dict] = []
     deg = np.zeros(n, dtype=np.int32)
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         for res in pool.map(_match_one_pair, cand_pairs):
             if res is None:
                 continue
-            i, j, p1s, p2s, td, ts = res
+            i, j, p1s, p2s, td, ts, sp_dist = res
             for p1, p2 in zip(p1s, p2s):
                 tie_i_l.append(i)
                 tie_j_l.append(j)
@@ -890,6 +1005,7 @@ def main() -> None:
             tdiff_l.append(td)
             tsigned_l.append(ts)
             edge_pairs.append((i, j))
+            pair_spatial_stats.append(sp_dist)
             deg[i] += 1
             deg[j] += 1
 
@@ -904,23 +1020,31 @@ def main() -> None:
     if weak_pairs:
         try:
             import onnxruntime as ort
-            sess = ort.InferenceSession(str(eloftr_model), providers=["CPUExecutionProvider"])
+            sess = ort.InferenceSession(str(eloftr_model), providers=list(compute_backend.ort_providers))
             for i, j in weak_pairs[:24]:
                 ui_e = wallis_cache_mem[i] if wallis_cache_mem else None
                 uj_e = wallis_cache_mem[j] if wallis_cache_mem else None
                 if ui_e is None:
                     r_tmp = get_raw_frame(i)
-                    p2, p98 = np.percentile(r_tmp, [2, 98])
-                    ui_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
+                    fin_t = np.isfinite(r_tmp) & (r_tmp > NODATA + 1.0)
+                    if not fin_t.any():
+                        continue
+                    p2, p98 = np.percentile(r_tmp[fin_t], [2, 98])
+                    rc = r_tmp if fin_t.all() else np.where(fin_t, r_tmp, float(p2))
+                    ui_e = apply_wallis_filter(np.clip((rc - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 if uj_e is None:
                     r_tmp = get_raw_frame(j)
-                    p2, p98 = np.percentile(r_tmp, [2, 98])
-                    uj_e = apply_wallis_filter(np.clip((r_tmp - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
+                    fin_t = np.isfinite(r_tmp) & (r_tmp > NODATA + 1.0)
+                    if not fin_t.any():
+                        continue
+                    p2, p98 = np.percentile(r_tmp[fin_t], [2, 98])
+                    rc = r_tmp if fin_t.all() else np.where(fin_t, r_tmp, float(p2))
+                    uj_e = apply_wallis_filter(np.clip((rc - p2) / max(float(p98 - p2), 1e-3) * 255.0, 0.0, 255.0).astype(np.float32))
                 mk0, mk1 = match_pair_eloftr(sess, ui_e, uj_e, max_matches=128)
                 if len(mk0) < 12:
                     continue
-                pi = undistort_norm(mk0, cx, cy, fx, k1)
-                pj = undistort_norm(mk1, cx, cy, fx, k1)
+                pi = undistort_norm_np(mk0, cx, cy, fx, fy, bc)
+                pj = undistort_norm_np(mk1, cx, cy, fx, fy, bc)
                 wi_e, wi_n = _proj_norm_world(i, pi)
                 wj_e, wj_n = _proj_norm_world(j, pj)
                 gate = np.hypot(wi_e - wj_e, wi_n - wj_n) <= args.gps_gate_m
@@ -950,9 +1074,14 @@ def main() -> None:
                     tie_j_l.append(j)
                     tie_pi_l.append(p1)
                     tie_pj_l.append(p2)
-                tdiff_l.append(np.abs(ti_vals - tj_vals))
-                tsigned_l.append(ti_vals[::stride].astype(np.float64) - tj_vals[::stride].astype(np.float64))
+                t_ok = np.isfinite(ti_vals) & np.isfinite(tj_vals) & (ti_vals > NODATA + 1.0) & (tj_vals > NODATA + 1.0)
+                tdiff_l.append(np.abs(ti_vals[t_ok] - tj_vals[t_ok]) if t_ok.any() else np.zeros(0, dtype=np.float32))
+                ti_s = ti_vals[::stride].astype(np.float64)
+                tj_s = tj_vals[::stride].astype(np.float64)
+                ts_ok = np.isfinite(ti_s) & np.isfinite(tj_s) & (ti_s > NODATA + 1.0) & (tj_s > NODATA + 1.0)
+                tsigned_l.append(np.where(ts_ok, ti_s - tj_s, 0.0))
                 edge_pairs.append((i, j))
+                pair_spatial_stats.append(evaluate_pair_spatial_distribution(ui_in, fw, fh))
                 deg[i] += 1
                 deg[j] += 1
                 eloftr_fallback_pairs += 1
@@ -960,6 +1089,22 @@ def main() -> None:
             print(f"      [warn] eLoFTR fallback skipped: {exc}", flush=True)
 
     num_comps = count_connected_components(n, edge_pairs)
+    bridge_candidates = suggest_bridge_pairs(np.column_stack([le, ln]), edge_pairs) if num_comps > 1 else []
+    if pair_spatial_stats:
+        well_dist_cnt = sum(1 for s in pair_spatial_stats if s["well_distributed"])
+        spatial_distribution_summary = {
+            "pairs_evaluated": len(pair_spatial_stats),
+            "well_distributed_pairs": well_dist_cnt,
+            "low_distribution_pairs": len(pair_spatial_stats) - well_dist_cnt,
+            "mean_quadrants_covered": round(sum(s["quadrants_covered"] for s in pair_spatial_stats) / len(pair_spatial_stats), 2),
+            "mean_grid_cells_covered": round(sum(s["grid_cells_covered"] for s in pair_spatial_stats) / len(pair_spatial_stats), 2),
+            "min_collinearity_ratio": round(min(s["collinearity_ratio"] for s in pair_spatial_stats), 4),
+        }
+    else:
+        spatial_distribution_summary = {
+            "pairs_evaluated": 0, "well_distributed_pairs": 0, "low_distribution_pairs": 0,
+            "mean_quadrants_covered": 0.0, "mean_grid_cells_covered": 0.0, "min_collinearity_ratio": 0.0,
+        }
     tie_i = np.array(tie_i_l, dtype=np.int32)
     tie_j = np.array(tie_j_l, dtype=np.int32)
     tie_pi = np.array(tie_pi_l, dtype=np.float64) if tie_pi_l else np.zeros((0, 2))
@@ -968,125 +1113,383 @@ def main() -> None:
     all_tsigned = np.concatenate(tsigned_l) if tsigned_l else np.array([0.0], dtype=np.float64)
     timings["matching_s"] = round(time.time() - t3, 2)
     print(
-        f"      Matched {len(tie_i)} ties across {len(edge_pairs)} pairs ({num_comps} comp, eLoFTR fallback={eloftr_fallback_pairs}) in {timings['matching_s']}s\n"
+        f"      Matched {len(tie_i)} ties across {len(edge_pairs)} pairs ({num_comps} comp, bridges={len(bridge_candidates)}, "
+        f"well_dist={spatial_distribution_summary['well_distributed_pairs']}/{spatial_distribution_summary['pairs_evaluated']}, "
+        f"eLoFTR fallback={eloftr_fallback_pairs}) in {timings['matching_s']}s\n"
         f"      Tie temp diff: med={np.median(all_tdiff):.2f}°C, p90={np.percentile(all_tdiff, 90):.2f}°C, max={all_tdiff.max():.2f}°C",
         flush=True,
     )
 
-    # 4. Sparse 3-DOF Pose Graph + 1 shared global scale BA (uses same R_c2w as renderer)
+    # Optional external georeferenced DEM/DSM (§4.1) & surveyed GCP/checkpoint CSV (§4.8)
+    ext_dem = None
+    ext_dem_info: dict = {"requested": False, "path": None, "status": "not_provided"}
+    ext_dem_base_m = 0.0
+    if args.dem and str(args.dem).strip():
+        dem_p = Path(args.dem)
+        ext_dem = load_external_dem(dem_p, epsg)
+        ext_dem_base_m = float(ext_dem["datum_median_m"])
+        ext_dem_info = {
+            "requested": True, "path": str(dem_p), "status": "active",
+            "crs": ext_dem["crs"], "epsg": ext_dem["epsg"],
+            "width": ext_dem["width"], "height": ext_dem["height"],
+            "datum_median_m": round(ext_dem_base_m, 3),
+        }
+        print(f"      External DEM loaded: {dem_p.name} ({ext_dem['crs']}, {ext_dem['width']}x{ext_dem['height']}, base={ext_dem_base_m:.2f} m)", flush=True)
+
+    gcp_records: list[dict] = []
+    gcp_info: dict = {"requested": False, "path": None, "total_records": 0, "withheld_checkpoints": 0, "evaluation": None}
+    if args.gcps and str(args.gcps).strip():
+        gcp_p = Path(args.gcps)
+        gcp_records = load_gcps_csv(gcp_p)
+        gcp_info = {
+            "requested": True, "path": str(gcp_p),
+            "total_records": len(gcp_records),
+            "withheld_checkpoints": sum(1 for g in gcp_records if g["is_checkpoint"]),
+            "evaluation": None,
+        }
+        print(f"      GCP CSV loaded: {len(gcp_records)} point(s) ({gcp_info['withheld_checkpoints']} withheld checkpoint(s))", flush=True)
+
+    # 4. Sparse 3-DOF Pose Graph + global scale + baro drift + shared pitch/roll boresight BA
+    #    (Stage 1: flat z=0 + prune, Stage 2: refine flat, Stage 3: surface-coupled against sparse 3D heights)
     t4 = time.time()
-    x0 = np.zeros(3 * n + 1, dtype=np.float64)
+    idx_sg, idx_dalt, idx_pb, idx_rb = 3 * n, 3 * n + 1, 3 * n + 2, 3 * n + 3
+    n_params = 3 * n + 4
+    init_pb_rad = float(np.clip(math.radians(float(learned_profile.get("pitch_bias_deg", 0.0))), math.radians(-6.0), math.radians(6.0))) if learned_profile else 0.0
+    init_rb_rad = float(np.clip(math.radians(float(learned_profile.get("roll_bias_deg", 0.0))), math.radians(-6.0), math.radians(6.0))) if learned_profile else 0.0
+    u_time = (np.arange(n, dtype=np.float64) - 0.5 * (n - 1)) / max(n - 1, 1)
+
+    x0 = np.zeros(n_params, dtype=np.float64)
     yaw_rad = np.radians(yaw)
+    pitch_nadir_rad = np.radians(pitch + 90.0)
+    roll_rad = np.radians(roll)
     for i in range(n):
         x0[3 * i : 3 * i + 3] = [le[i], ln[i], yaw_rad[i]]
-    x0[3 * n] = 1.0
+    x0[idx_sg] = 1.0
+    x0[idx_dalt] = 0.0
+    x0[idx_pb] = init_pb_rad
+    x0[idx_rb] = init_rb_rad
 
     w_pos_f = np.where(near_turn | (deg <= 3), 3.20, 1.20)
     w_yaw_f = np.where(near_turn | (deg <= 3), 6.5, 3.0)
     w_scale_global = 8.0
+    w_alt_drift = 16.0
+    w_boresight = 18.0
     seq_prev = np.array([i - 1 for i in range(1, n) if not is_turnaround[i] and not is_turnaround[i - 1]], dtype=np.int32)
     seq_curr = seq_prev + 1
     w_yaw_smooth = 4.0
+    d_gps_yaw = np.arctan2(
+        np.sin(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
+        np.cos(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
+    ) if len(seq_prev) > 0 else np.zeros(0, dtype=np.float64)
 
-    m_pr = np.array([build_pitch_roll_matrix(pitch[i], roll[i]) for i in range(n)], dtype=np.float64)
+    def project_enu(params, idx, pts, z_ground=None):
+        """Vectorized exact match to `build_r_c2w(yaw, pitch+pb, roll+rb)` used by the renderer."""
+        dp = pitch_nadir_rad[idx] + params[idx_pb]
+        dr = roll_rad[idx] + params[idx_rb]
+        cp, sp = np.cos(dp), np.sin(dp)
+        cr, sr = np.cos(dr), np.sin(dr)
+        rx, ry = pts[:, 0], pts[:, 1]
+        x1 = rx
+        y1 = ry * cp - sp
+        z1 = ry * sp + cp
+        x2 = x1 * cr + z1 * sr
+        y2 = y1
+        z2 = -x1 * sr + z1 * cr
+        e2, n2, u2 = x2, -y2, -z2
+        yaw_i = params[3 * idx + 2]
+        cy, sy = np.cos(yaw_i), np.sin(yaw_i)
+        de = cy * e2 + sy * n2
+        dn = -sy * e2 + cy * n2
+        z_cam = alt[idx] * (params[idx_sg] + params[idx_dalt] * u_time[idx])
+        zg = 0.0 if z_ground is None else z_ground
+        t = (zg - z_cam) / np.minimum(u2, -1e-4)
+        return params[3 * idx] + de * t, params[3 * idx + 1] + dn * t
 
-    def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray):
-        def proj(params, idx, pts):
-            """Vectorized exact match to `build_r_c2w(yaw, pitch, roll)` used by the renderer."""
-            s_g = params[3 * n]
-            rx, ry = pts[:, 0], pts[:, 1]
-            m = m_pr[idx]
-            e2 = m[:, 0, 0] * rx + m[:, 0, 1] * ry + m[:, 0, 2]
-            n2 = m[:, 1, 0] * rx + m[:, 1, 1] * ry + m[:, 1, 2]
-            u2 = m[:, 2, 0] * rx + m[:, 2, 1] * ry + m[:, 2, 2]
-            yaw_i = params[3 * idx + 2]
-            cy, sy = np.cos(yaw_i), np.sin(yaw_i)
-            de = cy * e2 + sy * n2
-            dn = -sy * e2 + cy * n2
-            t = -(alt[idx] * s_g) / np.minimum(u2, -1e-4)
-            return params[3 * idx] + de * t, params[3 * idx + 1] + dn * t
-
+    def solve_ba(ti: np.ndarray, tj: np.ndarray, tpi: np.ndarray, tpj: np.ndarray, init: np.ndarray,
+                 z_ground=None, max_nfev: int = 30):
         def residuals(params):
-            e1, n1 = proj(params, ti, tpi)
-            e2, n2 = proj(params, tj, tpj)
+            e1, n1 = project_enu(params, ti, tpi, z_ground=z_ground)
+            e2, n2 = project_enu(params, tj, tpj, z_ground=z_ground)
             r_tie = np.empty(2 * len(ti), dtype=np.float64)
             r_tie[0::2] = e1 - e2
             r_tie[1::2] = n1 - n2
             r_pe = w_pos_f * (params[0 : 3 * n : 3] - le)
             r_pn = w_pos_f * (params[1 : 3 * n : 3] - ln)
-            dy = np.arctan2(np.sin(params[2 : 3 * n : 3] - yaw_rad), np.cos(params[2 : 3 * n : 3] - yaw_rad))
-            r_yw = w_yaw_f * dy
-            r_sg = np.array([w_scale_global * (params[3 * n] - 1.0)])
+            dy = params[2 : 3 * n : 3] - yaw_rad
+            r_yw = w_yaw_f * np.arctan2(np.sin(dy), np.cos(dy))
+            r_glob = np.array([
+                w_scale_global * (params[idx_sg] - 1.0),
+                w_alt_drift * params[idx_dalt],
+                w_boresight * (params[idx_pb] - init_pb_rad),
+                w_boresight * (params[idx_rb] - init_rb_rad),
+            ], dtype=np.float64)
             if len(seq_prev) > 0:
-                d_opt = np.arctan2(
-                    np.sin(params[3 * seq_curr + 2] - params[3 * seq_prev + 2]),
-                    np.cos(params[3 * seq_curr + 2] - params[3 * seq_prev + 2]),
-                )
-                d_gps = np.arctan2(
-                    np.sin(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
-                    np.cos(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
-                )
-                r_ys = w_yaw_smooth * np.arctan2(np.sin(d_opt - d_gps), np.cos(d_opt - d_gps))
-                return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_sg, r_ys])
-            return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_sg])
+                dy_s = params[3 * seq_curr + 2] - params[3 * seq_prev + 2]
+                d_opt = np.arctan2(np.sin(dy_s), np.cos(dy_s))
+                r_ys = w_yaw_smooth * np.arctan2(np.sin(d_opt - d_gps_yaw), np.cos(d_opt - d_gps_yaw))
+                return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_glob, r_ys])
+            return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_glob])
 
         m_tie = 2 * len(ti)
         m_ys = len(seq_prev)
-        sp = lil_matrix((m_tie + 3 * n + 1 + m_ys, 3 * n + 1), dtype=np.int8)
+        sp = lil_matrix((m_tie + 3 * n + 4 + m_ys, n_params), dtype=np.int8)
         rows_idx = np.arange(len(ti))
         for k in range(3):
             sp[2 * rows_idx, 3 * ti + k] = 1
             sp[2 * rows_idx + 1, 3 * ti + k] = 1
             sp[2 * rows_idx, 3 * tj + k] = 1
             sp[2 * rows_idx + 1, 3 * tj + k] = 1
-        sp[0:m_tie, 3 * n] = 1
+        sp[0:m_tie, idx_sg:n_params] = 1
         for i in range(n):
             sp[m_tie + i, 3 * i] = 1
             sp[m_tie + n + i, 3 * i + 1] = 1
             sp[m_tie + 2 * n + i, 3 * i + 2] = 1
-        sp[m_tie + 3 * n, 3 * n] = 1
-        base_ys = m_tie + 3 * n + 1
+        for k_g in range(4):
+            sp[m_tie + 3 * n + k_g, idx_sg + k_g] = 1
+        base_ys = m_tie + 3 * n + 4
         for k_s in range(m_ys):
             sp[base_ys + k_s, 3 * seq_prev[k_s] + 2] = 1
             sp[base_ys + k_s, 3 * seq_curr[k_s] + 2] = 1
-        lb = np.full(3 * n + 1, -np.inf)
-        ub = np.full(3 * n + 1, np.inf)
-        lb[3 * n], ub[3 * n] = 0.88, 1.15
-        res = least_squares(residuals, init, bounds=(lb, ub), jac_sparsity=sp, loss="soft_l1", f_scale=0.12, max_nfev=30)
+        lb = np.full(n_params, -np.inf)
+        ub = np.full(n_params, np.inf)
+        lb[idx_sg], ub[idx_sg] = 0.88, 1.15
+        lb[idx_dalt], ub[idx_dalt] = -0.12, 0.12
+        lb[idx_pb], ub[idx_pb] = math.radians(-6.0), math.radians(6.0)
+        lb[idx_rb], ub[idx_rb] = math.radians(-6.0), math.radians(6.0)
+        res = least_squares(residuals, init, bounds=(lb, ub), jac_sparsity=sp, loss="soft_l1", f_scale=0.12, ftol=1e-4, xtol=1e-4, max_nfev=max_nfev)
         rf = residuals(res.x)[:m_tie]
         return res.x, np.hypot(rf[0::2], rf[1::2])
+
+    def _unpack_poses(sol):
+        sg_ = float(sol[idx_sg])
+        da_ = float(sol[idx_dalt])
+        pb_deg_ = float(math.degrees(sol[idx_pb]))
+        rb_deg_ = float(math.degrees(sol[idx_rb]))
+        alt_eff_ = alt * (sg_ + da_ * u_time)
+        cnt_ = np.column_stack([sol[0 : 3 * n : 3], sol[1 : 3 * n : 3], alt_eff_])
+        yw_ = np.degrees(sol[2 : 3 * n : 3])
+        pt_ = pitch + pb_deg_
+        rl_ = roll + rb_deg_
+        mats_ = [build_r_c2w(yw_[i], pt_[i], rl_[i]) for i in range(n)]
+        return sg_, da_, pb_deg_, rb_deg_, cnt_, yw_, pt_, rl_, mats_
 
     opt3 = x0.copy()
     err0 = np.array([], dtype=np.float64)
     err1 = np.array([], dtype=np.float64)
     pruned_ties = 0
+    surface_coupled_ba = False
+    ba_6dof_used = False
+    colmap_poses_imported = 0
     ba_tie_i, ba_tie_j = tie_i, tie_j
-    if len(tie_i) >= 10:
-        print("[4/6] Running 2-stage 3-DOF + global-scale Bundle Adjustment…", flush=True)
-        c0, s0 = np.cos(x0[2 : 3 * n : 3]), np.sin(x0[2 : 3 * n : 3])
-        err0 = np.hypot(
-            (x0[3 * tie_i] + alt[tie_i] * (c0[tie_i] * tie_pi[:, 0] - s0[tie_i] * tie_pi[:, 1]))
-            - (x0[3 * tie_j] + alt[tie_j] * (c0[tie_j] * tie_pj[:, 0] - s0[tie_j] * tie_pj[:, 1])),
-            (x0[3 * tie_i + 1] + alt[tie_i] * (-s0[tie_i] * tie_pi[:, 0] - c0[tie_i] * tie_pi[:, 1]))
-            - (x0[3 * tie_j + 1] + alt[tie_j] * (-s0[tie_j] * tie_pj[:, 0] - c0[tie_j] * tie_pj[:, 1])),
-        )
-        opt1, e1 = solve_ba(tie_i, tie_j, tie_pi, tie_pj, x0)
-        keep = e1 <= max(0.35, 3.5 * float(np.median(e1)))
-        pruned_ties = int((~keep).sum())
-        if int(keep.sum()) >= 10:
-            ba_tie_i, ba_tie_j = tie_i[keep], tie_j[keep]
-            opt3, err1 = solve_ba(ba_tie_i, ba_tie_j, tie_pi[keep], tie_pj[keep], opt1)
-        else:
-            opt3, err1 = opt1, e1
+    ba_tie_pi, ba_tie_pj = tie_pi, tie_pj
+    if args.geometry_backend == "colmap":
+        colmap_path = Path(args.colmap_dir) if args.colmap_dir else None
+        if colmap_path is None or not (colmap_path / "cameras.txt").exists() or not (colmap_path / "images.txt").exists():
+            raise SystemExit("COLMAP backend requested (--geometry-backend colmap) but --colmap-dir is missing cameras.txt or images.txt.")
+        try:
+            from .sfm_backend import parse_colmap_cameras_txt, parse_colmap_images_txt
+        except ImportError:
+            from sfm_backend import parse_colmap_cameras_txt, parse_colmap_images_txt
+        cm_cams = parse_colmap_cameras_txt(colmap_path / "cameras.txt")
+        cm_imgs = parse_colmap_images_txt(colmap_path / "images.txt")
+        centers = np.column_stack([le, ln, alt])
+        yaws_opt, pitch_opt, roll_opt = yaw.copy(), pitch.copy(), roll.copy()
+        r_c2ws = [build_r_c2w(yaws_opt[i], pitch_opt[i], roll_opt[i]) for i in range(n)]
+        for idx_c, r_c in enumerate(rows):
+            cp = cm_imgs.get(r_c["FileName"])
+            if cp is None:
+                continue
+            r_w2c = cp.rotation_w2c()
+            r_c2ws[idx_c] = r_w2c.T
+            c_w = cp.camera_center_world()
+            centers[idx_c] = c_w
+            colmap_poses_imported += 1
+        if colmap_poses_imported == 0:
+            raise SystemExit(f"COLMAP images.txt contained zero matching frame names from {input_dir}.")
+        global_scale, altitude_drift_frac, pitch_boresight_deg, roll_boresight_deg = 1.0, 0.0, 0.0, 0.0
+        print(f"[4/6] Imported {colmap_poses_imported}/{n} calibrated 6-DOF poses from COLMAP ({len(cm_cams)} camera model(s)).", flush=True)
     else:
-        print(f"[warn] Only {len(tie_i)} tie point(s) (< 10); skipping BA — alignment error not measured.", flush=True)  # no false accuracy
-    global_scale = float(opt3[3 * n])
-    centers = np.column_stack([opt3[0 : 3 * n : 3], opt3[1 : 3 * n : 3], alt * global_scale])
-    yaws_opt = np.degrees(opt3[2 : 3 * n : 3])
-    r_c2ws = [build_r_c2w(yaws_opt[i], pitch[i], roll[i]) for i in range(n)]
-    gps_shift = np.hypot(centers[:, 0] - le, centers[:, 1] - ln)
+        if len(tie_i) >= 10:
+            print(f"[4/6] Running BA ({args.ba_mode} mode + scale + baro drift + pitch/roll boresight)…", flush=True)
+            e0_i, n0_i = project_enu(x0, tie_i, tie_pi)
+            e0_j, n0_j = project_enu(x0, tie_j, tie_pj)
+            err0 = np.hypot(e0_i - e0_j, n0_i - n0_j)
+            opt1, e1 = solve_ba(tie_i, tie_j, tie_pi, tie_pj, x0)
+            keep = e1 <= max(0.35, 3.5 * float(np.median(e1)))
+            pruned_ties = int((~keep).sum())
+            if int(keep.sum()) >= 10:
+                ba_tie_i, ba_tie_j = tie_i[keep], tie_j[keep]
+                ba_tie_pi, ba_tie_pj = tie_pi[keep], tie_pj[keep]
+                opt3, err1 = solve_ba(ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj, opt1)
+            else:
+                opt3, err1 = opt1, e1
+        else:
+            print(f"[warn] Only {len(tie_i)} tie point(s) (< 10); skipping BA — alignment error not measured.", flush=True)  # no false accuracy
+        global_scale, altitude_drift_frac, pitch_boresight_deg, roll_boresight_deg, centers, yaws_opt, pitch_opt, roll_opt, r_c2ws = _unpack_poses(opt3)
+        if args.ba_mode == "6dof" and len(ba_tie_i) >= 10:
+            res6 = solve_6dof_bundle_adjustment(
+                le, ln, alt, yaw, pitch, roll,
+                ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj,
+                near_turn, is_turnaround, deg,
+                init_centers=centers, init_yaws_deg=yaws_opt,
+                init_pitch_deg=pitch_opt, init_roll_deg=roll_opt,
+                max_nfev=20, prune_outliers=False,
+            )
+            if np.isfinite(res6["err1"]).all() and (len(err1) == 0 or float(np.median(res6["err1"])) <= float(np.median(err1)) * 1.05):
+                centers = res6["centers"]
+                yaws_opt, pitch_opt, roll_opt = res6["yaws_deg"], res6["pitch_deg"], res6["roll_deg"]
+                r_c2ws = [build_r_c2w(yaws_opt[i], pitch_opt[i], roll_opt[i]) for i in range(n)]
+                err1 = res6["err1"]
+                ba_6dof_used = True
+                print(f"      Per-frame 6-DOF BA refined ({res6['nfev']} evals): med={np.median(err1)*100:.2f} cm", flush=True)
 
-    # Capture row/frame diagnostics while all matching and calibration arrays are resident.
+    # Reuse accepted ties/solved poses for external DEM or sparse 3D surface; then run Stage-3 surface-coupled BA refinement.
+    t_surface = time.time()
+    sparse_surface = None
+    surface_diagnostics = {"requested": "external-dem" if ext_dem is not None else args.surface_model,
+                           "candidate_ties": int(len(tie_i)), "sampled_ties": 0,
+                           "accepted_points": 0, "observed_cells": 0, "supported_cells": 0}
+    def _project_current_poses_enu(idx, pts):
+        if ba_6dof_used:
+            p6 = np.empty(6 * n, dtype=np.float64)
+            p6[0::6] = centers[:, 0]
+            p6[1::6] = centers[:, 1]
+            p6[2::6] = centers[:, 2]
+            p6[3::6] = np.radians(yaws_opt)
+            p6[4::6] = np.radians(pitch_opt)
+            p6[5::6] = np.radians(roll_opt)
+            from ba_6dof import _project_6dof_np
+            return _project_6dof_np(p6, idx, pts)
+        return project_enu(opt3, idx, pts)
+
+    if ext_dem is not None:
+        if args.geometry_backend != "colmap" and len(err1) > 0 and len(ba_tie_i) >= 10:
+            em_i, nm_i = _project_current_poses_enu(ba_tie_i, ba_tie_pi)
+            em_j, nm_j = _project_current_poses_enu(ba_tie_j, ba_tie_pj)
+            z_tie, z_ok = sample_dem_height(ext_dem, orig_e + 0.5 * (em_i + em_j), orig_n + 0.5 * (nm_i + nm_j), zero_base_m=ext_dem_base_m)
+            if z_ok.any():
+                if ba_6dof_used:
+                    res_s3 = solve_6dof_bundle_adjustment(
+                        le, ln, alt, yaw, pitch, roll, ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj,
+                        near_turn, is_turnaround, deg, z_ground=z_tie,
+                        init_centers=centers, init_yaws_deg=yaws_opt, init_pitch_deg=pitch_opt, init_roll_deg=roll_opt,
+                        max_nfev=14, prune_outliers=False,
+                    )
+                    if np.isfinite(res_s3["err1"]).all() and float(np.median(res_s3["err1"])) <= float(np.median(err1)) * 1.05:
+                        centers, yaws_opt, pitch_opt, roll_opt = res_s3["centers"], res_s3["yaws_deg"], res_s3["pitch_deg"], res_s3["roll_deg"]
+                        r_c2ws = [build_r_c2w(yaws_opt[i], pitch_opt[i], roll_opt[i]) for i in range(n)]
+                        err1 = res_s3["err1"]
+                        surface_coupled_ba = True
+                else:
+                    opt_s3, err_s3 = solve_ba(ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj, opt3, z_ground=z_tie, max_nfev=18)
+                    if np.isfinite(err_s3).all() and float(np.median(err_s3)) <= float(np.median(err1)) * 1.05:
+                        opt3, err1 = opt_s3, err_s3
+                        surface_coupled_ba = True
+                        global_scale, altitude_drift_frac, pitch_boresight_deg, roll_boresight_deg, centers, yaws_opt, pitch_opt, roll_opt, r_c2ws = _unpack_poses(opt3)
+        surface_diagnostics.update({"status": "external_dem_active", "surface_coupled_ba": surface_coupled_ba,
+                                    "external_dem_epsg": ext_dem["epsg"], "datum_median_m": round(ext_dem_base_m, 3)})
+    elif args.surface_model == "sparse-3d" and len(ba_tie_i) >= 20:
+        xyz_sparse, tri_diag = triangulate_tie_points(
+            centers, r_c2ws, ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj,
+            min_ray_angle_deg=args.surface_min_ray_angle_deg,
+            max_ray_gap_m=args.surface_max_ray_gap_m, max_points=args.surface_max_ties,
+        )
+        surface_diagnostics.update(tri_diag)
+        sparse_surface = build_sparse_height_grid(
+            xyz_sparse, resolution_m=args.surface_resolution_m,
+            support_radius_m=args.surface_support_radius_m,
+        )
+        if sparse_surface is not None:
+            # Stage 3: re-solve poses against sampled surface heights so BA and renderer share one geometry.
+            if args.geometry_backend != "colmap" and len(err1) > 0:
+                em_i, nm_i = _project_current_poses_enu(ba_tie_i, ba_tie_pi)
+                em_j, nm_j = _project_current_poses_enu(ba_tie_j, ba_tie_pj)
+                z_tie = np.clip(sample_surface_height(sparse_surface, 0.5 * (em_i + em_j), 0.5 * (nm_i + nm_j)), -15.0, 15.0)
+                if np.any(np.abs(z_tie) > 0.05):
+                    updated_s3 = False
+                    if ba_6dof_used:
+                        res_s3 = solve_6dof_bundle_adjustment(
+                            le, ln, alt, yaw, pitch, roll, ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj,
+                            near_turn, is_turnaround, deg, z_ground=z_tie,
+                            init_centers=centers, init_yaws_deg=yaws_opt, init_pitch_deg=pitch_opt, init_roll_deg=roll_opt,
+                            max_nfev=14, prune_outliers=False,
+                        )
+                        if np.isfinite(res_s3["err1"]).all() and float(np.median(res_s3["err1"])) <= float(np.median(err1)) * 1.05:
+                            centers, yaws_opt, pitch_opt, roll_opt = res_s3["centers"], res_s3["yaws_deg"], res_s3["pitch_deg"], res_s3["roll_deg"]
+                            r_c2ws = [build_r_c2w(yaws_opt[i], pitch_opt[i], roll_opt[i]) for i in range(n)]
+                            err1 = res_s3["err1"]
+                            updated_s3 = True
+                    else:
+                        opt_s3, err_s3 = solve_ba(ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj, opt3, z_ground=z_tie, max_nfev=18)
+                        if np.isfinite(err_s3).all() and float(np.median(err_s3)) <= float(np.median(err1)) * 1.05:
+                            opt3, err1 = opt_s3, err_s3
+                            global_scale, altitude_drift_frac, pitch_boresight_deg, roll_boresight_deg, centers, yaws_opt, pitch_opt, roll_opt, r_c2ws = _unpack_poses(opt3)
+                            updated_s3 = True
+                    if updated_s3:
+                        surface_coupled_ba = True
+                        xyz_sparse, tri_diag = triangulate_tie_points(
+                            centers, r_c2ws, ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj,
+                            min_ray_angle_deg=args.surface_min_ray_angle_deg,
+                            max_ray_gap_m=args.surface_max_ray_gap_m, max_points=args.surface_max_ties,
+                        )
+                        rebuilt_surface = build_sparse_height_grid(
+                            xyz_sparse, resolution_m=args.surface_resolution_m,
+                            support_radius_m=args.surface_support_radius_m,
+                        )
+                        if rebuilt_surface is not None:
+                            sparse_surface = rebuilt_surface
+                            surface_diagnostics.update(tri_diag)
+            surface_diagnostics.update({"status": "active", "observed_cells": sparse_surface["observed_cells"],
+                                        "supported_cells": sparse_surface["supported_cells"],
+                                        "surface_coupled_ba": surface_coupled_ba})
+            print(f"      Sparse 3D surface: {len(xyz_sparse)}/{surface_diagnostics['sampled_ties']} "
+                  f"triangulated ties, {sparse_surface['observed_cells']} observed cells, "
+                  f"surface_coupled_ba={surface_coupled_ba} ({time.time() - t_surface:.2f}s)", flush=True)
+        else:
+            surface_diagnostics["status"] = "flat_fallback_insufficient_3d_support"
+            print("      Sparse 3D surface: insufficient support; using flat fallback.", flush=True)
+    else:
+        surface_diagnostics["status"] = "flat_fallback_disabled_or_insufficient_ties"
+    timings["surface3d_s"] = round(time.time() - t_surface, 2)
+    if sparse_surface is not None:
+        z_supported = sparse_surface["height_m"][sparse_surface["support"]]
+        surface_diagnostics["height_min_m"] = round(float(np.min(z_supported)), 3) if len(z_supported) else None
+        surface_diagnostics["height_median_m"] = round(float(np.median(z_supported)), 3) if len(z_supported) else None
+        surface_diagnostics["height_max_m"] = round(float(np.max(z_supported)), 3) if len(z_supported) else None
+
+    def _sample_elev_rel(east_rel, north_rel):
+        if ext_dem is not None:
+            zr, _ = sample_dem_height(ext_dem, orig_e + east_rel, orig_n + north_rel, zero_base_m=ext_dem_base_m)
+            return zr
+        return sample_surface_height(sparse_surface, east_rel, north_rel)
+
+    # Evaluate withheld GCP checkpoints strictly after pose optimization (§4.8, §8.7)
+    if gcp_records:
+        file_to_idx = {r["FileName"]: idx_f for idx_f, r in enumerate(rows)}
+        pred_en_by_id: dict[str, tuple[float, float]] = {}
+        for gcp in gcp_records:
+            if not gcp.get("is_checkpoint"):
+                continue
+            fname = gcp.get("frame_name")
+            if fname and fname in file_to_idx and gcp.get("u") is not None and gcp.get("v") is not None:
+                fi_g = file_to_idx[fname]
+                kn_g = undistort_norm_np(np.array([[gcp["u"], gcp["v"]]], dtype=np.float64), cx, cy, fx, fy, bc)
+                ray_g = np.array([kn_g[0, 0], kn_g[0, 1], 1.0], dtype=np.float64) @ r_c2ws[fi_g].T
+                if abs(ray_g[2]) > 1e-6:
+                    t_g = -float(centers[fi_g, 2]) / float(ray_g[2])
+                    for _ in range(3):
+                        eg = float(centers[fi_g, 0]) + t_g * float(ray_g[0])
+                        ng = float(centers[fi_g, 1]) + t_g * float(ray_g[1])
+                        zg = float(np.asarray(_sample_elev_rel(eg, ng)).reshape(-1)[0])
+                        t_g = (zg - float(centers[fi_g, 2])) / float(ray_g[2])
+                    pred_en_by_id[gcp["id"]] = (
+                        orig_e + float(centers[fi_g, 0]) + t_g * float(ray_g[0]),
+                        orig_n + float(centers[fi_g, 1]) + t_g * float(ray_g[1]),
+                    )
+        gcp_info["evaluation"] = evaluate_checkpoints_rmse(gcp_records, pred_en_by_id, epsg)
+
+    gps_shift = np.hypot(centers[:, 0] - le, centers[:, 1] - ln)
+    # Capture row/frame diagnostics from the final poses used by rendering.
     tie_incidence = np.bincount(np.concatenate([ba_tie_i, ba_tie_j]), minlength=n) if len(ba_tie_i) else np.zeros(n, dtype=np.int64)
     report_frame_records = []
     for frame_idx, row in enumerate(rows):
@@ -1101,7 +1504,8 @@ def main() -> None:
             "optimized_northing_m": float(orig_n + centers[frame_idx, 1]),
             "optimized_altitude_m": float(centers[frame_idx, 2]),
             "yaw_deg": float(yaw[frame_idx]), "optimized_yaw_deg": float(yaws_opt[frame_idx]),
-            "pitch_deg": float(pitch[frame_idx]), "roll_deg": float(roll[frame_idx]),
+            "pitch_deg": float(pitch[frame_idx]), "optimized_pitch_deg": float(pitch_opt[frame_idx]),
+            "roll_deg": float(roll[frame_idx]), "optimized_roll_deg": float(roll_opt[frame_idx]),
             "gps_shift_m": float(gps_shift[frame_idx]),
             "keypoint_count": int(len(kps_px[frame_idx])) if kps_px[frame_idx] is not None else 0,
             "matched_pair_degree": int(deg[frame_idx]),
@@ -1124,45 +1528,14 @@ def main() -> None:
                 "residual_max_cm": round(float(np.max(pair_residual) * 100), 3) if len(pair_residual) else None,
             })
 
-    # Reuse accepted ties/solved poses; no extra image decoding or feature matching.
-    t_surface = time.time()
-    sparse_surface = None
-    surface_diagnostics = {"requested": args.surface_model, "candidate_ties": int(len(tie_i)),
-                           "sampled_ties": 0, "accepted_points": 0, "observed_cells": 0, "supported_cells": 0}
-    if args.surface_model == "sparse-3d" and len(tie_i) >= 20:
-        xyz_sparse, tri_diag = triangulate_tie_points(
-            centers, r_c2ws, tie_i, tie_j, tie_pi, tie_pj,
-            min_ray_angle_deg=args.surface_min_ray_angle_deg,
-            max_ray_gap_m=args.surface_max_ray_gap_m, max_points=args.surface_max_ties,
-        )
-        surface_diagnostics.update(tri_diag)
-        sparse_surface = build_sparse_height_grid(
-            xyz_sparse, resolution_m=args.surface_resolution_m,
-            support_radius_m=args.surface_support_radius_m,
-        )
-        if sparse_surface is not None:
-            surface_diagnostics.update({"status": "active", "observed_cells": sparse_surface["observed_cells"],
-                                        "supported_cells": sparse_surface["supported_cells"]})
-            print(f"      Sparse 3D surface: {len(xyz_sparse)}/{surface_diagnostics['sampled_ties']} "
-                  f"triangulated ties, {sparse_surface['observed_cells']} observed cells "
-                  f"({time.time() - t_surface:.2f}s; no additional image matching)", flush=True)
-        else:
-            surface_diagnostics["status"] = "flat_fallback_insufficient_3d_support"
-            print("      Sparse 3D surface: insufficient support; using flat fallback.", flush=True)
-    else:
-        surface_diagnostics["status"] = "flat_fallback_disabled_or_insufficient_ties"
-    timings["surface3d_s"] = round(time.time() - t_surface, 2)
-    if sparse_surface is not None:
-        z_supported = sparse_surface["height_m"][sparse_surface["support"]]
-        surface_diagnostics["height_min_m"] = round(float(np.min(z_supported)), 3) if len(z_supported) else None
-        surface_diagnostics["height_median_m"] = round(float(np.median(z_supported)), 3) if len(z_supported) else None
-        surface_diagnostics["height_max_m"] = round(float(np.max(z_supported)), 3) if len(z_supported) else None
     timings["bundle_adjust_s"] = round(time.time() - t4, 2)
     if len(err1) > 0:
         print(
             f"      Before: med={np.median(err0)*100:.2f} cm | After: med={np.median(err1)*100:.2f} cm, "
             f"p90={np.percentile(err1, 90)*100:.2f} cm, p99={np.percentile(err1, 99)*100:.2f} cm "
-            f"(scale={global_scale:.4f}, pruned={pruned_ties}, {timings['bundle_adjust_s']}s)",
+            f"(scale={global_scale:.4f}, alt_drift={altitude_drift_frac:+.4f}, "
+            f"boresight=p{pitch_boresight_deg:+.2f}°/r{roll_boresight_deg:+.2f}°, "
+            f"pruned={pruned_ties}, {timings['bundle_adjust_s']}s)",
             flush=True,
         )
 
@@ -1197,23 +1570,32 @@ def main() -> None:
                 flush=True,
             )
 
-    # 5. Lightweight dual render (NO telemetry-only render unless --debug-layers)
+    # 5. Lightweight dual render + v17.3 thermal-QC QA layers
     t5 = time.time()
-    print("[5/6] Rendering temperature map + display-only seam blend…", flush=True)
+    print("[5/6] Rendering temperature map + QA layers + display-only seam blend…", flush=True)
     gsd = float(args.gsd)
-    corners_norm = undistort_norm(
+    corners_norm = undistort_norm_np(
         np.array([[0, 0], [fw - 1, 0], [fw - 1, fh - 1], [0, fh - 1]], dtype=np.float64),
-        cx, cy, fx, k1,
+        cx, cy, fx, fy, bc,
     )
     has_straight = bool((~near_turn).any())
     render_indices = [i for i in range(n) if not (has_straight and near_turn[i])]
     skipped_turnarounds = n - len(render_indices)
     if skipped_turnarounds > 0:
         print(f"      Skipping {skipped_turnarounds} turnaround/transition frame(s) in render for clean borders.", flush=True)
+
     boxes = []
     for i in range(n):
         dirs = np.column_stack([corners_norm, np.ones(4)]) @ r_c2ws[i].T
-        t = intersect_rays_with_surface(centers[i], dirs, sparse_surface)
+        if ext_dem is not None:
+            dz_b = dirs[:, 2]
+            ok_b = np.abs(dz_b) > 1e-8
+            t = np.divide(-centers[i, 2], dz_b, out=np.zeros_like(dz_b), where=ok_b)
+            for _ in range(3):
+                zb = _sample_elev_rel(centers[i, 0] + t * dirs[:, 0], centers[i, 1] + t * dirs[:, 1])
+                t = np.divide(zb - centers[i, 2], dz_b, out=np.zeros_like(dz_b), where=ok_b)
+        else:
+            t = intersect_rays_with_surface(centers[i], dirs, sparse_surface)
         boxes.append(centers[i, :2] + dirs[:, :2] * t[:, None])
     min_e = min(boxes[i][:, 0].min() for i in render_indices)
     max_e = max(boxes[i][:, 0].max() for i in render_indices)
@@ -1222,66 +1604,246 @@ def main() -> None:
     W = int(math.ceil((max_e - min_e) / gsd))
     H_px = int(math.ceil((max_n - min_n) / gsd))
 
+    # Precompute solar positions & ENU panel normal for physics-based reflection scoring (§4.4)
+    panel_n_enu = panel_normal_enu(float(args.panel_tilt_deg), float(args.panel_azimuth_deg))
+    frame_sun_pos: list[tuple[float, float] | None] = [None] * n
+    sun_frames_ok = 0
+    if args.reflection_mode == "geometry":
+        for i in render_indices:
+            ct = str(rows[i].get("CaptureTime") or "").strip()
+            if len(ct) >= 19 and ct[4:5] == ":" and ct[7:8] == ":":
+                ct = ct[:4] + "-" + ct[5:7] + "-" + ct[8:10] + "T" + ct[11:]
+            sp_i = estimate_solar_position_meeus(rows[i]["GPSLatitude"], rows[i]["GPSLongitude"], ct) if ct else None
+            if sp_i is not None:
+                frame_sun_pos[i] = sp_i
+                sun_frames_ok += 1
+
+    emit_qa = bool(args.emit_qa_layers or args.debug_layers)
     meas = np.full((H_px, W), NODATA, dtype=np.float32)
     meas_corr = np.full((H_px, W), NODATA, dtype=np.float32) if args.correct_offsets else None
     src_idx = np.full((H_px, W), np.iinfo(np.uint32).max, dtype=np.uint32)
     best_cost = np.full((H_px, W), np.inf, dtype=np.float32)
-    cov = np.zeros((H_px, W), dtype=np.uint16) if args.debug_layers else None
+    best_tier = np.full((H_px, W), 9, dtype=np.uint8)  # 0=clean, 1=contaminated
+    cov = np.zeros((H_px, W), dtype=np.uint16) if emit_qa else None
+    qc_status = np.full((H_px, W), int(QcStatus.NO_DATA_OUTSIDE_AOI), dtype=np.uint8) if emit_qa else None
+    sel_reason = np.full((H_px, W), int(SelectionReason.NONE), dtype=np.uint8) if emit_qa else None
+    refl_prob_best = np.zeros((H_px, W), dtype=np.float32) if emit_qa else None
+    contam_mask = np.zeros((H_px, W), dtype=np.uint8) if emit_qa else None
+    had_refl_reject = np.zeros((H_px, W), dtype=bool) if emit_qa else None
+    valid_obs = np.zeros((H_px, W), dtype=np.uint16) if emit_qa else None
+    last_cam_e = np.full((H_px, W), np.nan, dtype=np.float32) if emit_qa else None
+    last_cam_n = np.full((H_px, W), np.nan, dtype=np.float32) if emit_qa else None
+    w_cnt = np.zeros((H_px, W), dtype=np.uint16) if emit_qa else None
+    w_mean = np.zeros((H_px, W), dtype=np.float32) if emit_qa else None
+    w_m2 = np.zeros((H_px, W), dtype=np.float32) if emit_qa else None
+    REFL_CLEAN_THRESH = 0.15
+    INDEP_BASELINE_M = 1.0
+    COS_GLARE_NEAR = math.cos(math.radians(21.6))
+    COS_PLATFORM_7 = math.cos(math.radians(7.0))
+    use_cupy_gpu = bool(compute_backend.cupy_available and compute_backend.active_device == "cuda")
 
+    # Precompute frame pixel bounds and reflection center summary once
+    frame_px_bounds: dict[int, tuple[int, int, int, int]] = {}
+    frame_center_refl_flagged = 0
     for i in render_indices:
-        r = rows[i]
-        raw = get_raw_frame(i)
         b = boxes[i]
-        x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
-        x1_ = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
-        y0_ = max(0, int(math.floor((max_n - b[:, 1].max()) / gsd)))
-        y1_ = min(H_px, int(math.ceil((max_n - b[:, 1].min()) / gsd)))
-        if x1_ <= x0_ or y1_ <= y0_:
-            continue
-        gx, gy = np.meshgrid(np.arange(x0_, x1_), np.arange(y0_, y1_))
-        we = min_e + (gx + 0.5) * gsd
-        wn = max_n - (gy + 0.5) * gsd
-        ci = centers[i]
-        rw2c = r_c2ws[i].T
-        surface_z = sample_surface_height(sparse_surface, we, wn)
-        de, dn, dz = we - float(ci[0]), wn - float(ci[1]), surface_z - float(ci[2])
-        pcx = rw2c[0, 0] * de + rw2c[0, 1] * dn + rw2c[0, 2] * dz
-        pcy = rw2c[1, 0] * de + rw2c[1, 1] * dn + rw2c[1, 2] * dz
-        pcz = rw2c[2, 0] * de + rw2c[2, 1] * dn + rw2c[2, 2] * dz
-        front = pcz > 1.0
-        inv_z = np.where(front, 1.0 / np.maximum(pcz, 1.0), 0.0)
-        xu, yu = pcx * inv_z, pcy * inv_z
-        f = 1.0 + k1 * (xu * xu + yu * yu)
-        u = cx + xu * f * fx
-        v = cy + yu * f * fx
-        inside = front & (u >= 0) & (v >= 0) & (u < fw) & (v < fh)
-        if not inside.any():
-            continue
-        iu = np.clip(np.floor(u), 0, fw - 1).astype(np.int32)
-        iv = np.clip(np.floor(v), 0, fh - 1).astype(np.int32)
-        vals = raw[iv, iu]
-        pv = inside & np.isfinite(vals)
-        if cov is not None:
-            sc = cov[y0_:y1_, x0_:x1_]
-            sc[pv] = np.minimum(65535, sc[pv].astype(np.int32) + 1).astype(np.uint16)
+        fx0 = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
+        fx1 = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
+        fy0 = max(0, int(math.floor((max_n - b[:, 1].max()) / gsd)))
+        fy1 = min(H_px, int(math.ceil((max_n - b[:, 1].min()) / gsd)))
+        if fx1 > fx0 and fy1 > fy0:
+            frame_px_bounds[i] = (fx0, fy0, fx1, fy1)
+        if args.reflection_mode == "geometry":
+            sp_i = frame_sun_pos[i]
+            gc_e, gc_n = float(b[:, 0].mean()), float(b[:, 1].mean())
+            gc_z = float(np.asarray(_sample_elev_rel(gc_e, gc_n)).reshape(-1)[0])
+            fc_p, _ = score_view_reflection(
+                (float(centers[i, 0]), float(centers[i, 1]), float(centers[i, 2])), (gc_e, gc_n, gc_z),
+                sun_elev_deg=(sp_i[0] if sp_i else None), sun_azim_deg=(sp_i[1] if sp_i else None),
+                panel_tilt_deg=float(args.panel_tilt_deg), panel_azimuth_deg=float(args.panel_azimuth_deg),
+            )
+            if fc_p >= REFL_CLEAN_THRESH:
+                frame_center_refl_flagged += 1
 
-        # Pure geometry-only nadir selection with aisle-aware edge-avoidance weighting:
-        # nudges the strip seam smoothly into low-gradient ground aisles (never depends on
-        # whether pixel temperature is hot or cold -> zero hotspot-suppression bias!)
-        gx_e = cv2.Sobel(raw, cv2.CV_32F, 1, 0, ksize=3)
-        gy_e = cv2.Sobel(raw, cv2.CV_32F, 0, 1, ksize=3)
+    # Bounded LRU cache for per-frame Sobel edge map (avoids redundant Sobel across adjacent tiles)
+    _edge_lock = threading.Lock()
+    @lru_cache(maxsize=256)
+    def _frame_edge_map(fi: int):
+        raw_f = get_raw_frame(fi)
+        finite_raw = np.isfinite(raw_f)
+        if finite_raw.all():
+            raw_proxy = raw_f
+        elif finite_raw.any():
+            fill_v = float(np.mean(raw_f[::4, ::4][finite_raw[::4, ::4]])) if finite_raw[::4, ::4].any() else float(np.mean(raw_f[finite_raw]))
+            raw_proxy = np.where(finite_raw, raw_f, fill_v)
+        else:
+            return np.zeros_like(raw_f, dtype=np.float32), 1.0
+        gx_e = cv2.Sobel(raw_proxy, cv2.CV_32F, 1, 0, ksize=3)
+        gy_e = cv2.Sobel(raw_proxy, cv2.CV_32F, 0, 1, ksize=3)
         edge_mag = np.hypot(gx_e, gy_e)
-        e_norm = edge_mag[iv, iu] / max(float(np.percentile(edge_mag, 90)), 1.0)
-        geom_d2 = (u - cx) ** 2 + (v - cy) ** 2
-        cost = (geom_d2 * (1.0 + 0.18 * np.clip(e_norm, 0.0, 2.0))).astype(np.float32)
-        sb = best_cost[y0_:y1_, x0_:x1_]
-        take = pv & (cost < sb)
-        if take.any():
-            meas[y0_:y1_, x0_:x1_][take] = vals[take]
-            if meas_corr is not None:
-                meas_corr[y0_:y1_, x0_:x1_][take] = vals[take] + frame_offsets[i]
-            src_idx[y0_:y1_, x0_:x1_][take] = i
-            sb[take] = cost[take]
+        sub_mask = finite_raw[::2, ::2]
+        edge_sub = edge_mag[::2, ::2][sub_mask]
+        if edge_sub.size == 0 and finite_raw.any():
+            edge_sub = edge_mag[finite_raw]
+        edge_scale = max(float(np.percentile(edge_sub, 90)), 1.0) if edge_sub.size > 0 else 1.0
+        return edge_mag, edge_scale
+
+    def _get_edge_map(fi: int):
+        with _edge_lock:
+            return _frame_edge_map(fi)
+
+    # Deterministic spatial tile partition (matches `ortho_core::tiler`)
+    render_tiles = build_tile_grid(W, H_px, tile_size=int(args.tile_size))
+    tile_frames: list[list[int]] = [[] for _ in render_tiles]
+    t_sz = int(args.tile_size)
+    tiles_x = (W + t_sz - 1) // t_sz
+    tiles_y = (H_px + t_sz - 1) // t_sz
+    for i in render_indices:
+        fb = frame_px_bounds.get(i)
+        if fb is None:
+            continue
+        fx0, fy0, fx1, fy1 = fb
+        tx0, tx1 = max(0, fx0 // t_sz), min(tiles_x - 1, (fx1 - 1) // t_sz)
+        ty0, ty1 = max(0, fy0 // t_sz), min(tiles_y - 1, (fy1 - 1) // t_sz)
+        for ty in range(ty0, ty1 + 1):
+            row_base = ty * tiles_x
+            for tx in range(tx0, tx1 + 1):
+                tile_frames[row_base + tx].append(i)
+
+    def _render_tile(tile_idx: int) -> None:
+        f_list = tile_frames[tile_idx]
+        if not f_list:
+            return
+        tr = render_tiles[tile_idx]
+        tx0, ty0, tx1, ty1 = tr.x0, tr.y0, tr.x1, tr.y1
+        # Disjoint tile views — zero race conditions across worker threads!
+        t_meas = meas[ty0:ty1, tx0:tx1]
+        t_corr = meas_corr[ty0:ty1, tx0:tx1] if meas_corr is not None else None
+        t_src = src_idx[ty0:ty1, tx0:tx1]
+        t_cost = best_cost[ty0:ty1, tx0:tx1]
+        t_tier = best_tier[ty0:ty1, tx0:tx1]
+        t_cov = cov[ty0:ty1, tx0:tx1] if emit_qa else None
+        t_vo = valid_obs[ty0:ty1, tx0:tx1] if emit_qa else None
+        t_le = last_cam_e[ty0:ty1, tx0:tx1] if emit_qa else None
+        t_ln = last_cam_n[ty0:ty1, tx0:tx1] if emit_qa else None
+        t_wc = w_cnt[ty0:ty1, tx0:tx1] if emit_qa else None
+        t_wm = w_mean[ty0:ty1, tx0:tx1] if emit_qa else None
+        t_ws = w_m2[ty0:ty1, tx0:tx1] if emit_qa else None
+        t_hrr = had_refl_reject[ty0:ty1, tx0:tx1] if emit_qa else None
+        t_rp = refl_prob_best[ty0:ty1, tx0:tx1] if emit_qa else None
+        t_cm = contam_mask[ty0:ty1, tx0:tx1] if emit_qa else None
+
+        for i in f_list:
+            fx0, fy0, fx1, fy1 = frame_px_bounds[i]
+            x0_, y0_ = max(tx0, fx0), max(ty0, fy0)
+            x1_, y1_ = min(tx1, fx1), min(ty1, fy1)
+            if x1_ <= x0_ or y1_ <= y0_:
+                continue
+            lx0, ly0, lx1, ly1 = x0_ - tx0, y0_ - ty0, x1_ - tx0, y1_ - ty0
+            gx, gy = np.meshgrid(np.arange(x0_, x1_), np.arange(y0_, y1_))
+            we = min_e + (gx + 0.5) * gsd
+            wn = max_n - (gy + 0.5) * gsd
+            ci = centers[i]
+            rw2c = r_c2ws[i].T
+            surface_z = _sample_elev_rel(we, wn)
+            u, v, proj_ok = project_and_distort_gpu_optional(
+                we, wn, surface_z, ci, rw2c, cx, cy, fx, fy,
+                bc.k1, bc.k2, bc.p1, bc.p2, bc.k3, use_gpu=use_cupy_gpu,
+            )
+            inside = proj_ok & (u >= 0) & (v >= 0) & (u < fw) & (v < fh)
+            if not inside.any():
+                continue
+            raw = get_raw_frame(i)
+            iu = np.clip(np.floor(u), 0, fw - 1).astype(np.int32)
+            iv = np.clip(np.floor(v), 0, fh - 1).astype(np.int32)
+            vals = raw[iv, iu]
+            pv = inside & np.isfinite(vals) & (vals > NODATA + 1.0)
+            if not pv.any():
+                continue
+
+            # Cosine-gated ENU reflection/glare risk (skips arccos on 95-99% of pixels!)
+            if args.reflection_mode == "geometry":
+                de, dn, dz = we - float(ci[0]), wn - float(ci[1]), surface_z - float(ci[2])
+                inv_vlen = 1.0 / np.maximum(np.sqrt(de * de + dn * dn + dz * dz), 1e-6)
+                ve, vn, vu = -de * inv_vlen, -dn * inv_vlen, -dz * inv_vlen
+                rp = np.zeros(we.shape, dtype=np.float32)
+                cf_px = np.zeros(we.shape, dtype=np.uint8)
+                sp_i = frame_sun_pos[i]
+                if sp_i is not None and sp_i[0] > 2.0:
+                    s_enu = sun_vector_enu(sp_i[0], sp_i[1])
+                    if s_enu[0] * panel_n_enu[0] + s_enu[1] * panel_n_enu[1] + s_enu[2] * panel_n_enu[2] > 0.0:
+                        r_sun = specular_reflection_enu(s_enu, panel_n_enu)
+                        dot_rv = r_sun[0] * ve + r_sun[1] * vn + r_sun[2] * vu
+                        g_near = dot_rv >= COS_GLARE_NEAR
+                        if g_near.any():
+                            ang_sub = np.degrees(np.arccos(np.clip(dot_rv[g_near], -1.0, 1.0)))
+                            g_hit_sub = ang_sub <= 12.0
+                            rp_sub = np.where(g_hit_sub, 1.0 - ang_sub / 12.0, 0.25 * (1.0 - (ang_sub - 12.0) / 9.6)).astype(np.float32)
+                            rp[g_near] = np.maximum(rp[g_near], rp_sub)
+                            cf_sub = cf_px[g_near]
+                            cf_px[g_near] = np.where(g_hit_sub, cf_sub | int(ContaminationFlag.SOLAR_SPECULAR_GLARE), cf_sub)
+                vn_cos = ve * panel_n_enu[0] + vn * panel_n_enu[1] + vu * panel_n_enu[2]
+                p_hit = vn_cos >= COS_PLATFORM_7
+                if p_hit.any():
+                    p_ang = np.degrees(np.arccos(np.clip(vn_cos[p_hit], -1.0, 1.0)))
+                    rp[p_hit] = np.maximum(rp[p_hit], (0.45 * (1.0 - p_ang / 7.0)).astype(np.float32))
+                    cf_px[p_hit] |= int(ContaminationFlag.DRONE_PLATFORM_REFLECTION)
+            else:
+                rp = np.zeros(we.shape, dtype=np.float32)
+                cf_px = np.zeros(we.shape, dtype=np.uint8)
+
+            tier = (rp >= REFL_CLEAN_THRESH).astype(np.uint8)
+
+            if emit_qa:
+                sc = t_cov[ly0:ly1, lx0:lx1]
+                sc[pv] = np.minimum(65535, sc[pv].astype(np.int32) + 1).astype(np.uint16)
+                sl_e = t_le[ly0:ly1, lx0:lx1]
+                sl_n = t_ln[ly0:ly1, lx0:lx1]
+                ci_e, ci_n = np.float32(ci[0]), np.float32(ci[1])
+                first_or_far = pv & ((~np.isfinite(sl_e)) | (np.hypot(ci_e - sl_e, ci_n - sl_n) >= INDEP_BASELINE_M))
+                if first_or_far.any():
+                    svo = t_vo[ly0:ly1, lx0:lx1]
+                    svo[first_or_far] = np.minimum(65535, svo[first_or_far].astype(np.int32) + 1).astype(np.uint16)
+                    sl_e[first_or_far] = ci_e
+                    sl_n[first_or_far] = ci_n
+                sw_c = t_wc[ly0:ly1, lx0:lx1]
+                sw_m = t_wm[ly0:ly1, lx0:lx1]
+                sw_s = t_ws[ly0:ly1, lx0:lx1]
+                new_c = sw_c[pv].astype(np.int32) + 1
+                v_pv = vals[pv]
+                delta = v_pv - sw_m[pv]
+                new_m = sw_m[pv] + delta / np.maximum(new_c, 1).astype(np.float32)
+                sw_s[pv] = sw_s[pv] + delta * (v_pv - new_m)
+                sw_m[pv] = new_m
+                sw_c[pv] = np.minimum(65535, new_c).astype(np.uint16)
+                t_hrr[ly0:ly1, lx0:lx1] |= pv & (tier == 1)
+
+            edge_mag, edge_scale = _get_edge_map(i)
+            e_norm = edge_mag[iv, iu] / edge_scale
+            geom_d2 = (u - cx) ** 2 + (v - cy) ** 2
+            cost = (geom_d2 * (1.0 + 0.18 * np.clip(e_norm, 0.0, 2.0)) * (1.0 + 1.5 * rp)).astype(np.float32)
+
+            sb = t_cost[ly0:ly1, lx0:lx1]
+            st = t_tier[ly0:ly1, lx0:lx1]
+            take = pv & ((tier < st) | ((tier == st) & (cost < sb)))
+            if take.any():
+                t_meas[ly0:ly1, lx0:lx1][take] = vals[take]
+                if t_corr is not None:
+                    t_corr[ly0:ly1, lx0:lx1][take] = vals[take] + frame_offsets[i]
+                t_src[ly0:ly1, lx0:lx1][take] = i
+                sb[take] = cost[take]
+                st[take] = tier[take]
+                if emit_qa:
+                    t_rp[ly0:ly1, lx0:lx1][take] = rp[take]
+                    t_cm[ly0:ly1, lx0:lx1][take] = cf_px[take]
+
+    non_empty_tiles = [idx_t for idx_t, fl in enumerate(tile_frames) if fl]
+    if len(non_empty_tiles) > 1 and args.workers > 1:
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            list(pool.map(_render_tile, non_empty_tiles))
+    else:
+        for idx_t in non_empty_tiles:
+            _render_tile(idx_t)
 
     # Independent reprojection sample-transfer check (does NOT reuse saved iu/iv!)
     valid_mask = meas != NODATA
@@ -1302,23 +1864,21 @@ def main() -> None:
             wn = max_n - (yk + 0.5) * gsd
             ci = centers[fi_int]
             rw2c = r_c2ws[fi_int].T
-            surface_z = sample_surface_height(sparse_surface, we, wn)
-            de, dn, dz = we - ci[0], wn - ci[1], surface_z - ci[2]
-            pcx = rw2c[0, 0] * de + rw2c[0, 1] * dn + rw2c[0, 2] * dz
-            pcy = rw2c[1, 0] * de + rw2c[1, 1] * dn + rw2c[1, 2] * dz
-            pcz = rw2c[2, 0] * de + rw2c[2, 1] * dn + rw2c[2, 2] * dz
-            xu, yu = pcx / pcz, pcy / pcz
-            f = 1.0 + k1 * (xu * xu + yu * yu)
-            iu = np.floor(cx + xu * f * fx).astype(np.int32)
-            iv = np.floor(cy + yu * f * fx).astype(np.int32)
-            ok_b = (iu >= 0) & (iv >= 0) & (iu < fw) & (iv < fh)
+            surface_z = _sample_elev_rel(we, wn)
+            u_c, v_c, ok_c = project_and_distort_gpu_optional(
+                we, wn, surface_z, ci, rw2c, cx, cy, fx, fy,
+                bc.k1, bc.k2, bc.p1, bc.p2, bc.k3, use_gpu=False,
+            )
+            iu = np.floor(u_c).astype(np.int32)
+            iv = np.floor(v_c).astype(np.int32)
+            ok_b = ok_c & (iu >= 0) & (iv >= 0) & (iu < fw) & (iv < fh)
             if ok_b.any():
                 raw = get_raw_frame(fi_int)
                 errs = np.abs(meas[yk[ok_b], xk[ok_b]] - raw[iv[ok_b], iu[ok_b]])
                 indep_max_err = max(indep_max_err, float(errs.max()))
                 indep_checked += int(ok_b.sum())
 
-    # Narrow seam-collar display-only blend
+    # Narrow seam-collar display-only blend (fast OpenCV L2 DT + lock-free parallel tiles)
     collar_px = max(2, int(args.seam_blend_px))
     seam = np.zeros((H_px, W), dtype=bool)
     sh = (src_idx[:, 1:] != src_idx[:, :-1]) & valid_mask[:, 1:] & valid_mask[:, :-1]
@@ -1327,51 +1887,71 @@ def main() -> None:
     seam[:, :-1] |= sh
     seam[1:, :] |= sv
     seam[:-1, :] |= sv
-    dist_seam = distance_transform_edt(~seam).astype(np.float32) if seam.any() else np.full((H_px, W), 999.0, np.float32)
+    if seam.any():
+        dist_seam = cv2.distanceTransform((~seam).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+    else:
+        dist_seam = np.full((H_px, W), 999.0, np.float32)
     in_collar = valid_mask & (dist_seam < collar_px)
     blend = meas.copy()
     if in_collar.any():
-        b_num = np.zeros((H_px, W), dtype=np.float64)
-        b_den = np.zeros((H_px, W), dtype=np.float64)
-        for i in render_indices:  # same frames as render
-            r = rows[i]
-            b = boxes[i]
-            x0_ = max(0, int(math.floor((b[:, 0].min() - min_e) / gsd)))
-            x1_ = min(W, int(math.ceil((b[:, 0].max() - min_e) / gsd)))
-            y0_ = max(0, int(math.floor((max_n - b[:, 1].max()) / gsd)))
-            y1_ = min(H_px, int(math.ceil((max_n - b[:, 1].min()) / gsd)))
-            if x1_ <= x0_ or y1_ <= y0_ or not in_collar[y0_:y1_, x0_:x1_].any():
-                continue
-            raw = raw_cache_mem[i] if raw_cache_mem else np.fromfile(decoded_frame_path(r, raw_paths), dtype=np.float32).reshape((fh, fw))
-            gx, gy = np.meshgrid(np.arange(x0_, x1_), np.arange(y0_, y1_))
-            we = (min_e + (gx + 0.5) * gsd).astype(np.float32)
-            wn = (max_n - (gy + 0.5) * gsd).astype(np.float32)
-            ci = centers[i]
-            rw2c = r_c2ws[i].T
-            surface_z = sample_surface_height(sparse_surface, we, wn)
-            de, dn, dz = we - float(ci[0]), wn - float(ci[1]), surface_z - float(ci[2])
-            pcx = rw2c[0, 0] * de + rw2c[0, 1] * dn + rw2c[0, 2] * dz
-            pcy = rw2c[1, 0] * de + rw2c[1, 1] * dn + rw2c[1, 2] * dz
-            pcz = rw2c[2, 0] * de + rw2c[2, 1] * dn + rw2c[2, 2] * dz
-            front = pcz > 1.0
-            inv_z = np.where(front, 1.0 / np.maximum(pcz, 1.0), 0.0)
-            xu, yu = pcx * inv_z, pcy * inv_z
-            f = 1.0 + k1 * (xu * xu + yu * yu)
-            u = cx + xu * f * fx
-            v = cy + yu * f * fx
-            inside = in_collar[y0_:y1_, x0_:x1_] & front & (u >= 0) & (v >= 0) & (u < fw) & (v < fh)
-            if not inside.any():
-                continue
-            p_lin = cv2.remap(raw, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR, borderValue=0.0)
-            taper = np.clip(dist_seam[y0_:y1_, x0_:x1_] / collar_px, 0.0, 1.0)
-            w_cos = 0.5 + 0.5 * np.cos(np.pi * (1.0 - taper))
-            wt_win = np.where(src_idx[y0_:y1_, x0_:x1_] == i, 0.5 + 0.5 * w_cos, 0.5 * (1.0 - w_cos))
-            agree = np.abs(p_lin - meas[y0_:y1_, x0_:x1_]) <= 8.0
-            wt = np.where(inside & agree, wt_win, 0.0).astype(np.float64)
-            b_num[y0_:y1_, x0_:x1_] += np.where(wt > 0, p_lin * wt, 0.0)
-            b_den[y0_:y1_, x0_:x1_] += wt
-        upd = in_collar & (b_den > 1e-6)
-        blend[upd] = (b_num[upd] / b_den[upd]).astype(np.float32)
+        def _blend_tile(tile_idx: int) -> None:
+            f_list = tile_frames[tile_idx]
+            if not f_list:
+                return
+            tr = render_tiles[tile_idx]
+            tx0, ty0, tx1, ty1 = tr.x0, tr.y0, tr.x1, tr.y1
+            t_in = in_collar[ty0:ty1, tx0:tx1]
+            if not t_in.any():
+                return
+            t_dist = dist_seam[ty0:ty1, tx0:tx1]
+            t_src = src_idx[ty0:ty1, tx0:tx1]
+            t_meas = meas[ty0:ty1, tx0:tx1]
+            b_num = np.zeros((ty1 - ty0, tx1 - tx0), dtype=np.float64)
+            b_den = np.zeros((ty1 - ty0, tx1 - tx0), dtype=np.float64)
+            for i in f_list:
+                fx0, fy0, fx1, fy1 = frame_px_bounds[i]
+                x0_, y0_ = max(tx0, fx0), max(ty0, fy0)
+                x1_, y1_ = min(tx1, fx1), min(ty1, fy1)
+                if x1_ <= x0_ or y1_ <= y0_:
+                    continue
+                lx0, ly0, lx1, ly1 = x0_ - tx0, y0_ - ty0, x1_ - tx0, y1_ - ty0
+                sub_in = t_in[ly0:ly1, lx0:lx1]
+                if not sub_in.any():
+                    continue
+                gx, gy = np.meshgrid(np.arange(x0_, x1_), np.arange(y0_, y1_))
+                we = min_e + (gx + 0.5) * gsd
+                wn = max_n - (gy + 0.5) * gsd
+                ci = centers[i]
+                rw2c = r_c2ws[i].T
+                surface_z = _sample_elev_rel(we, wn)
+                u, v, proj_ok = project_and_distort_gpu_optional(
+                    we, wn, surface_z, ci, rw2c, cx, cy, fx, fy,
+                    bc.k1, bc.k2, bc.p1, bc.p2, bc.k3, use_gpu=use_cupy_gpu,
+                )
+                inside = sub_in & proj_ok & (u >= 0.0) & (v >= 0.0) & (u <= fw - 1.0) & (v <= fh - 1.0)
+                if not inside.any():
+                    continue
+                raw = get_raw_frame(i)
+                p_lin = cv2.remap(raw, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR,
+                                  borderMode=cv2.BORDER_CONSTANT, borderValue=NODATA)
+                p_valid = np.isfinite(p_lin) & (p_lin > NODATA + 1.0)
+                taper = np.clip(t_dist[ly0:ly1, lx0:lx1] / collar_px, 0.0, 1.0)
+                w_cos = 0.5 + 0.5 * np.cos(np.pi * (1.0 - taper))
+                wt_win = np.where(t_src[ly0:ly1, lx0:lx1] == i, 0.5 + 0.5 * w_cos, 0.5 * (1.0 - w_cos))
+                agree = p_valid & (np.abs(p_lin - t_meas[ly0:ly1, lx0:lx1]) <= 8.0)
+                wt = np.where(inside & agree, wt_win, 0.0).astype(np.float64)
+                b_num[ly0:ly1, lx0:lx1] += np.where(wt > 0, p_lin * wt, 0.0)
+                b_den[ly0:ly1, lx0:lx1] += wt
+            upd = t_in & (b_den > 1e-6)
+            if upd.any():
+                blend[ty0:ty1, tx0:tx1][upd] = (b_num[upd] / b_den[upd]).astype(np.float32)
+
+        if len(non_empty_tiles) > 1 and args.workers > 1:
+            with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+                list(pool.map(_blend_tile, non_empty_tiles))
+        else:
+            for idx_t in non_empty_tiles:
+                _blend_tile(idx_t)
 
     tf_out = from_origin(orig_e + min_e, orig_n + max_n, gsd, gsd)
 
@@ -1393,13 +1973,57 @@ def main() -> None:
         write_tif(tmp_corr.name, meas_corr, "float32", NODATA)
 
     filled_px = 0
-    if args.debug_layers:
-        c_cont, fill_mask = fill_continuous_narrow(meas, max_dist_px=6)
+    qa_layers_written: list[str] = []
+    tmp_cont = None
+    if emit_qa:
+        clean_ok = valid_mask & (best_tier == 0)
+        replaced_clean = clean_ok & had_refl_reject
+        provisional = valid_mask & (best_tier == 1)
+        qc_status[clean_ok & (valid_obs >= 2)] = int(QcStatus.ACCEPTED_MULTI_VIEW)
+        qc_status[clean_ok & (valid_obs < 2)] = int(QcStatus.ACCEPTED_SINGLE_VIEW)
+        qc_status[replaced_clean] = int(QcStatus.REPLACED_FROM_CLEAN_VIEW)
+        qc_status[provisional] = int(QcStatus.PROVISIONAL_LEAST_AFFECTED)
+        sel_reason[clean_ok] = int(SelectionReason.BEST_GEOMETRY_NADIR)
+        sel_reason[replaced_clean] = int(SelectionReason.CLEAN_ALTERNATE_REPLACEMENT)
+        sel_reason[provisional] = int(SelectionReason.LOWEST_REFLECTION_SCORE)
+
+        c_cont, fill_mask = build_continuous_aoi_mosaic(meas, nodata=NODATA, max_fill_px=24)
         filled_px = int((fill_mask == 1).sum())
+        if filled_px > 0:
+            qc_status[fill_mask == 1] = int(QcStatus.ESTIMATED_FILL)
+            sel_reason[fill_mask == 1] = int(SelectionReason.ESTIMATED_FILL_CONSTRAINED)
+
+        unc_std = np.full((H_px, W), NODATA, dtype=np.float32)
+        multi_w = w_cnt >= 2
+        if multi_w.any():
+            unc_std[multi_w] = np.sqrt(np.maximum(w_m2[multi_w], 0.0) / (w_cnt[multi_w].astype(np.float32) - 1.0))
+
+        tmp_cont = out_dir / "_tmp_continuous_f32.tif"
+        write_tif(tmp_cont.name, c_cont, "float32", NODATA)
         write_tif("orthomosaic_continuous_raw_f32.tif", c_cont, "float32", NODATA)
         write_tif("estimated_fill_mask_u8.tif", fill_mask, "uint8", None)
+        write_tif("qc_status_u8.tif", qc_status, "uint8", None)
+        write_tif("selection_reason_u8.tif", sel_reason, "uint8", None)
+        write_tif("valid_observation_count_u16.tif", valid_obs, "uint16", 0)
+        write_tif("uncertainty_std_f32.tif", unc_std, "float32", NODATA)
+        write_tif("reflection_probability_f32.tif", refl_prob_best, "float32", None)
+        write_tif("contamination_mask_u8.tif", contam_mask, "uint8", None)
         write_tif("coverage_u16.tif", cov, "uint16", 0)
         write_tif("source_index_u32.tif", src_idx, "uint32", np.iinfo(np.uint32).max)
+        qa_layers_written = [
+            "orthomosaic_continuous_raw_f32.tif", "estimated_fill_mask_u8.tif",
+            "qc_status_u8.tif", "selection_reason_u8.tif",
+            "valid_observation_count_u16.tif", "uncertainty_std_f32.tif",
+            "reflection_probability_f32.tif", "contamination_mask_u8.tif",
+            "coverage_u16.tif", "source_index_u32.tif",
+        ]
+
+    defects_count = 0
+    if args.export_defects:
+        defects_count = export_defects_geojson(
+            meas, qc_status, orig_e + min_e, orig_n + max_n, gsd, epsg, out_dir / "defects.geojson", nodata=NODATA,
+        )
+        print(f"      Exported {defects_count} candidate anomaly polygon(s) -> defects.geojson", flush=True)
 
     geo = {
         "epsg": epsg, "width": W, "height": H_px,
@@ -1423,7 +2047,7 @@ def main() -> None:
         "feature_enhancement": "Wallis filter (win=31, target_mean=127, target_std=50)",
         "matcher": args.matcher,
         "eloftr_fallback_pairs": eloftr_fallback_pairs,
-        "solver": "3-DOF per frame (e, n, yaw) + 1 shared global scale",
+        "solver": "3-DOF per frame (e, n, yaw) + global scale + linear altitude drift + shared pitch/roll boresight + surface-coupled refinement",
         "radiometry": {
             "emissivity": args.emissivity,
             "reflected_temp_c": args.reflected_temp,
@@ -1439,8 +2063,13 @@ def main() -> None:
             "tie_temp_diff_post_offset_p90_c": tie_temp_post_p90,
         },
         "epsg": epsg,
-        "vertical_datum": "RelativeAltitudeAGL with sparse reconstructed surface" if sparse_surface is not None else "RelativeAltitudeAGL (flat-plane fallback)",
+        "vertical_datum": (
+            f"ExternalDEM ({ext_dem['crs']}, relative to median {ext_dem_base_m:.2f} m)" if ext_dem is not None
+            else ("RelativeAltitudeAGL with sparse reconstructed surface" if sparse_surface is not None else "RelativeAltitudeAGL (flat-plane fallback)")
+        ),
         "surface_3d": surface_diagnostics,
+        "external_dem": ext_dem_info,
+        "gcp_checkpoints": gcp_info,
         "frames_ingested": n,
         "sensor_models": sorted({str(row.get("Model", "unknown")) for row in rows}),
         "camera_model_selected": camera_model,
@@ -1448,24 +2077,61 @@ def main() -> None:
         "camera_optics_source": fx_source,
         "learned_camera_profile": learned_profile,
         "image_width": int(fw), "image_height": int(fh),
-        "camera_intrinsics": {"fx_px": float(fx), "cx_px": float(cx), "cy_px": float(cy), "k1": float(k1)},
+        "camera_intrinsics": {
+            "fx_px": float(fx), "fy_px": float(fy), "cx_px": float(cx), "cy_px": float(cy),
+            "k1": float(bc.k1), "k2": float(bc.k2), "p1": float(bc.p1), "p2": float(bc.p2), "k3": float(bc.k3),
+            "calibration_date": cal_date,
+        },
         "source_code_sha256": {
             name: hashlib.sha256(path.read_bytes()).hexdigest()
             for name, path in {
                 "heliomap_pipeline.py": Path(__file__),
                 "geometry3d.py": Path(__file__).with_name("geometry3d.py"),
+                "camera_distortion.py": Path(__file__).with_name("camera_distortion.py"),
+                "thermal_qc.py": Path(__file__).with_name("thermal_qc.py"),
+                "geo_qa.py": Path(__file__).with_name("geo_qa.py"),
+                "compute_backend.py": Path(__file__).with_name("compute_backend.py"),
+                "ba_6dof.py": Path(__file__).with_name("ba_6dof.py"),
                 "diagnostics_report.py": Path(__file__).with_name("diagnostics_report.py"),
             }.items() if path.exists()
         },
+        "compute_backend": compute_backend.to_dict(),
+        "geometry_backend": args.geometry_backend,
+        "ba_mode_requested": args.ba_mode,
+        "ba_6dof_applied": bool(ba_6dof_used),
+        "colmap_poses_imported": int(colmap_poses_imported),
+        "render_tiles": {"tile_size_px": int(args.tile_size), "total_tiles": len(render_tiles), "non_empty_tiles": len(non_empty_tiles)},
         "run_input_context": {"input_dir": str(input_dir), "cache_dir": str(cache_dir),
                               "run_id_requested": args.run_id, "run_id_actual": safe_run_id},
         "processing_settings": {"workers": int(args.workers), "max_features": int(args.max_features),
                                 "ties_per_pair": int(args.ties_per_pair), "gps_gate_m": float(args.gps_gate_m),
                                 "matcher": args.matcher, "gsd_m": float(gsd),
+                                "ba_mode": args.ba_mode, "geometry_backend": args.geometry_backend,
+                                "device": args.device, "tile_size": int(args.tile_size),
                                 "surface_model": args.surface_model, "surface_max_ties": int(args.surface_max_ties),
                                 "surface_resolution_m": float(args.surface_resolution_m),
                                 "surface_support_radius_m": float(args.surface_support_radius_m),
+                                "reflection_mode": args.reflection_mode,
+                                "panel_tilt_deg": float(args.panel_tilt_deg),
+                                "panel_azimuth_deg": float(args.panel_azimuth_deg),
+                                "emit_qa_layers": bool(emit_qa),
+                                "export_defects": bool(args.export_defects),
                                 "debug_layers": bool(args.debug_layers)},
+        "reflection_qc": {
+            "mode": args.reflection_mode,
+            "frames_with_solar_ephemeris": sun_frames_ok,
+            "frames_with_center_risk_flagged": frame_center_refl_flagged,
+            "note": "Physics-based view geometry scoring only; unvalidated against labeled PV glare dataset; never alters source Float32 temperatures.",
+            "timestamp_caveat": "Naive EXIF timestamps are interpreted as UTC when no timezone offset is present.",
+        },
+        "uncertainty_layer_semantics": "Inter-image sample standard deviation (Welford online across >=2 views), NOT total measurement uncertainty.",
+        "qc_status_codes": {m.name: int(m.value) for m in QcStatus},
+        "selection_reason_codes": {m.name: int(m.value) for m in SelectionReason},
+        "contamination_flag_bits": {m.name: int(m.value) for m in ContaminationFlag},
+        "qa_layers": qa_layers_written,
+        "defects_count": int(defects_count),
+        "spatial_distribution_summary": spatial_distribution_summary,
+        "bridge_candidates": bridge_candidates,
         "frame_diagnostics_rows": len(report_frame_records),
         "tie_network_edges": len(report_tie_records),
         "frames_quarantined": len(quar_entries),
@@ -1473,6 +2139,10 @@ def main() -> None:
         "tie_observations": int(len(tie_i)),
         "pruned_outlier_ties": pruned_ties,
         "global_scale": round(global_scale, 5),
+        "altitude_drift_frac": round(altitude_drift_frac, 5),
+        "pitch_boresight_deg": round(pitch_boresight_deg, 4),
+        "roll_boresight_deg": round(roll_boresight_deg, 4),
+        "surface_coupled_ba": bool(surface_coupled_ba),
         "residual_before_median_cm": round(float(np.median(err0) * 100), 2) if len(err0) > 0 else None,
         "residual_after_median_cm": round(float(np.median(err1) * 100), 2) if len(err1) > 0 else None,
         "residual_after_p90_cm": round(float(np.percentile(err1, 90) * 100), 2) if len(err1) > 0 else None,
@@ -1496,13 +2166,17 @@ def main() -> None:
 
     ok_meas = run_cog_validation(tmp_meas, out_dir / "orthomosaic_measured_cog.tif", geo_path, "NEAREST", man_path)
     ok_blend = run_cog_validation(tmp_blend, out_dir / "orthomosaic_visual_blend_cog.tif", geo_path, "AVERAGE", None)
+    ok_cont = True
+    if tmp_cont is not None:
+        ok_cont = run_cog_validation(tmp_cont, out_dir / "orthomosaic_continuous_cog.tif", geo_path, "NEAREST", None)
+        tmp_cont.unlink(missing_ok=True)
     ok_corr = True
     if tmp_corr is not None:
         ok_corr = run_cog_validation(tmp_corr, out_dir / "orthomosaic_offset_corrected_cog.tif", geo_path, "NEAREST", None)
         tmp_corr.unlink(missing_ok=True)
     tmp_meas.unlink(missing_ok=True)
     tmp_blend.unlink(missing_ok=True)
-    if not (ok_meas and ok_blend and ok_corr):
+    if not (ok_meas and ok_blend and ok_cont and ok_corr):
         raise SystemExit(1)
 
     save_preview(meas, out_dir / "preview_measured.png", f"Helio Map v1.0 — {safe_run_id} (temperature, NEAREST, EPSG:{epsg})")

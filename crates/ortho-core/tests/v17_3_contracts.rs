@@ -212,6 +212,7 @@ fn brown_conrady_roundtrip_and_3d_triangulation() {
         k2: 0.04,
         p1: 0.001,
         p2: -0.001,
+        k3: 0.0,
     };
     let px = PixelCoord { u: 120.0, v: 410.0 };
     let norm = bc.pixel_to_norm(px, &intr);

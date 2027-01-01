@@ -74,6 +74,20 @@ DEFAULT_SETTINGS = {
     "debug_layers": False,
     "use_calibration_memory": True,
     "auto_tune_enabled": True,
+    "ba_mode": "3dof",
+    "colmap_dir": "",
+    "device": "auto",
+    "tile_size": 512,
+    "reflection_mode": "geometry",
+    "panel_tilt_deg": 20.0,
+    "panel_azimuth_deg": 180.0,
+    "emit_qa_layers": True,
+    "export_defects": True,
+    "dem_path": "",
+    "gcps_path": "",
+    "start_frame": 0,
+    "overwrite_run": False,
+    "custom_run_id": "",
 }
 
 API_CATALOG = [
@@ -93,9 +107,13 @@ API_CATALOG = [
     ("POST", "/api/v1/tools/parity", "Run DJI/FLIR sensor parity harness on files/parity_samples/"),
     ("POST", "/api/v1/tools/benchmark", "Run Rust 512x512 tiled renderer determinism & throughput bench"),
     ("POST", "/api/v1/tools/reflection", "Run geometry-only solar glare probability check"),
+    ("POST", "/api/v1/tools/models-verify", "Compute SHA-256 inventory of local ONNX models in files/models/"),
+    ("POST", "/api/v1/tools/smoke-test", "Run synthetic Wallis-SIFT, SO(3), and reflection smoke test"),
+    ("POST", "/api/v1/tools/check-targets", "Compare orthomosaic GeoTIFF against calibrated ground reference targets CSV"),
     ("POST", "/api/upload/start", "Create an isolated folder upload session"),
     ("POST", "/api/upload/file", "Stream one image file to disk while preserving its folder-relative path"),
     ("POST", "/api/upload/finish", "Finish an upload session and return file counts"),
+    ("DELETE", "/api/v1/datasets/<dataset_id>", "Delete an uploaded flight folder inside files/inputs/"),
     ("POST", "/api/cameras/detect", "Identify camera model, resolution and GPS/attitude metadata from uploaded XMP"),
 ]
 
@@ -160,6 +178,27 @@ def _save_settings(incoming: dict) -> dict:
     s["debug_layers"] = bool(s.get("debug_layers", False))
     s["use_calibration_memory"] = bool(s.get("use_calibration_memory", True))
     s["auto_tune_enabled"] = bool(s.get("auto_tune_enabled", True))
+    s["ba_mode"] = str(s.get("ba_mode", "3dof")).strip().lower()
+    if s["ba_mode"] not in ("3dof", "6dof"):
+        s["ba_mode"] = "3dof"
+    s["colmap_dir"] = str(s.get("colmap_dir", "")).strip()
+    s["device"] = str(s.get("device", "auto")).strip().lower()
+    if s["device"] not in ("auto", "cpu", "gpu", "cuda", "directml"):
+        s["device"] = "auto"
+    s["tile_size"] = max(128, min(2048, int(s.get("tile_size", 512))))
+    s["reflection_mode"] = str(s.get("reflection_mode", "geometry")).strip().lower()
+    if s["reflection_mode"] not in ("geometry", "off"):
+        s["reflection_mode"] = "geometry"
+    s["panel_tilt_deg"] = max(0.0, min(90.0, float(s.get("panel_tilt_deg", 20.0))))
+    s["panel_azimuth_deg"] = max(0.0, min(360.0, float(s.get("panel_azimuth_deg", 180.0))))
+    s["emit_qa_layers"] = bool(s.get("emit_qa_layers", True))
+    s["export_defects"] = bool(s.get("export_defects", True))
+    s["dem_path"] = str(s.get("dem_path", "")).strip()
+    s["gcps_path"] = str(s.get("gcps_path", "")).strip()
+    s["start_frame"] = max(0, int(s.get("start_frame", 0)))
+    s["overwrite_run"] = bool(s.get("overwrite_run", False))
+    raw_rid = str(s.get("custom_run_id", "")).strip()
+    s["custom_run_id"] = re.sub(r"[^A-Za-z0-9._-]", "_", raw_rid)[:80] if raw_rid else ""
     s["allowed_origins"] = str(s["allowed_origins"]).strip()
     s["webhook_url"] = str(s["webhook_url"]).strip()
     s["default_run_mode"] = str(s["default_run_mode"]).strip().lower()
@@ -499,12 +538,14 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
 
         s = _load_settings()
         lim_tag = f"{limit}" if limit > 0 else "all"
-        run_id = f"{ds['id']}_{lim_tag}_{int(round(gsd * 100)):02d}cm"
+        custom_rid = str(s.get("custom_run_id") or "").strip()
+        run_id = custom_rid if custom_rid else f"{ds['id']}_{lim_tag}_{int(round(gsd * 100)):02d}cm"
         cmd = [
             sys.executable, str(PIPELINE_PY),
             "--input-dir", ds["path"],
             "--run-id", run_id,
             "--gsd", str(gsd),
+            "--start", str(max(0, int(s.get("start_frame", 0)))),
             "--limit", str(max(0, limit)),
             "--fx", str(s["fx_nominal"]),
             f"--k1={s['k1']}",
@@ -526,10 +567,39 @@ def _run_job(kind: str, gsd: float, dataset_id: str, limit: int) -> None:
             "--surface-min-ray-angle-deg", str(s.get("surface_min_ray_angle_deg", 2.0)),
             "--surface-max-ray-gap-m", str(s.get("surface_max_ray_gap_m", 0.75)),
             "--surface-max-ties", str(s.get("surface_max_ties", 12000)),
+            "--ba-mode", str(s.get("ba_mode", "3dof")),
+            "--geometry-backend", str(s.get("geometry_backend", "internal")),
+            "--device", str(s.get("device", "auto")),
+            "--tile-size", str(max(128, int(s.get("tile_size", 512)))),
+            "--reflection-mode", str(s.get("reflection_mode", "geometry")),
+            "--panel-tilt-deg", str(s.get("panel_tilt_deg", 20.0)),
+            "--panel-azimuth-deg", str(s.get("panel_azimuth_deg", 180.0)),
             "--profiles-dir", str(ROOT / s["profiles_dir"]) if not Path(s["profiles_dir"]).is_absolute() else s["profiles_dir"],
         ]  # match pipeline CLI
+        if s.get("overwrite_run"):
+            cmd.append("--overwrite")
         if s.get("use_calibration_memory", True):
             cmd.append("--use-calibration-memory")
+        if s.get("emit_qa_layers", True):
+            cmd.append("--emit-qa-layers")
+        else:
+            cmd.append("--no-qa-layers")
+        if s.get("export_defects", True):
+            cmd.append("--export-defects")
+        else:
+            cmd.append("--no-defects")
+        colmap_dir = str(s.get("colmap_dir") or "").strip()
+        if colmap_dir:
+            resolved_colmap = str(ROOT / colmap_dir) if not Path(colmap_dir).is_absolute() else colmap_dir
+            cmd += ["--colmap-dir", resolved_colmap]
+        dem_path = str(s.get("dem_path") or "").strip()
+        if dem_path:
+            resolved_dem = str(ROOT / dem_path) if not Path(dem_path).is_absolute() else dem_path
+            cmd += ["--dem", resolved_dem]
+        gcps_path = str(s.get("gcps_path") or "").strip()
+        if gcps_path:
+            resolved_gcps = str(ROOT / gcps_path) if not Path(gcps_path).is_absolute() else gcps_path
+            cmd += ["--gcps", resolved_gcps]
         if s.get("cache_dir"):
             cmd += ["--cache-dir", str(ROOT / s["cache_dir"]) if not Path(s["cache_dir"]).is_absolute() else s["cache_dir"]]
         if s.get("correct_offsets"):
@@ -916,6 +986,45 @@ class Handler(BaseHTTPRequestHandler):
                 "--panel-azimuth-deg", str(float(body.get("panel_azimuth_deg", 180.0))),
             ]
             res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT))
+            try:
+                return self._send_json({"ok": res.returncode == 0, "report": json.loads(res.stdout)})
+            except Exception:
+                return self._send_json({"ok": False, "stdout": res.stdout, "stderr": res.stderr}, 500)
+
+        if parsed.path == "/api/v1/tools/models-verify":
+            script = ROOT / "scripts" / "download_models.py"
+            res = subprocess.run([sys.executable, str(script), "--verify"], capture_output=True, text=True, cwd=str(ROOT))
+            try:
+                return self._send_json({"ok": res.returncode == 0, "report": json.loads(res.stdout)})
+            except Exception:
+                return self._send_json({"ok": False, "stdout": res.stdout, "stderr": res.stderr}, 500)
+
+        if parsed.path == "/api/v1/tools/smoke-test":
+            script = ROOT / "scripts" / "smoke_test_pipeline.py"
+            res = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, cwd=str(ROOT))
+            try:
+                return self._send_json({"ok": res.returncode == 0, "report": json.loads(res.stdout)})
+            except Exception:
+                return self._send_json({"ok": res.returncode == 0, "stdout": res.stdout, "stderr": res.stderr}, 200 if res.returncode == 0 else 500)
+
+        if parsed.path == "/api/v1/tools/check-targets":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            cog_tif = str(body.get("cog_tif") or "").strip()
+            targets_csv = str(body.get("targets_csv") or "").strip()
+            if not cog_tif or not targets_csv:
+                return self._send_json({"ok": False, "error": "Provide both cog_tif and targets_csv paths."}, 400)
+            cog_p = (ROOT / cog_tif).resolve() if not Path(cog_tif).is_absolute() else Path(cog_tif).resolve()
+            csv_p = (ROOT / targets_csv).resolve() if not Path(targets_csv).is_absolute() else Path(targets_csv).resolve()
+            root_resolved = ROOT.resolve()
+            if root_resolved not in cog_p.parents or root_resolved not in csv_p.parents:
+                return self._send_json({"ok": False, "error": "Paths must remain inside the Helio Map workspace."}, 403)
+            if cog_p.suffix.lower() not in (".tif", ".tiff") or csv_p.suffix.lower() != ".csv":
+                return self._send_json({"ok": False, "error": "Expected a .tif/.tiff GeoTIFF and a .csv targets file."}, 400)
+            if not cog_p.is_file() or not csv_p.is_file():
+                return self._send_json({"ok": False, "error": "One or both input files do not exist."}, 404)
+            script = ROOT / "scripts" / "check_reference_targets.py"
+            res = subprocess.run([sys.executable, str(script), str(cog_p), str(csv_p)], capture_output=True, text=True, cwd=str(ROOT))
             try:
                 return self._send_json({"ok": res.returncode == 0, "report": json.loads(res.stdout)})
             except Exception:

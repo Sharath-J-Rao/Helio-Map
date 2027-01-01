@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
 use ortho_core::{
     auto_detect_utm_epsg, build_strip_edges, compute_footprint_bbox, connected_components,
-    wgs84_to_utm, EllipsoidalM, FlatPlane, FootprintBbox, FramePose, PinholeIntrinsics, QcStatus,
-    ResamplingPolicy, RuntimeMode, SelectionReason, VerticalDatum, Wgs84Coord,
+    rotate_enu_to_cam, wgs84_to_utm, EllipsoidalM, FlatPlane, FootprintBbox, FramePose,
+    PinholeIntrinsics, QcStatus, ResamplingPolicy, RuntimeMode, SelectionReason, VerticalDatum,
+    Wgs84Coord,
 };
 use sensor_io::{
     write_f32_tiff, write_u16_tiff, write_u32_tiff, write_u8_tiff, DualMosaicOutput,
@@ -364,12 +365,6 @@ fn warp_frame_nearest_nadir(
     out: &mut DualMosaicOutput,
     best_radial: &mut [f32],
 ) {
-    let yaw = pose.yaw_deg.to_radians();
-    let (cy, sy) = (yaw.cos(), yaw.sin());
-    let dp = (pose.pitch_deg + 90.0).to_radians();
-    let (cp, sp) = (dp.cos(), dp.sin());
-    let dr = pose.roll_deg.to_radians();
-    let (cr, sr) = (dr.cos(), dr.sin());
     let alt = pose.elevation_m.max(1.0);
 
     let x0 = ((bb.min_e - spec.origin_easting) / spec.gsd_m)
@@ -393,25 +388,16 @@ fn warp_frame_nearest_nadir(
             let e = spec.origin_easting + (gx as f64 + 0.5) * spec.gsd_m;
             let de = e - pose.easting;
             let du = -alt;
-            // Exact inverse of `rotate_cam_to_enu`: yaw -> pitch -> roll -> base nadir.
-            let e2 = de * cy - dn * sy;
-            let n2 = de * sy + dn * cy;
-            let u2 = du;
-            let n1 = n2 * cp + u2 * sp;
-            let u1 = -n2 * sp + u2 * cp;
-            let e1 = e2;
-            let e0 = e1 * cr - u1 * sr;
-            let u0 = e1 * sr + u1 * cr;
-            let n0 = n1;
-            let rx = e0;
-            let ry = -n0;
-            let rz = -u0;
+            let (rx, ry, rz) = rotate_enu_to_cam(de, dn, du, pose);
             if rz <= 1e-3 {
                 continue;
             }
             let xn = rx / rz;
             let yn = ry / rz;
             let r2 = xn * xn + yn * yn;
+            if k1 < 0.0 && (1.0 + 3.0 * k1 * r2) <= 0.0 {
+                continue;
+            }
             let dist_factor = 1.0 + k1 * r2;
             let u = intr.cx + xn * dist_factor * intr.fx;
             let v = intr.cy + yn * dist_factor * intr.fy;

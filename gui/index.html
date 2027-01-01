@@ -883,9 +883,23 @@
               <span class="meta-text mono">Node.js Runtime</span>
             </div>
             <p class="status-text" style="margin-top:0;">Native Rust, Python/OpenCV, GDAL, and DJI Thermal SDK binaries are only available on desktop builds. Determinism check runs in-process on a 512×512 Float32 buffer.</p>
-            <div class="tool-row" style="margin-block:0.75rem;">
+            <div class="tool-row" style="margin-block:0.75rem;flex-wrap:wrap;">
               <button type="button" id="tool-bench-btn" class="btn btn-ghost btn-small">Run Determinism Check</button>
               <button type="button" id="tool-parity-btn" class="btn btn-ghost btn-small">Check Sensor Parity</button>
+              <button type="button" id="tool-models-btn" class="btn btn-ghost btn-small">Verify ONNX Models (SHA-256)</button>
+              <button type="button" id="tool-smoke-btn" class="btn btn-ghost btn-small">Run Pipeline Smoke Test</button>
+            </div>
+            <div class="folder-list" style="margin-block:0.6rem;">
+              <label class="field-label">Ground Reference Target Check (COG GeoTIFF &amp; Targets CSV)</label>
+              <div class="token-row">
+                <input id="tool-targets-cog" class="input mono" type="text" placeholder="files/outputs/<run_id>/orthomosaic_measured_cog.tif">
+                <button type="button" class="btn btn-ghost btn-small" data-browse-target="tool-targets-cog" data-browse-mode="file">Browse…</button>
+              </div>
+              <div class="token-row">
+                <input id="tool-targets-csv" class="input mono" type="text" placeholder="files/reference_targets.csv (name,lat,lon,known_temp_c)">
+                <button type="button" class="btn btn-ghost btn-small" data-browse-target="tool-targets-csv" data-browse-mode="file">Browse…</button>
+                <button type="button" id="tool-targets-btn" class="btn btn-primary btn-small">Check Targets</button>
+              </div>
             </div>
             <pre id="tool-output" class="code-box compact-code">Click a diagnostic tool above to inspect live JSON output.</pre>
 
@@ -986,6 +1000,7 @@
 
     <div class="settings-tabs" role="tablist" aria-label="Settings sections">
       <button type="button" class="tab-btn active" data-stab="pipeline">Pipeline &amp; Radiometry</button>
+      <button type="button" class="tab-btn" data-stab="compute">Compute, 6-DOF &amp; QA</button>
       <button type="button" class="tab-btn" data-stab="folders">Folders</button>
       <button type="button" class="tab-btn" data-stab="integrations">Integrations &amp; CORS</button>
     </div>
@@ -1025,6 +1040,9 @@
           </label>
           <label>Surface Grid (m)<input id="set-surface-resolution" class="input mono" type="number" min="0.5" max="20" step="0.5"></label>
           <label>Surface Support Radius (m)<input id="set-surface-support" class="input mono" type="number" min="0.5" max="20" step="0.5"></label>
+          <label>Min Ray Angle (°)<input id="set-surface-min-angle" class="input mono" type="number" min="0.5" max="30" step="0.5"></label>
+          <label>Max Ray Gap (m)<input id="set-surface-max-gap" class="input mono" type="number" min="0.01" max="5" step="0.05"></label>
+          <label>Max Surface Ties<input id="set-surface-max-ties" class="input mono" type="number" min="100" max="50000" step="100"></label>
           <label>Camera Override
             <select id="set-camera-model" class="input">
               <option value="auto">Auto-detect from XMP</option>
@@ -1058,6 +1076,64 @@
         <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-dji-sdk" data-browse-mode="file">Browse…</button>
       </div>
       <label class="check-row"><input id="set-correct-offsets" type="checkbox"><span>Apply optional zero-mean per-frame thermal offset correction</span></label>
+    </div>
+
+    <div class="settings-pane" id="stab-compute" hidden>
+      <p class="dialog-note">Every pipeline CLI option is exposed here — no terminal flags required. CPU remains the primary baseline; GPU acceleration is opt-in and falls back automatically.</p>
+      <div class="settings-grid">
+        <label>Bundle Adjustment Mode
+          <select id="set-ba-mode" class="input">
+            <option value="3dof">3-DOF + shared boresight (fast default)</option>
+            <option value="6dof">Per-frame 6-DOF (e, n, z, yaw, pitch, roll)</option>
+          </select>
+        </label>
+        <label>Geometry Backend
+          <select id="set-geometry-backend" class="input">
+            <option value="internal">Internal BA solver</option>
+            <option value="colmap">COLMAP 6-DOF poses (cameras.txt / images.txt)</option>
+          </select>
+        </label>
+        <label>Compute Device (CPU-first)
+          <select id="set-device" class="input">
+            <option value="auto">Auto (CPU default, GPU only if available)</option>
+            <option value="cpu">CPU only</option>
+            <option value="gpu">GPU (auto CUDA / DirectML)</option>
+            <option value="cuda">NVIDIA CUDA</option>
+            <option value="directml">DirectML (Windows GPU)</option>
+          </select>
+        </label>
+        <label>Parallel Render Tile Size (px)<input id="set-tile-size" class="input mono" type="number" step="64" min="128" max="2048"></label>
+        <label>Reflection QC Mode
+          <select id="set-reflection-mode" class="input">
+            <option value="geometry">Physics glare &amp; drone-reflection scoring</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <label>PV Panel Tilt (°)<input id="set-panel-tilt" class="input mono" type="number" step="1" min="0" max="90"></label>
+        <label>PV Panel Azimuth CW from N (°)<input id="set-panel-azimuth" class="input mono" type="number" step="1" min="0" max="360"></label>
+        <label>Start Frame Offset<input id="set-start-frame" class="input mono" type="number" step="1" min="0"></label>
+        <label>Custom Run ID (blank = auto)<input id="set-custom-run-id" class="input mono" type="text" placeholder="Auto (dataset_limit_gsd)"></label>
+      </div>
+      <div class="folder-list" style="margin-block-start:0.65rem;">
+        <label class="field-label">COLMAP Pose Directory (optional, for <code>COLMAP 6-DOF</code>)</label>
+        <div class="token-row">
+          <input id="set-colmap-dir" class="input mono" type="text" placeholder="Directory containing cameras.txt and images.txt">
+          <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-colmap-dir" data-browse-mode="dir">Browse…</button>
+        </div>
+        <label class="field-label">External DEM / DSM GeoTIFF (optional)</label>
+        <div class="token-row">
+          <input id="set-dem-path" class="input mono" type="text" placeholder="Optional georeferenced GeoTIFF DEM/DSM">
+          <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-dem-path" data-browse-mode="file">Browse…</button>
+        </div>
+        <label class="field-label">Surveyed GCP / Checkpoint CSV (optional)</label>
+        <div class="token-row">
+          <input id="set-gcps-path" class="input mono" type="text" placeholder="Optional GCP/checkpoint CSV path">
+          <button type="button" class="btn btn-ghost btn-small" data-browse-target="set-gcps-path" data-browse-mode="file">Browse…</button>
+        </div>
+      </div>
+      <label class="check-row"><input id="set-emit-qa-layers" type="checkbox"><span>Emit v17.3 QA &amp; provenance layers (qc_status, selection_reason, uncertainty_std, reflection_prob, masks)</span></label>
+      <label class="check-row"><input id="set-export-defects" type="checkbox"><span>Export candidate anomaly polygons to <code>defects.geojson</code></span></label>
+      <label class="check-row"><input id="set-overwrite-run" type="checkbox"><span>Allow overwriting an existing run folder with the same Run ID</span></label>
     </div>
 
     <div class="settings-pane" id="stab-folders" hidden>

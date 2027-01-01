@@ -10,9 +10,9 @@ Target: Windows desktop pipeline; thermal JPEG/RGB source with DJI XMP and Therm
 2. Radiometric decode: use DJI Thermal SDK (DJI_IRP_EXE or dji_irp on PATH) to generate float32 temperature frames. Decoded cache key includes source-image content hash and radiometric settings (emissivity, reflected temperature, humidity and distance).
 3. Feature representation: compute a normalized/Wallis-enhanced image for feature matching only. Preserve decoded float32 raster values for measured output.
 4. Frame pairing: use telemetry/spatial neighbour gating to choose candidate overlapping image pairs; match descriptors and apply geometric/RANSAC gates; record accepted frame-pair edges and tie observations.
-5. Pose adjustment: the current primary solver is sparse 3-DOF per frame (easting, northing, yaw) plus one shared global scale. It uses robust least-squares with tie residuals, telemetry priors, yaw regularization and outlier pruning.
-6. Sparse 3D surface: the current experimental constructor triangulates a bounded deterministic subset of existing accepted ties using the already solved camera centers and rotations. It rejects weak parallax, behind-camera intersections and excessive closest-ray gap; valid points are median-binned into a coarse grid.
-7. Projection/render: frame footprints, measured raster reprojection, independent sample transfer and display seam blend must use the same surface model and same solved poses. Unsupported surface cells fall back to flat-ground height zero.
+5. Pose adjustment: sparse 3-DOF per frame (easting, northing, yaw) plus four bounded global terms: shared global altitude scale, linear barometric altitude drift across flight progress, and shared pitch/roll gimbal boresight biases. Stage 1 solves on flat `z = 0` and prunes outliers; Stage 2 refines inliers; Stage 3 re-solves poses against triangulated sparse 3D surface heights when active.
+6. Sparse 3D surface: triangulates a bounded deterministic subset of accepted inlier ties using the Stage-2 camera centers and rotations. Rejects weak parallax, behind-camera intersections, and excessive closest-ray gap; valid points are median-binned into a coarse grid with a smooth raised-cosine weight taper beyond `support_radius_m` (avoiding hard vertical cliffs to `z = 0`). After Stage-3 pose refinement, the surface is rebuilt from the final poses.
+7. Projection/render: frame footprints, measured raster reprojection, independent sample transfer and display seam blend must use the same surface model, the same solved poses, `float64` world coordinates, explicit `NoData` border sentinels, and radial distortion fold-back guards (`1 + 3*k1*r^2 > 0`).
 8. COG and previews: preserve measured temperature as the authoritative quantitative product. The seam blend is display-only. COG validation state must be recorded.
 9. Reports: create PDF/HTML quality reports and compact machine-readable diagnostics plus copy/paste LLM handoff text.
 
@@ -20,9 +20,9 @@ Target: Windows desktop pipeline; thermal JPEG/RGB source with DJI XMP and Therm
 
 - Source position: GPS latitude/longitude transformed to the run's automatically selected UTM EPSG. The reported EPSG must be recorded and checked against flight location.
 - The optimizer uses local, centered projected coordinates for numerical stability. The run manifest and frame CSV should state whether an easting/northing value is local-centered or absolute projected coordinates; do not mix the two silently.
-- Camera center uses the optimized horizontal position and relative altitude multiplied by the shared global scale in the current 3-DOF model.
-- Camera orientation is formed from telemetry yaw, pitch and roll through build_r_c2w. The function is also used by matching priors and renderer; maintain consistent direction conventions.
-- Feature coordinates are undistorted/normalized with the configured focal length and k1. Keep units explicit: pixel coordinates, normalized image coordinates, degrees, metres, and projected CRS coordinates are different quantities.
+- Camera center uses the optimized horizontal position and relative altitude multiplied by `global_scale + altitude_drift_frac * u_time`.
+- Camera orientation uses the single shared convention `Rz(yaw) @ diag(1, -1, -1) @ Ry(roll + roll_bias) @ Rx(pitch + pitch_bias + 90)` across Python (`build_r_c2w` and BA `project_enu`) and Rust (`ortho_core::rotate_cam_to_enu` / `rotate_enu_to_cam`). Maintain identical direction conventions and exact inverses everywhere.
+- Feature coordinates are undistorted/normalized with the configured focal length and `k1` (guarded against `|f| < 1e-4` in Python; optional Brown-Conrady `k1, k2, p1, p2` in Rust uses an analytic 2×2 Jacobian Newton solver with determinant guard). Keep units explicit: pixel coordinates, normalized image coordinates, degrees, metres, and projected CRS coordinates are different quantities.
 - The current main optimizer does not estimate a complete independent six-degree-of-freedom pose for every camera. Do not describe it as full 6-DOF bundle adjustment.
 
 ## 3. Sparse 3D surface construction
@@ -31,9 +31,9 @@ Target: Windows desktop pipeline; thermal JPEG/RGB source with DJI XMP and Therm
 - Each tie yields a ray from each camera center. Use closest-point triangulation between the two rays.
 - Reject ties with low intersection angle, intersections behind either camera, non-finite math, or ray-to-ray gap above the configured threshold.
 - Build a compact 2D height grid using robust median height per observed cell. Grid resolution and support radius are parameters and must be captured in the manifest.
-- A reconstructed height may be used only in an explicitly supported region near observed cells. Do not silently extrapolate a sparse surface across a long unsupported gap.
-- Use the same surface for footprint generation and every render path. A mismatch between measured and blended reprojection creates a new seam/parallax error even if one preview looks better.
-- Record candidate ties, sampled ties, accepted points, rejected-point reasons, ray-gap percentiles, observed/support grid cells, height range, surface stage time and fallback status.
+- Beyond `support_radius_m` (and past the outer grid boundary), fade heights smoothly to `z = 0` via a raised-cosine taper over `max(support_radius_m, resolution_m)` rather than snapping abruptly to zero.
+- Use the same surface for footprint generation, Stage-3 surface-coupled BA, and every render path. A mismatch between BA, measured, and blended reprojection creates seam/parallax steps even if one preview looks better.
+- Record candidate ties, sampled ties, accepted points, rejected-point reasons, ray-gap percentiles, observed/support grid cells, height range, surface-coupled BA status, surface stage time and fallback status.
 
 ## 4. What sparse 3D can and cannot fix
 

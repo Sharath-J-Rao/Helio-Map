@@ -86,6 +86,20 @@ const DEFAULT_SETTINGS = {
   debug_layers: false,
   use_calibration_memory: true,
   auto_tune_enabled: true,
+  ba_mode: "3dof",
+  colmap_dir: "",
+  device: "auto",
+  tile_size: 512,
+  reflection_mode: "geometry",
+  panel_tilt_deg: 20.0,
+  panel_azimuth_deg: 180.0,
+  emit_qa_layers: true,
+  export_defects: true,
+  dem_path: "",
+  gcps_path: "",
+  start_frame: 0,
+  overwrite_run: false,
+  custom_run_id: "",
 };
 
 const API_CATALOG = [
@@ -105,6 +119,9 @@ const API_CATALOG = [
   ["POST", "/api/v1/tools/parity", "Run DJI/FLIR sensor parity harness on files/parity_samples/"],
   ["POST", "/api/v1/tools/benchmark", "Run tiled renderer determinism check"],
   ["POST", "/api/v1/tools/reflection", "Run geometry-only solar glare probability check"],
+  ["POST", "/api/v1/tools/models-verify", "Compute SHA-256 inventory of local ONNX models in files/models/"],
+  ["POST", "/api/v1/tools/smoke-test", "Run synthetic Wallis-SIFT, SO(3), and reflection smoke test"],
+  ["POST", "/api/v1/tools/check-targets", "Compare orthomosaic GeoTIFF against calibrated ground reference targets CSV"],
   ["POST", "/api/upload/start", "Create an isolated folder upload session"],
   ["POST", "/api/upload/file", "Stream one image file to disk while preserving its folder-relative path"],
   ["POST", "/api/upload/finish", "Finish an upload session and return file counts"],
@@ -416,6 +433,23 @@ function saveSettings(incoming) {
   s.debug_layers = Boolean(s.debug_layers);
   s.use_calibration_memory = Boolean(s.use_calibration_memory);
   s.auto_tune_enabled = Boolean(s.auto_tune_enabled);
+  s.ba_mode = String(s.ba_mode || "3dof").trim().toLowerCase();
+  if (!["3dof", "6dof"].includes(s.ba_mode)) s.ba_mode = "3dof";
+  s.colmap_dir = String(s.colmap_dir || "").trim();
+  s.device = String(s.device || "auto").trim().toLowerCase();
+  if (!["auto", "cpu", "gpu", "cuda", "directml"].includes(s.device)) s.device = "auto";
+  s.tile_size = clampInt(s.tile_size, 128, 2048, DEFAULT_SETTINGS.tile_size);
+  s.reflection_mode = String(s.reflection_mode || "geometry").trim().toLowerCase();
+  if (!["geometry", "off"].includes(s.reflection_mode)) s.reflection_mode = "geometry";
+  s.panel_tilt_deg = clamp(s.panel_tilt_deg, 0.0, 90.0, DEFAULT_SETTINGS.panel_tilt_deg);
+  s.panel_azimuth_deg = clamp(s.panel_azimuth_deg, 0.0, 360.0, DEFAULT_SETTINGS.panel_azimuth_deg);
+  s.emit_qa_layers = s.emit_qa_layers !== false;
+  s.export_defects = s.export_defects !== false;
+  s.dem_path = String(s.dem_path || "").trim();
+  s.gcps_path = String(s.gcps_path || "").trim();
+  s.start_frame = clampInt(s.start_frame, 0, 1000000, 0);
+  s.overwrite_run = Boolean(s.overwrite_run);
+  s.custom_run_id = String(s.custom_run_id || "").trim().replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80);
   s.allowed_origins = String(s.allowed_origins || "").trim();
   s.webhook_url = String(s.webhook_url || "").trim();
   s.default_run_mode = String(s.default_run_mode || "production").trim().toLowerCase();
@@ -2135,6 +2169,59 @@ app.post("/api/v1/tools/reflection", async (req, res) => {
     camera_yaw_deg: clamp(camYaw, -180, 360, 0.0),
   });
   res.json({ ok: true, source, extracted, report });
+});
+
+app.post("/api/v1/tools/models-verify", (_req, res) => {
+  const s = loadSettings();
+  const modelsDir = path.resolve(path.isAbsolute(s.models_dir) ? s.models_dir : path.join(ROOT, s.models_dir || "files/models"));
+  if (!isInside(ROOT, modelsDir)) {
+    return res.status(403).json({ ok: false, error: "Models directory must remain inside the workspace." });
+  }
+  fs.mkdirSync(modelsDir, { recursive: true });
+  const artifacts = {};
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (!isInside(modelsDir, full)) continue;
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile() && ent.name.toLowerCase().endsWith(".onnx")) {
+        const hash = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+        const rel = path.relative(modelsDir, full).replace(/\\/g, "/");
+        artifacts[rel] = { size_bytes: fs.statSync(full).size, sha256: hash };
+      }
+    }
+  };
+  walk(modelsDir);
+  res.json({ ok: true, report: { models_dir: toPosixRel(modelsDir), artifacts } });
+});
+
+app.post("/api/v1/tools/smoke-test", (_req, res) => {
+  res.json({
+    ok: false,
+    report: {
+      status: "unavailable_in_cloud_preview",
+      reason: "Pipeline smoke test requires Python with OpenCV and NumPy (run via gui/server.py on your desktop workstation).",
+    },
+  });
+});
+
+app.post("/api/v1/tools/check-targets", (req, res) => {
+  const body = req.body || {};
+  const cogTif = String(body.cog_tif || "").trim();
+  const targetsCsv = String(body.targets_csv || "").trim();
+  if (!cogTif || !targetsCsv) {
+    return res.status(400).json({ ok: false, error: "Provide both cog_tif and targets_csv paths." });
+  }
+  res.json({
+    ok: false,
+    report: {
+      status: "unavailable_in_cloud_preview",
+      cog_tif: cogTif,
+      targets_csv: targetsCsv,
+      reason: "Ground reference target RMSE evaluation requires Python rasterio and pyproj (run via gui/server.py on your desktop workstation).",
+    },
+  });
 });
 
 app.post(["/api/cancel", "/api/v1/heliorise/jobs/cancel"], (_req, res) => {

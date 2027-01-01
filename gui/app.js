@@ -1674,6 +1674,13 @@ async function runTool(url, body = {}) {
 }
 document.getElementById("tool-bench-btn").addEventListener("click", () => runTool("/api/v1/tools/benchmark"));
 document.getElementById("tool-parity-btn").addEventListener("click", () => runTool("/api/v1/tools/parity"));
+document.getElementById("tool-models-btn")?.addEventListener("click", () => runTool("/api/v1/tools/models-verify"));
+document.getElementById("tool-smoke-btn")?.addEventListener("click", () => runTool("/api/v1/tools/smoke-test"));
+document.getElementById("tool-targets-btn")?.addEventListener("click", () => {
+  const cog_tif = document.getElementById("tool-targets-cog")?.value.trim() || "";
+  const targets_csv = document.getElementById("tool-targets-csv")?.value.trim() || "";
+  runTool("/api/v1/tools/check-targets", { cog_tif, targets_csv });
+});
 
 // --- Settings & API Catalog ---
 const settingsMsg = document.getElementById("settings-msg");
@@ -1715,9 +1722,27 @@ async function loadSettingsAndApis() {
     document.getElementById("set-surface-model").value = s.surface_model || "sparse-3d";
     document.getElementById("set-surface-resolution").value = s.surface_resolution_m ?? 2.0;
     document.getElementById("set-surface-support").value = s.surface_support_radius_m ?? 4.0;
+    document.getElementById("set-surface-min-angle").value = s.surface_min_ray_angle_deg ?? 2.0;
+    document.getElementById("set-surface-max-gap").value = s.surface_max_ray_gap_m ?? 0.75;
+    document.getElementById("set-surface-max-ties").value = s.surface_max_ties ?? 12000;
     document.getElementById("set-debug-layers").checked = Boolean(s.debug_layers);
     document.getElementById("set-use-cal-mem").checked = s.use_calibration_memory !== false;
     document.getElementById("set-auto-tune").checked = s.auto_tune_enabled !== false;
+    document.getElementById("set-ba-mode").value = s.ba_mode || "3dof";
+    document.getElementById("set-geometry-backend").value = s.geometry_backend || "internal";
+    document.getElementById("set-colmap-dir").value = s.colmap_dir || "";
+    document.getElementById("set-device").value = s.device || "auto";
+    document.getElementById("set-tile-size").value = s.tile_size ?? 512;
+    document.getElementById("set-reflection-mode").value = s.reflection_mode || "geometry";
+    document.getElementById("set-panel-tilt").value = s.panel_tilt_deg ?? 20.0;
+    document.getElementById("set-panel-azimuth").value = s.panel_azimuth_deg ?? 180.0;
+    document.getElementById("set-emit-qa-layers").checked = s.emit_qa_layers !== false;
+    document.getElementById("set-export-defects").checked = s.export_defects !== false;
+    document.getElementById("set-dem-path").value = s.dem_path || "";
+    document.getElementById("set-gcps-path").value = s.gcps_path || "";
+    document.getElementById("set-start-frame").value = s.start_frame ?? 0;
+    document.getElementById("set-overwrite-run").checked = Boolean(s.overwrite_run);
+    document.getElementById("set-custom-run-id").value = s.custom_run_id || "";
     document.getElementById("set-dir-input").value = s.input_dir || "files/inputs";
     document.getElementById("set-dir-output").value = s.output_dir || "files/outputs";
     document.getElementById("set-dir-cache").value = s.cache_dir || "files/cache/decoded_hashed";
@@ -1972,9 +1997,27 @@ document.getElementById("save-settings-btn").addEventListener("click", async () 
     surface_model: document.getElementById("set-surface-model").value || "sparse-3d",
     surface_resolution_m: readNumOrUndefined("set-surface-resolution"),
     surface_support_radius_m: readNumOrUndefined("set-surface-support"),
+    surface_min_ray_angle_deg: readNumOrUndefined("set-surface-min-angle"),
+    surface_max_ray_gap_m: readNumOrUndefined("set-surface-max-gap"),
+    surface_max_ties: readNumOrUndefined("set-surface-max-ties", true),
     debug_layers: document.getElementById("set-debug-layers").checked,
     use_calibration_memory: document.getElementById("set-use-cal-mem").checked,
     auto_tune_enabled: document.getElementById("set-auto-tune").checked,
+    ba_mode: document.getElementById("set-ba-mode").value || "3dof",
+    geometry_backend: document.getElementById("set-geometry-backend").value || "internal",
+    colmap_dir: document.getElementById("set-colmap-dir").value.trim(),
+    device: document.getElementById("set-device").value || "auto",
+    tile_size: readNumOrUndefined("set-tile-size", true),
+    reflection_mode: document.getElementById("set-reflection-mode").value || "geometry",
+    panel_tilt_deg: readNumOrUndefined("set-panel-tilt"),
+    panel_azimuth_deg: readNumOrUndefined("set-panel-azimuth"),
+    emit_qa_layers: document.getElementById("set-emit-qa-layers").checked,
+    export_defects: document.getElementById("set-export-defects").checked,
+    dem_path: document.getElementById("set-dem-path").value.trim(),
+    gcps_path: document.getElementById("set-gcps-path").value.trim(),
+    start_frame: readNumOrUndefined("set-start-frame", true),
+    overwrite_run: document.getElementById("set-overwrite-run").checked,
+    custom_run_id: document.getElementById("set-custom-run-id").value.trim(),
     input_dir: document.getElementById("set-dir-input").value.trim(),
     output_dir: document.getElementById("set-dir-output").value.trim(),
     cache_dir: document.getElementById("set-dir-cache").value.trim(),

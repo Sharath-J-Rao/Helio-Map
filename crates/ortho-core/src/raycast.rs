@@ -45,17 +45,18 @@ impl FootprintBbox {
 }
 
 /// Rotates a camera-frame ray `(x_right, y_down, z_forward)` into ENU `(east, north, up)`.
-/// Exact single convention shared by footprints, solver, and renderer.
+/// Exact single convention shared with the Python sidecar:
+/// `Rz(yaw) @ diag(1, -1, -1) @ Ry(roll) @ Rx(pitch + 90)`.
 pub fn rotate_cam_to_enu(rx: f64, ry: f64, rz: f64, pose: &FramePose) -> (f64, f64, f64) {
     let pitch_from_nadir = (pose.pitch_deg + 90.0).to_radians();
     let roll = pose.roll_deg.to_radians();
     let yaw = pose.yaw_deg.to_radians();
 
-    let (e0, n0, u0) = (rx, -ry, -rz);
-    let (cr, sr) = (roll.cos(), roll.sin());
-    let (e1, n1, u1) = (e0 * cr + u0 * sr, n0, -e0 * sr + u0 * cr);
     let (cp, sp) = (pitch_from_nadir.cos(), pitch_from_nadir.sin());
-    let (e2, n2, u2) = (e1, n1 * cp - u1 * sp, n1 * sp + u1 * cp);
+    let (x1, y1, z1) = (rx, ry * cp - rz * sp, ry * sp + rz * cp);
+    let (cr, sr) = (roll.cos(), roll.sin());
+    let (x2, y2, z2) = (x1 * cr + z1 * sr, y1, -x1 * sr + z1 * cr);
+    let (e2, n2, u2) = (x2, -y2, -z2);
     let (cy, sy) = (yaw.cos(), yaw.sin());
     (e2 * cy + n2 * sy, -e2 * sy + n2 * cy, u2)
 }
@@ -68,18 +69,15 @@ pub fn rotate_enu_to_cam(de: f64, dn: f64, du: f64, pose: &FramePose) -> (f64, f
     let n2 = de * sy + dn * cy;
     let u2 = du;
 
-    let pitch_from_nadir = (pose.pitch_deg + 90.0).to_radians();
-    let (cp, sp) = (pitch_from_nadir.cos(), pitch_from_nadir.sin());
-    let e1 = e2;
-    let n1 = n2 * cp + u2 * sp;
-    let u1 = -n2 * sp + u2 * cp;
+    let (x2, y2, z2) = (e2, -n2, -u2);
 
     let roll = pose.roll_deg.to_radians();
     let (cr, sr) = (roll.cos(), roll.sin());
-    let e0 = e1 * cr - u1 * sr;
-    let n0 = n1;
-    let u0 = e1 * sr + u1 * cr;
-    (e0, -n0, -u0)
+    let (x1, y1, z1) = (x2 * cr - z2 * sr, y2, x2 * sr + z2 * cr);
+
+    let pitch_from_nadir = (pose.pitch_deg + 90.0).to_radians();
+    let (cp, sp) = (pitch_from_nadir.cos(), pitch_from_nadir.sin());
+    (x1, y1 * cp + z1 * sp, -y1 * sp + z1 * cp)
 }
 
 /// Undistorts normalized image coordinates `(xd, yd)` with radial `k1`.
