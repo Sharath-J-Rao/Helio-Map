@@ -62,7 +62,14 @@ def parse_dji_dewarp_data(
     image_height: int,
 ) -> Optional[CameraCalibration]:
     """Parse DJI XMP `DewarpData` into top-left pixel-origin intrinsics + Brown-Conrady coeffs."""
-    if not dewarp_str or not isinstance(dewarp_str, str):
+    if (
+        not dewarp_str
+        or not isinstance(dewarp_str, str)
+        or not isinstance(image_width, int)
+        or not isinstance(image_height, int)
+        or image_width <= 0
+        or image_height <= 0
+    ):
         return None
     raw = dewarp_str.strip()
     date_part: Optional[str] = None
@@ -122,6 +129,8 @@ def undistort_scalar(
     tol: float = 1e-10,
 ) -> Optional[tuple[float, float]]:
     """Exact analytic 2x2 Jacobian Newton-Raphson undistortion."""
+    if not (math.isfinite(xd) and math.isfinite(yd)) or max_iter < 1 or not math.isfinite(tol) or tol <= 0:
+        return None
     if c.is_zero():
         return xd, yd
     xu, yu = xd, yd
@@ -259,7 +268,12 @@ def undistort_norm_np(
     fx_d = xu * radial + 2.0 * c.p1 * xu * yu + c.p2 * (r2 + 2.0 * xu * xu)
     fy_d = yu * radial + c.p1 * (r2 + 2.0 * yu * yu) + 2.0 * c.p2 * xu * yu
     final_error = np.hypot(fx_d - xd, fy_d - yd)
-    converged = finite & np.isfinite(final_error) & (final_error <= 1e-6) & (np.hypot(xu, yu) <= 10.0)
+    final_derivative = 1.0 + 3.0 * c.k1 * r2 + 5.0 * c.k2 * r4 + 7.0 * c.k3 * r6
+    converged = (
+        finite & np.isfinite(final_error) & (final_error <= 1e-6)
+        & np.isfinite(final_derivative) & (final_derivative > 0.0)
+        & (np.hypot(xu, yu) <= 10.0)
+    )
     out[converged, 0] = xu[converged]
     out[converged, 1] = yu[converged]
     return out
