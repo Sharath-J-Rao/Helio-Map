@@ -88,7 +88,8 @@ try:
                          load_gcps_csv, sample_dem_height, suggest_bridge_pairs)
     from .compute_backend import (build_tile_grid, configure_cpu_threads,
                                   project_and_distort_gpu_optional, select_compute_backend)
-    from .ba_6dof import solve_6dof_bundle_adjustment
+    from .ba_6dof import solve_6dof_bundle_adjustment, _project_6dof_np
+    from .camera_self_calibration import estimate_shared_camera_calibration
     from .overlap_graph import build_footprint_candidates, spatially_distributed_indices
 except ImportError:  # direct Windows script execution
     from geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
@@ -104,7 +105,8 @@ except ImportError:  # direct Windows script execution
                         load_gcps_csv, sample_dem_height, suggest_bridge_pairs)
     from compute_backend import (build_tile_grid, configure_cpu_threads,
                                  project_and_distort_gpu_optional, select_compute_backend)
-    from ba_6dof import solve_6dof_bundle_adjustment
+    from ba_6dof import solve_6dof_bundle_adjustment, _project_6dof_np
+    from camera_self_calibration import estimate_shared_camera_calibration
     from overlap_graph import build_footprint_candidates, spatially_distributed_indices
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -622,7 +624,11 @@ def main() -> None:
     parser.add_argument("--fx-source", choices=("auto", "spec", "manual"), default="auto")
     parser.add_argument("--camera-model", default="auto", help="Use auto to detect the thermal camera from XMP; otherwise explicit override")
     parser.add_argument("--profiles-dir", default="files/calibration_profiles")
-    parser.add_argument("--use-calibration-memory", action="store_true")
+    parser.add_argument("--use-calibration-memory", dest="use_calibration_memory", action="store_true", help="Use approved camera profiles (enabled by default)")
+    parser.add_argument("--no-calibration-memory", dest="use_calibration_memory", action="store_false", help="Disable approved camera profiles")
+    parser.set_defaults(use_calibration_memory=True)
+    parser.add_argument("--no-self-calibration", dest="self_calibration", action="store_false", help="Disable confidence-gated per-flight camera self-calibration")
+    parser.set_defaults(self_calibration=True)
     parser.add_argument("--k1", type=float, default=0.0, help="Radial k1 fallback only when no embedded or stored camera calibration exists; defaults to zero rather than inventing distortion.")
     parser.add_argument("--gps-gate-m", type=float, default=2.2)
     parser.add_argument("--emissivity", type=float, default=0.95)
@@ -775,7 +781,10 @@ def main() -> None:
     learned_profile = None
     if args.use_calibration_memory and camera_model != "UNKNOWN":
         try:
-            from calibration_memory import load_profile
+            try:
+                from .calibration_memory import load_profile
+            except ImportError:  # direct Windows script execution
+                from calibration_memory import load_profile
             learned_profile = load_profile(camera_model, profiles_dir)
         except Exception as exc:
             print(f"      [warn] Learned camera profile unavailable: {type(exc).__name__}: {exc}", flush=True)
@@ -1639,7 +1648,6 @@ def main() -> None:
             p6[3::6] = np.radians(yaws_opt)
             p6[4::6] = np.radians(pitch_opt)
             p6[5::6] = np.radians(roll_opt)
-            from ba_6dof import _project_6dof_np
             return _project_6dof_np(p6, idx, pts)
         return project_enu(opt3, idx, pts)
 
