@@ -21,6 +21,7 @@ Single clear production path (Python + OpenCV + SciPy + GDAL):
 import argparse
 import atexit
 import datetime
+import gc
 import hashlib
 import json
 import math
@@ -590,6 +591,20 @@ def save_preview(arr: np.ndarray, path: Path, title: str, cmap_name: str = "infe
     ax.axis("off")
     fig.savefig(path, facecolor=fig.get_facecolor())
     plt.close(fig)
+
+
+def save_preview_from_raster(raster_path: Path, path: Path, title: str, cmap_name: str = "inferno", max_side: int = 1200) -> None:
+    """Read a bounded raster overview for PNG previews instead of retaining full mosaics in RAM."""
+    with rasterio.open(raster_path) as ds:
+        scale = min(1.0, float(max_side) / max(ds.width, ds.height))
+        out_w = max(1, int(round(ds.width * scale)))
+        out_h = max(1, int(round(ds.height * scale)))
+        arr = ds.read(1, out_shape=(out_h, out_w), resampling=rasterio.enums.Resampling.nearest)
+        nodata = ds.nodata
+    if nodata is not None:
+        arr = np.where(arr == nodata, NODATA, arr)
+    save_preview(arr, path, title, cmap_name=cmap_name)
+    del arr
 
 
 def resolve_unique_run_dir(outputs_root: Path, run_id: str, overwrite: bool) -> tuple[str, Path]:
@@ -1877,6 +1892,14 @@ def main() -> None:
             "accepted_tie_count": int(tie_incidence[frame_idx]),
             "rendered": bool(not (bool((~near_turn).any()) and near_turn[frame_idx])),
         })
+    # Feature descriptors/keypoint arrays are no longer needed after their counts
+    # have been copied into the report rows. Release them before raster rendering.
+    descs.clear()
+    kps_norm.clear()
+    kps_px.clear()
+    del descs, kps_norm, kps_px
+    gc.collect()
+
     residual_for_ties = err1 if len(err1) == len(ba_tie_i) else np.array([], dtype=np.float64)
     report_tie_records = []
     if len(ba_tie_i):
@@ -2246,6 +2269,11 @@ def main() -> None:
                 errs = np.abs(meas[yk[ok_b], xk[ok_b]] - raw[iv[ok_b], iu[ok_b]])
                 indep_max_err = max(indep_max_err, float(errs.max()))
                 indep_checked += int(ok_b.sum())
+    del ys_v, xs_v
+    try:
+        del ys_s, xs_s, fids
+    except UnboundLocalError:
+        pass
 
     # Narrow seam-collar display-only blend (fast OpenCV L2 DT + lock-free parallel tiles)
     collar_px = max(2, int(args.seam_blend_px))
@@ -2569,6 +2597,32 @@ def main() -> None:
     man_path = out_dir / "run_manifest.json"
     man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
+    # TIFFs and QA layers are now on disk. Release full-resolution rasters before
+    # COG conversion; otherwise several simultaneous float32/uint arrays can
+    # dominate peak memory for large orthomosaics.
+    del _render_tile
+    try:
+        del _blend_tile
+    except UnboundLocalError:
+        pass
+    del meas, blend, meas_corr, valid_mask, src_idx, cov
+    del valid_obs, unc_std, refl_prob_best, contam_mask, qc_status, sel_reason
+    del seam, dist_seam, in_collar
+    del best_cost, best_tier, had_refl_reject, last_cam_e, last_cam_n
+    del w_cnt, w_mean, w_m2, raw_cache_mem, wallis_cache_mem
+    try:
+        del c_cont, fill_mask
+    except UnboundLocalError:
+        pass
+    gc.collect()
+    try:
+        import ctypes
+        trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+        if trim is not None:
+            trim(0)
+    except Exception:
+        pass
+
     ok_meas = run_cog_validation(tmp_meas, out_dir / "orthomosaic_measured_cog.tif", geo_path, "NEAREST", man_path)
     ok_blend = run_cog_validation(tmp_blend, out_dir / "orthomosaic_visual_blend_cog.tif", geo_path, "AVERAGE", None)
     ok_cont = True
@@ -2584,8 +2638,12 @@ def main() -> None:
     if not (ok_meas and ok_blend and ok_cont and ok_corr):
         raise SystemExit(1)
 
-    save_preview(meas, out_dir / "preview_measured.png", f"Helio Map v1.0 — {safe_run_id} (temperature, NEAREST, EPSG:{epsg})")
-    save_preview(blend, out_dir / "preview_blend.png", f"Helio Map v1.0 — {safe_run_id} (viewable ortho, ±{collar_px}px seam blend)")
+    save_preview_from_raster(
+        out_dir / "orthomosaic_measured_cog.tif", out_dir / "preview_measured.png",
+        f"Helio Map v1.0 — {safe_run_id} (temperature, NEAREST, EPSG:{epsg})")
+    save_preview_from_raster(
+        out_dir / "orthomosaic_visual_blend_cog.tif", out_dir / "preview_blend.png",
+        f"Helio Map v1.0 — {safe_run_id} (viewable ortho, ±{collar_px}px seam blend)")
 
     timings["cog_package_s"] = round(time.time() - t6, 2)
     memmap_stats = _raw_memmap_for_frame.cache_info()
