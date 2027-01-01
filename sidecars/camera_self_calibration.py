@@ -53,6 +53,7 @@ def estimate_shared_camera_calibration(
     fx: float, fy: float, cx: float, cy: float,
     coeffs: BrownConradyCoeffs, centers, yaws_deg, pitch_deg, roll_deg,
     image_width: int, image_height: int,
+    observability_pitch_deg=None, observability_roll_deg=None,
 ) -> dict:
     """Estimate shared focal scale and, only if observable, radial k1.
 
@@ -90,9 +91,13 @@ def estimate_shared_camera_calibration(
                 "tie_observations": n, "sensor_radius_p95": radius_p95,
                 "sensor_radius_spread_p10_p90": radial_coverage}
 
-    pitch_span = float(np.ptp(np.asarray(pitch_deg, dtype=np.float64)))
-    roll_span = float(np.ptp(np.asarray(roll_deg, dtype=np.float64)))
-    k1_observable = max(pitch_span, roll_span) >= 4.0
+    # Use acquisition telemetry/known view angles, not BA-adjusted poses:
+    # bundle adjustment can invent tilt to absorb radial distortion on nadir flights.
+    obs_pitch = pitch_deg if observability_pitch_deg is None else observability_pitch_deg
+    obs_roll = roll_deg if observability_roll_deg is None else observability_roll_deg
+    pitch_span = float(np.ptp(np.asarray(obs_pitch, dtype=np.float64)))
+    roll_span = float(np.ptp(np.asarray(obs_roll, dtype=np.float64)))
+    k1_observable = max(pitch_span, roll_span) >= 8.0
 
     pair_code = (ti.astype(np.int64) * 73856093) ^ (tj.astype(np.int64) * 19349663)
     validation = (pair_code % 5) == 0
