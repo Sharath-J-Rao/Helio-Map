@@ -27,7 +27,9 @@ impl PinholeIntrinsics {
         width: u32,
         height: u32,
     ) -> Result<Self, OrthoError> {
-        if fx <= 0.0 || fy <= 0.0 || width == 0 || height == 0 {
+        if !fx.is_finite() || !fy.is_finite() || !cx.is_finite() || !cy.is_finite()
+            || fx <= 0.0 || fy <= 0.0 || width == 0 || height == 0
+        {
             return Err(OrthoError::InvalidIntrinsics(format!(
                 "fx={fx}, fy={fy}, width={width}, height={height}"
             )));
@@ -49,14 +51,39 @@ pub fn auto_detect_utm_epsg(
     mean_lat_deg: f64,
     mean_lon_deg: f64,
 ) -> Result<(u8, bool, u32), OrthoError> {
-    if !(-80.0..=84.0).contains(&mean_lat_deg) || !(-180.0..=180.0).contains(&mean_lon_deg) {
+    if !mean_lat_deg.is_finite()
+        || !mean_lon_deg.is_finite()
+        || !(-80.0..=84.0).contains(&mean_lat_deg)
+        || !(-180.0..=180.0).contains(&mean_lon_deg)
+    {
         return Err(OrthoError::InvalidUtmDomain {
             lat: mean_lat_deg,
             lon: mean_lon_deg,
         });
     }
     let raw_zone = ((mean_lon_deg + 180.0) / 6.0).floor() as i32 + 1;
-    let zone = raw_zone.clamp(1, 60) as u8;
+    let standard_zone = raw_zone.clamp(1, 60) as u8;
+    // Official UTM zone exceptions: Norway (zone 32V) and Svalbard
+    // (zones 31X, 33X, 35X, 37X). All other locations use standard 6° zones.
+    let zone = if (56.0..64.0).contains(&mean_lat_deg)
+        && (3.0..12.0).contains(&mean_lon_deg)
+    {
+        32
+    } else if (72.0..=84.0).contains(&mean_lat_deg) {
+        if (0.0..9.0).contains(&mean_lon_deg) {
+            31
+        } else if (9.0..21.0).contains(&mean_lon_deg) {
+            33
+        } else if (21.0..33.0).contains(&mean_lon_deg) {
+            35
+        } else if (33.0..42.0).contains(&mean_lon_deg) {
+            37
+        } else {
+            standard_zone
+        }
+    } else {
+        standard_zone
+    };
     let is_north = mean_lat_deg >= 0.0;
     let epsg = if is_north {
         32600 + u32::from(zone)
@@ -174,5 +201,10 @@ pub fn utm_to_wgs84(utm: UtmCoord) -> Result<(f64, f64), OrthoError> {
                 * d.powi(5)
                 / 120.0)
             / cos1;
-    Ok((lat.to_degrees(), lon.to_degrees()))
+    let lat_deg = lat.to_degrees();
+    let lon_deg = lon.to_degrees();
+    if !lat_deg.is_finite() || !lon_deg.is_finite() {
+        return Err(OrthoError::InvalidUtmDomain { lat: lat_deg, lon: lon_deg });
+    }
+    Ok((lat_deg, lon_deg))
 }
