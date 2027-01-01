@@ -828,11 +828,29 @@ def main() -> None:
         if max(dp, dn) > 20.0:
             is_turnaround[i] = True
 
-    # 1-frame buffer around every turnaround marks end-of-strip transition frames
+    # Detect gradual U-turns from the GPS course across a short adaptive window.
+    # This complements per-frame gimbal-yaw jumps and avoids assuming a particular
+    # sensor, line count, or frame count per pass.
+    turn_window = min(10, max(3, int(round(n * 0.01))))
+    gps_turn_centers = []
+    for i in range(turn_window, n - turn_window):
+        before = np.array([le[i] - le[i - turn_window], ln[i] - ln[i - turn_window]], dtype=np.float64)
+        after = np.array([le[i + turn_window] - le[i], ln[i + turn_window] - ln[i]], dtype=np.float64)
+        nb, na = float(np.linalg.norm(before)), float(np.linalg.norm(after))
+        if nb > 0.5 and na > 0.5 and float(np.dot(before, after) / (nb * na)) < math.cos(math.radians(110.0)):
+            gps_turn_centers.append(i)
+            is_turnaround[max(0, i - turn_window - 1):min(n, i + turn_window + 2)] = True
+
+    # 1-frame buffer around both yaw-detected and GPS-detected turnaround regions.
     near_turn = is_turnaround.copy()
     if n > 1:
         near_turn[1:] |= is_turnaround[:-1]
         near_turn[:-1] |= is_turnaround[1:]
+    print(
+        f"      Trajectory segmentation: {len(gps_turn_centers)} GPS course reversal(s), "
+        f"{int(near_turn.sum())} turnaround/transition frame(s) excluded from smoothness priors.",
+        flush=True,
+    )
 
     uh_e, uh_n = compute_unit_headings(le, ln, yaw, is_turnaround)
     along_track_lag_m, lag_mad_zero, lag_mad_best = estimate_along_track_lag_m(
