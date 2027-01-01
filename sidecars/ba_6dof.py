@@ -120,13 +120,13 @@ def solve_6dof_bundle_adjustment(
 
     # Tighter anchors on turnaround/low-degree edge frames prevent periodic-row drift
     edge_frame = np.asarray(near_turn, dtype=bool) | (np.asarray(deg) <= 3)
-    w_xy = np.where(edge_frame, 3.2, 1.2)
+    w_xy = np.where(edge_frame, 3.2, 2.4)
     w_z = np.where(edge_frame, 2.8, 1.4)
     w_yaw = np.where(edge_frame, 6.5, 3.0)
     w_att = np.where(edge_frame, 24.0, 14.0)
 
     seq_prev = np.array(
-        [i - 1 for i in range(1, n) if not is_turnaround[i] and not is_turnaround[i - 1]],
+        [i - 1 for i in range(1, n) if not near_turn[i] and not near_turn[i - 1]],
         dtype=np.int32,
     )
     seq_curr = seq_prev + 1
@@ -146,8 +146,8 @@ def solve_6dof_bundle_adjustment(
     w_sm_z = 3.0
     w_sm_yaw = 4.0
     w_sm_att = 18.0
-    w_sm_xy_rate = 0.40
-    w_sm_xy_curve = 6.0
+    w_sm_xy_rate = 0.45
+    w_sm_xy_curve = 10.0
 
     # Safe physical bounds around telemetry priors (prevents gimbal flip / underground cameras)
     lb = np.full(n_params, -np.inf, dtype=np.float64)
