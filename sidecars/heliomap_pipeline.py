@@ -2462,9 +2462,10 @@ def main() -> None:
                             else "conservative zero-distortion fallback"))
             ),
             "distortion_model": "Brown-Conrady k1,k2,p1,p2,k3",
+            "per_flight_intrinsics_self_calibration": bool(self_calibration_info.get("accepted")),
             "per_flight_radial_self_calibration": bool(self_calibration_info.get("accepted") and self_calibration_info.get("k1_released")),
             "per_flight_self_calibration": self_calibration_info,
-            "learned_focal_scale": float(self_calibration_info.get("focal_scale", learned_profile.get("fx_scale", 1.0) if learned_profile else 1.0)),
+            "learned_focal_scale": float((learned_profile.get("fx_scale", 1.0) if learned_profile else 1.0) * self_calibration_info.get("focal_scale", 1.0)),
             "self_calibration_note": (
                 "Shared focal scale and radial k1 are estimated from tie points only when held-out image pairs validate the change. "
                 "Unobservable distortion terms remain fixed rather than being guessed."
