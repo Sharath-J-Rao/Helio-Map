@@ -1089,14 +1089,31 @@ def main() -> None:
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
         t_ok = np.isfinite(ti_vals) & np.isfinite(tj_vals) & (ti_vals > NODATA + 1.0) & (tj_vals > NODATA + 1.0)
         tdiffs = np.abs(ti_vals[t_ok] - tj_vals[t_ok]) if t_ok.any() else np.zeros(0, dtype=np.float32)
+        sample_uv = 0.5 * (
+            np.column_stack([ui_in[:, 0] / max(fw, 1), ui_in[:, 1] / max(fh, 1)]) +
+            np.column_stack([uj_in[:, 0] / max(fw, 1), uj_in[:, 1] / max(fh, 1)])
+        )
         sample_idx = spatially_distributed_indices(
-            ui_in, q_in, max_points=max(4, int(args.ties_per_pair))
+            sample_uv, q_in, max_points=max(4, int(args.ties_per_pair))
         )
         ti_s = ti_vals[sample_idx].astype(np.float64)
         tj_s = tj_vals[sample_idx].astype(np.float64)
         ts_ok = np.isfinite(ti_s) & np.isfinite(tj_s) & (ti_s > NODATA + 1.0) & (tj_s > NODATA + 1.0)
         ts_diff = np.where(ts_ok, ti_s - tj_s, 0.0)
-        sp_dist = evaluate_pair_spatial_distribution(ui_in, fw, fh)
+        sp_dist_i = evaluate_pair_spatial_distribution(ui_in, fw, fh)
+        sp_dist_j = evaluate_pair_spatial_distribution(uj_in, fw, fh)
+        # Accept genuinely narrow overlap, but reject point clusters and one-dimensional
+        # repeated-row aliases. Both image coordinate systems must show support.
+        if (
+            min(sp_dist_i["grid_cells_covered"], sp_dist_j["grid_cells_covered"]) < 3 or
+            min(sp_dist_i["quadrants_covered"], sp_dist_j["quadrants_covered"]) < 2 or
+            min(sp_dist_i["collinearity_ratio"], sp_dist_j["collinearity_ratio"]) < 0.015
+        ):
+            return None
+        sp_dist = {
+            "image_i": sp_dist_i, "image_j": sp_dist_j,
+            "well_distributed": bool(sp_dist_i["well_distributed"] and sp_dist_j["well_distributed"]),
+        }
         return i, j, pi_in[sample_idx], pj_in[sample_idx], tdiffs, ts_diff, sp_dist
 
     tie_i_l, tie_j_l, tie_pi_l, tie_pj_l, tdiff_l, tsigned_l = [], [], [], [], [], []
