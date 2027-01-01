@@ -21,6 +21,7 @@ Single clear production path (Python + OpenCV + SciPy + GDAL):
 import argparse
 import atexit
 import datetime
+import gc
 import hashlib
 import json
 import math
@@ -88,7 +89,9 @@ try:
                          load_gcps_csv, sample_dem_height, suggest_bridge_pairs)
     from .compute_backend import (build_tile_grid, configure_cpu_threads,
                                   project_and_distort_gpu_optional, select_compute_backend)
-    from .ba_6dof import solve_6dof_bundle_adjustment
+    from .ba_6dof import solve_6dof_bundle_adjustment, _project_6dof_np
+    from .camera_self_calibration import estimate_shared_camera_calibration
+    from .overlap_graph import build_footprint_candidates, spatially_distributed_indices
 except ImportError:  # direct Windows script execution
     from geometry3d import (build_sparse_height_grid, intersect_rays_with_surface,
                             sample_surface_height, triangulate_tie_points)
@@ -103,7 +106,9 @@ except ImportError:  # direct Windows script execution
                         load_gcps_csv, sample_dem_height, suggest_bridge_pairs)
     from compute_backend import (build_tile_grid, configure_cpu_threads,
                                  project_and_distort_gpu_optional, select_compute_backend)
-    from ba_6dof import solve_6dof_bundle_adjustment
+    from ba_6dof import solve_6dof_bundle_adjustment, _project_6dof_np
+    from camera_self_calibration import estimate_shared_camera_calibration
+    from overlap_graph import build_footprint_candidates, spatially_distributed_indices
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
@@ -588,6 +593,20 @@ def save_preview(arr: np.ndarray, path: Path, title: str, cmap_name: str = "infe
     plt.close(fig)
 
 
+def save_preview_from_raster(raster_path: Path, path: Path, title: str, cmap_name: str = "inferno", max_side: int = 1200) -> None:
+    """Read a bounded raster overview for PNG previews instead of retaining full mosaics in RAM."""
+    with rasterio.open(raster_path) as ds:
+        scale = min(1.0, float(max_side) / max(ds.width, ds.height))
+        out_w = max(1, int(round(ds.width * scale)))
+        out_h = max(1, int(round(ds.height * scale)))
+        arr = ds.read(1, out_shape=(out_h, out_w), resampling=rasterio.enums.Resampling.nearest)
+        nodata = ds.nodata
+    if nodata is not None:
+        arr = np.where(arr == nodata, NODATA, arr)
+    save_preview(arr, path, title, cmap_name=cmap_name)
+    del arr
+
+
 def resolve_unique_run_dir(outputs_root: Path, run_id: str, overwrite: bool) -> tuple[str, Path]:
     safe_id = run_id.strip()
     if not safe_id or any(c in safe_id for c in ("/", "\\", "..", ":")):
@@ -620,16 +639,22 @@ def main() -> None:
     parser.add_argument("--fx-source", choices=("auto", "spec", "manual"), default="auto")
     parser.add_argument("--camera-model", default="auto", help="Use auto to detect the thermal camera from XMP; otherwise explicit override")
     parser.add_argument("--profiles-dir", default="files/calibration_profiles")
-    parser.add_argument("--use-calibration-memory", action="store_true")
-    parser.add_argument("--k1", type=float, default=-0.20)
+    parser.add_argument("--use-calibration-memory", dest="use_calibration_memory", action="store_true", help="Use approved camera profiles (enabled by default)")
+    parser.add_argument("--no-calibration-memory", dest="use_calibration_memory", action="store_false", help="Disable approved camera profiles")
+    parser.set_defaults(use_calibration_memory=True)
+    parser.add_argument("--no-self-calibration", dest="self_calibration", action="store_false", help="Disable confidence-gated per-flight camera self-calibration")
+    parser.set_defaults(self_calibration=True)
+    parser.add_argument("--k1", type=float, default=0.0, help="Radial k1 fallback only when no embedded or stored camera calibration exists; defaults to zero rather than inventing distortion.")
     parser.add_argument("--gps-gate-m", type=float, default=2.2)
     parser.add_argument("--emissivity", type=float, default=0.95)
     parser.add_argument("--reflected-temp", type=float, default=25.0)
     parser.add_argument("--humidity", type=float, default=50.0)
     parser.add_argument("--distance", type=float, default=25.0)
     parser.add_argument("--seam-blend-px", type=int, default=5)
-    parser.add_argument("--max-features", type=int, default=450, help="Max SIFT features per frame")
-    parser.add_argument("--ties-per-pair", type=int, default=8, help="Max tie points sampled per matched pair for BA")
+    parser.add_argument("--max-features", type=int, default=600, help="Max SIFT features per frame")
+    parser.add_argument("--ties-per-pair", type=int, default=12, help="Max spatially distributed tie points sampled per matched pair for BA")
+    parser.add_argument("--max-pairs-per-image", type=int, default=10, help="Maximum footprint-ranked candidate overlaps retained per image")
+    parser.add_argument("--min-footprint-overlap", type=float, default=0.02, help="Minimum shared fraction of the smaller projected image footprint; supports overlaps below 50 percent")
     parser.add_argument("--matcher", choices=("hybrid", "sift", "eloftr"), default="hybrid", help="Feature matcher: hybrid runs fast Wallis-SIFT + eLoFTR ONNX fallback on weak/disconnected frames")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--correct-offsets", action="store_true", help="Solve zero-mean per-frame thermal offsets and save separate corrected COG")
@@ -643,7 +668,7 @@ def main() -> None:
     parser.add_argument("--reflection-mode", choices=("off", "geometry"), default="geometry", help="Physics-based specular glare/platform reflection scoring (never alters source Float32 values)")
     parser.add_argument("--panel-tilt-deg", type=float, default=20.0, help="Assumed PV module tilt from horizontal (deg) for reflection geometry")
     parser.add_argument("--panel-azimuth-deg", type=float, default=180.0, help="Assumed PV module face azimuth CW from North (deg) for reflection geometry")
-    parser.add_argument("--ba-mode", choices=("3dof", "6dof"), default="3dof", help="Bundle adjustment mode: fast 3-DOF+boresight (default) or per-frame 6-DOF (e,n,z,yaw,pitch,roll)")
+    parser.add_argument("--ba-mode", choices=("auto", "3dof", "6dof"), default="auto", help="Auto runs sparse per-frame 6-DOF refinement when the 3-DOF result retains geometric residual distortion; 3dof forces the fast model")
     parser.add_argument("--geometry-backend", choices=("internal", "colmap"), default="internal", help="Pose solver backend: internal BA (default) or precomputed COLMAP 6-DOF poses")
     parser.add_argument("--colmap-dir", default="", help="Directory containing COLMAP cameras.txt and images.txt when --geometry-backend colmap")
     parser.add_argument("--device", choices=("auto", "cpu", "gpu", "cuda", "directml"), default="auto", help="Compute backend (CPU is primary focus; auto uses GPU only when available)")
@@ -771,7 +796,10 @@ def main() -> None:
     learned_profile = None
     if args.use_calibration_memory and camera_model != "UNKNOWN":
         try:
-            from calibration_memory import load_profile
+            try:
+                from .calibration_memory import load_profile
+            except ImportError:  # direct Windows script execution
+                from calibration_memory import load_profile
             learned_profile = load_profile(camera_model, profiles_dir)
         except Exception as exc:
             print(f"      [warn] Learned camera profile unavailable: {type(exc).__name__}: {exc}", flush=True)
@@ -786,8 +814,17 @@ def main() -> None:
         fx = float(args.fx) * (fw / 640.0)
         fy = fx
         cx, cy = fw * 0.5, fh * 0.5
-        bc = BrownConradyCoeffs(k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1))
-        fx_source = "manual fallback value scaled to decoded image width"
+        learned_scale = float(learned_profile.get("fx_scale", 1.0)) if learned_profile else 1.0
+        fx *= learned_scale
+        fy *= learned_scale
+        bc = BrownConradyCoeffs(
+            k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1),
+            k2=float(learned_profile.get("k2", 0.0)) if learned_profile else 0.0,
+            p1=float(learned_profile.get("p1", 0.0)) if learned_profile else 0.0,
+            p2=float(learned_profile.get("p2", 0.0)) if learned_profile else 0.0,
+            k3=float(learned_profile.get("k3", 0.0)) if learned_profile else 0.0,
+        )
+        fx_source = "manual fallback value scaled to decoded image width" + (" + approved camera profile" if learned_profile else "")
         cal_date = None
     elif dewarp_cal is not None:
         fx, fy, cx, cy = dewarp_cal.fx, dewarp_cal.fy, dewarp_cal.cx, dewarp_cal.cy
@@ -795,22 +832,42 @@ def main() -> None:
         fx_source = f"dji_xmp_dewarp_data ({dewarp_cal.calibration_date or 'undated'})"
         cal_date = dewarp_cal.calibration_date
     elif spec_fx is not None:
-        fx = float(spec_fx)
+        learned_scale = float(learned_profile.get("fx_scale", 1.0)) if learned_profile else 1.0
+        fx = float(spec_fx) * learned_scale
         fy = fx
         cx, cy = fw * 0.5, fh * 0.5
-        bc = BrownConradyCoeffs(k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1))
-        fx_source = spec_fx_source
+        bc = BrownConradyCoeffs(
+            k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1),
+            k2=float(learned_profile.get("k2", 0.0)) if learned_profile else 0.0,
+            p1=float(learned_profile.get("p1", 0.0)) if learned_profile else 0.0,
+            p2=float(learned_profile.get("p2", 0.0)) if learned_profile else 0.0,
+            k3=float(learned_profile.get("k3", 0.0)) if learned_profile else 0.0,
+        )
+        fx_source = spec_fx_source + (" + approved camera profile" if learned_profile else "")
         cal_date = None
     else:
-        fx = float(args.fx) * (fw / 640.0)
+        learned_scale = float(learned_profile.get("fx_scale", 1.0)) if learned_profile else 1.0
+        fx = float(args.fx) * (fw / 640.0) * learned_scale
         fy = fx
         cx, cy = fw * 0.5, fh * 0.5
-        bc = BrownConradyCoeffs(k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1))
-        fx_source = "manual fallback; no manufacturer thermal DFOV available for this model"
+        bc = BrownConradyCoeffs(
+            k1=float(learned_profile.get("k1", args.k1)) if learned_profile else float(args.k1),
+            k2=float(learned_profile.get("k2", 0.0)) if learned_profile else 0.0,
+            p1=float(learned_profile.get("p1", 0.0)) if learned_profile else 0.0,
+            p2=float(learned_profile.get("p2", 0.0)) if learned_profile else 0.0,
+            k3=float(learned_profile.get("k3", 0.0)) if learned_profile else 0.0,
+        )
+        fx_source = "manual fallback; no manufacturer thermal DFOV available for this model" + (" + approved camera profile" if learned_profile else "")
         cal_date = None
         if args.fx_source == "spec":
             print(f"      [warn] No documented thermal DFOV for {camera_model}; using configured manual fx fallback.", flush=True)
     k1 = float(bc.k1)
+    if dewarp_cal is None and learned_profile is None and abs(k1) < 1e-12:
+        print(
+            "      [calibration] No embedded/stored distortion calibration; using neutral k1=0. "
+            "This avoids forcing a guessed lens model onto weakly convergent imagery.",
+            flush=True,
+        )
     print(f"      Camera: {camera_model} ({camera_model_source}); fx={fx:.3f}px, fy={fy:.3f}px, cx={cx:.2f}, cy={cy:.2f} ({fx_source}); "
           f"bc=({bc.k1:.5f},{bc.k2:.5f},{bc.p1:.5f},{bc.p2:.5f},{bc.k3:.5f})" +
           (f"; approved profile learned from {learned_profile.get('runs_learned', 0)} run(s)" if learned_profile else ""), flush=True)
@@ -822,11 +879,46 @@ def main() -> None:
         if max(dp, dn) > 20.0:
             is_turnaround[i] = True
 
-    # 1-frame buffer around every turnaround marks end-of-strip transition frames
+    # Keep only the actual yaw-detected turn frames out of rendering; the broader
+    # GPS manoeuvre window below is a smoothness boundary, not a reason to discard
+    # potentially useful thermal coverage.
+    render_exclude_mask = is_turnaround.copy()
+
+    # Detect gradual U-turns from the GPS course across a short adaptive window.
+    # This complements per-frame gimbal-yaw jumps and avoids assuming a particular
+    # sensor, line count, or frame count per pass.
+    turn_window = min(10, max(3, int(round(n * 0.01))))
+    gps_turn_centers = []
+    gps_turn_candidate_mask = np.zeros(n, dtype=bool)
+    for i in range(turn_window, n - turn_window):
+        before = np.array([le[i] - le[i - turn_window], ln[i] - ln[i - turn_window]], dtype=np.float64)
+        after = np.array([le[i + turn_window] - le[i], ln[i + turn_window] - ln[i]], dtype=np.float64)
+        nb, na = float(np.linalg.norm(before)), float(np.linalg.norm(after))
+        if nb > 0.5 and na > 0.5 and float(np.dot(before, after) / (nb * na)) < math.cos(math.radians(110.0)):
+            gps_turn_centers.append(i)
+            gps_turn_candidate_mask[i] = True
+            is_turnaround[max(0, i - turn_window - 1):min(n, i + turn_window + 2)] = True
+
+    # Collapse contiguous course-reversal candidates to their local centre and
+    # exclude only that tiny core from rendering. Keep the wider region solely for
+    # segmentation/lag/smoothness boundaries.
+    reversal_idx = np.flatnonzero(gps_turn_candidate_mask)
+    if len(reversal_idx):
+        groups = np.split(reversal_idx, np.where(np.diff(reversal_idx) > 1)[0] + 1)
+        for group in groups:
+            center = int(round(float(np.median(group))))
+            render_exclude_mask[max(0, center - 1):min(n, center + 2)] = True
+
+    # 1-frame buffer around both yaw-detected and GPS-detected turnaround regions.
     near_turn = is_turnaround.copy()
     if n > 1:
         near_turn[1:] |= is_turnaround[:-1]
         near_turn[:-1] |= is_turnaround[1:]
+    print(
+        f"      Trajectory segmentation: {len(gps_turn_centers)} GPS course reversal(s), "
+        f"{int(near_turn.sum())} turnaround/transition frame(s) excluded from smoothness priors.",
+        flush=True,
+    )
 
     uh_e, uh_n = compute_unit_headings(le, ln, yaw, is_turnaround)
     along_track_lag_m, lag_mad_zero, lag_mad_best = estimate_along_track_lag_m(
@@ -916,19 +1008,6 @@ def main() -> None:
                 wallis_cache_mem[idx_] = u8_opt
 
     coords_en = np.column_stack([le, ln])
-    max_fp = float(max(math.hypot((cx / fx) * a, (cy / fy) * a) for a in alt))
-    tree = cKDTree(coords_en)
-    cand_pairs = []
-    seen_p = set()
-    for i in range(n):
-        idxs = [j for j in tree.query_ball_point(coords_en[i], r=max_fp * 1.9) if j > i]
-        idxs.sort(key=lambda j: (0 if j == i + 1 else 1, float(np.hypot(le[j] - le[i], ln[j] - ln[i]))))
-        for j in idxs[:6]:
-            key = (i, j)
-            if key not in seen_p:
-                seen_p.add(key)
-                cand_pairs.append(key)
-
     r_c2ws_init = [build_r_c2w(yaw[i], pitch[i], roll[i]) for i in range(n)]
 
     def _proj_norm_world(i_idx: int, pts_n: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -936,43 +1015,126 @@ def main() -> None:
         t = -alt[i_idx] / np.minimum(dirs[:, 2], -1e-4)
         return le[i_idx] + dirs[:, 0] * t, ln[i_idx] + dirs[:, 1] * t
 
+    # Project each image's undistorted sensor boundary to the local ground plane.
+    # This gives a sensor/altitude/attitude-aware candidate graph instead of a fixed
+    # GPS-centre radius and six-neighbour truncation.
+    corners_norm_match = undistort_norm_np(
+        np.array([[0, 0], [fw - 1, 0], [fw - 1, fh - 1], [0, fh - 1]], dtype=np.float64),
+        cx, cy, fx, fy, bc,
+    )
+    footprints = []
+    for frame_idx in range(n):
+        f_e, f_n = _proj_norm_world(frame_idx, corners_norm_match)
+        footprints.append(np.column_stack([f_e, f_n]))
+    cand_pairs, candidate_graph_metrics = build_footprint_candidates(
+        footprints, coords_en,
+        max_neighbors=args.max_pairs_per_image,
+        min_overlap_fraction=args.min_footprint_overlap,
+    )
+    footprint_diagonals = np.asarray([
+        max(float(np.linalg.norm(p[0] - p[2])), float(np.linalg.norm(p[1] - p[3])))
+        for p in footprints
+    ], dtype=np.float64)
+    median_footprint_diagonal_m = float(np.median(footprint_diagonals))
+    # Adapt the coarse world-coordinate gate to sensor footprint and measured GPS
+    # jitter. This gate only keeps plausible matches; robust image geometry and
+    # pairwise world residual checks remain the actual acceptance tests.
+    if n >= 3:
+        triplet_idx = np.arange(1, n - 1)
+        triplet_idx = triplet_idx[
+            ~(is_turnaround[triplet_idx - 1] | is_turnaround[triplet_idx] | is_turnaround[triplet_idx + 1])
+        ]
+        if len(triplet_idx) >= 20:
+            gps_dd = coords_en[triplet_idx - 1] - 2.0 * coords_en[triplet_idx] + coords_en[triplet_idx + 1]
+            gps_dd_center = np.median(gps_dd, axis=0)
+            gps_sigma_xy_match = float(
+                1.4826 * np.median(np.linalg.norm(gps_dd - gps_dd_center, axis=1)) / math.sqrt(6.0)
+            )
+        else:
+            gps_sigma_xy_match = 0.5
+    else:
+        gps_sigma_xy_match = 0.5
+    effective_gps_gate_m = float(min(
+        12.0,
+        max(args.gps_gate_m, 0.08 * median_footprint_diagonal_m, 0.5 + 3.0 * gps_sigma_xy_match),
+    ))
+    pair_mad_limit_m = float(min(1.0, max(0.30, 0.015 * median_footprint_diagonal_m)))
+    print(
+        f"      Footprint graph: {len(cand_pairs)} candidate pairs "
+        f"({candidate_graph_metrics['projected_overlap_pairs']} projected overlaps, "
+        f"{candidate_graph_metrics['fallback_pairs']} telemetry fallbacks); "
+        f"min overlap={args.min_footprint_overlap:.1%}, adaptive world gate={effective_gps_gate_m:.2f} m.",
+        flush=True,
+    )
+
     def _match_one_pair(pair):
         i, j = pair
         di, dj = descs[i], descs[j]
         if di is None or dj is None or len(di) < 15 or len(dj) < 15:
             return None
-        knn = _get_thread_bf().knnMatch(di, dj, k=2)
-        pi, pj, ui, uj = [], [], [], []
+        bf = _get_thread_bf()
+        knn = bf.knnMatch(di, dj, k=2)
+        # Mutual nearest-neighbour agreement reduces one-way repeated-row aliases.
+        reverse_best = {int(m.queryIdx): int(m.trainIdx) for m in bf.match(dj, di)}
+        pi, pj, ui, uj, match_quality = [], [], [], [], []
         for pr in knn:
-            if len(pr) == 2 and pr[0].distance < 0.72 * pr[1].distance:
+            if (
+                len(pr) == 2 and pr[0].distance < 0.72 * pr[1].distance and
+                reverse_best.get(int(pr[0].trainIdx)) == int(pr[0].queryIdx)
+            ):
                 pi.append(kps_norm[i][pr[0].queryIdx])
                 pj.append(kps_norm[j][pr[0].trainIdx])
                 ui.append(kps_px[i][pr[0].queryIdx])
                 uj.append(kps_px[j][pr[0].trainIdx])
+                match_quality.append(float(pr[0].distance))
         if len(pi) < 12:
             return None
-        pi, pj = np.array(pi, dtype=np.float64), np.array(pj, dtype=np.float64)
-        ui, uj = np.array(ui, dtype=np.float64), np.array(uj, dtype=np.float64)
+        pi, pj = np.asarray(pi, dtype=np.float64), np.asarray(pj, dtype=np.float64)
+        ui, uj = np.asarray(ui, dtype=np.float64), np.asarray(uj, dtype=np.float64)
+        match_quality = np.asarray(match_quality, dtype=np.float64)
         wi_e, wi_n = _proj_norm_world(i, pi)
         wj_e, wj_n = _proj_norm_world(j, pj)
-        gate = np.hypot(wi_e - wj_e, wi_n - wj_n) <= args.gps_gate_m
-        if int(gate.sum()) < 10:
+        gate = np.hypot(wi_e - wj_e, wi_n - wj_n) <= effective_gps_gate_m
+        if int(gate.sum()) < 12:
             return None
-        pi, pj, ui, uj = pi[gate], pj[gate], ui[gate], uj[gate]
-        M, inl = cv2.estimateAffinePartial2D(
-            pi.astype(np.float32), pj.astype(np.float32),
-            method=cv2.RANSAC, ransacReprojThreshold=0.015,
-        )
-        if M is None or inl is None or int(inl.sum()) < 10:
+        pi, pj, ui, uj, match_quality = pi[gate], pj[gate], ui[gate], uj[gate], match_quality[gate]
+        # Perspective-aware planar verification with a pixel-scaled MAGSAC threshold.
+        # Fall back to RANSAC on OpenCV builds lacking USAC/MAGSAC support.
+        homography_method = getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
+        homography_threshold = 3.0 / max(1.0, 0.5 * (fx + fy))
+        try:
+            M, inl = cv2.findHomography(
+                pi.astype(np.float32), pj.astype(np.float32),
+                method=homography_method, ransacReprojThreshold=homography_threshold,
+                maxIters=3000, confidence=0.999,
+            )
+        except (cv2.error, TypeError):
+            M, inl = cv2.findHomography(
+                pi.astype(np.float32), pj.astype(np.float32),
+                method=cv2.RANSAC, ransacReprojThreshold=homography_threshold,
+                maxIters=3000, confidence=0.999,
+            )
+        if M is None or inl is None or int(inl.sum()) < 12:
             return None
         mask = inl.ravel() == 1
-        pi_in, pj_in, ui_in, uj_in = pi[mask], pj[mask], ui[mask], uj[mask]
+        if int(mask.sum()) < 12 or float(mask.mean()) < 0.12:
+            return None
+        pi_in, pj_in = pi[mask], pj[mask]
+        ui_in, uj_in = ui[mask], uj[mask]
+        q_in = match_quality[mask]
+        if min(float(np.ptp(ui_in[:, 0])), float(np.ptp(ui_in[:, 1]))) < 8.0:
+            return None
+        # Check the fitted homography itself in pixel units before ground projection.
+        h_pred = cv2.perspectiveTransform(pi_in.reshape(-1, 1, 2).astype(np.float32), M).reshape(-1, 2)
+        h_err_px = np.hypot((h_pred[:, 0] - pj_in[:, 0]) * fx, (h_pred[:, 1] - pj_in[:, 1]) * fy)
+        if float(np.median(h_err_px)) > 2.5 or float(np.percentile(h_err_px, 90)) > 5.0:
+            return None
         wi_e, wi_n = _proj_norm_world(i, pi_in)
         wj_e, wj_n = _proj_norm_world(j, pj_in)
         de_m, dn_m = float(np.median(wi_e - wj_e)), float(np.median(wi_n - wj_n))
         mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
         periodic_risk = detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n)
-        if periodic_risk or mad > 0.30 or math.hypot(de_m, dn_m) > args.gps_gate_m:
+        if periodic_risk or mad > pair_mad_limit_m or math.hypot(de_m, dn_m) > effective_gps_gate_m:
             return None
         # Compute inter-frame temperature differences at matched tie points (Section 2)
         ri, rj = get_raw_frame(i), get_raw_frame(j)
@@ -980,13 +1142,36 @@ def main() -> None:
         tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
         t_ok = np.isfinite(ti_vals) & np.isfinite(tj_vals) & (ti_vals > NODATA + 1.0) & (tj_vals > NODATA + 1.0)
         tdiffs = np.abs(ti_vals[t_ok] - tj_vals[t_ok]) if t_ok.any() else np.zeros(0, dtype=np.float32)
-        stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
-        ti_s = ti_vals[::stride].astype(np.float64)
-        tj_s = tj_vals[::stride].astype(np.float64)
+        sample_uv = 0.5 * (
+            np.column_stack([ui_in[:, 0] / max(fw, 1), ui_in[:, 1] / max(fh, 1)]) +
+            np.column_stack([uj_in[:, 0] / max(fw, 1), uj_in[:, 1] / max(fh, 1)])
+        )
+        sample_idx = spatially_distributed_indices(
+            sample_uv, q_in, max_points=max(4, int(args.ties_per_pair))
+        )
+        ti_s = ti_vals[sample_idx].astype(np.float64)
+        tj_s = tj_vals[sample_idx].astype(np.float64)
         ts_ok = np.isfinite(ti_s) & np.isfinite(tj_s) & (ti_s > NODATA + 1.0) & (tj_s > NODATA + 1.0)
         ts_diff = np.where(ts_ok, ti_s - tj_s, 0.0)
-        sp_dist = evaluate_pair_spatial_distribution(ui_in, fw, fh)
-        return i, j, pi_in[::stride], pj_in[::stride], tdiffs, ts_diff, sp_dist
+        sp_dist_i = evaluate_pair_spatial_distribution(ui_in, fw, fh)
+        sp_dist_j = evaluate_pair_spatial_distribution(uj_in, fw, fh)
+        # Accept genuinely narrow overlap, but reject point clusters and one-dimensional
+        # repeated-row aliases. Both image coordinate systems must show support.
+        if (
+            min(sp_dist_i["grid_cells_covered"], sp_dist_j["grid_cells_covered"]) < 3 or
+            min(sp_dist_i["quadrants_covered"], sp_dist_j["quadrants_covered"]) < 2 or
+            min(sp_dist_i["collinearity_ratio"], sp_dist_j["collinearity_ratio"]) < 0.015
+        ):
+            return None
+        sp_dist = {
+            "image_i": sp_dist_i,
+            "image_j": sp_dist_j,
+            "quadrants_covered": int(min(sp_dist_i["quadrants_covered"], sp_dist_j["quadrants_covered"])),
+            "grid_cells_covered": int(min(sp_dist_i["grid_cells_covered"], sp_dist_j["grid_cells_covered"])),
+            "collinearity_ratio": float(min(sp_dist_i["collinearity_ratio"], sp_dist_j["collinearity_ratio"])),
+            "well_distributed": bool(sp_dist_i["well_distributed"] and sp_dist_j["well_distributed"]),
+        }
+        return i, j, pi_in[sample_idx], pj_in[sample_idx], tdiffs, ts_diff, sp_dist
 
     tie_i_l, tie_j_l, tie_pi_l, tie_pj_l, tdiff_l, tsigned_l = [], [], [], [], [], []
     edge_pairs: list[tuple[int, int]] = []
@@ -1047,37 +1232,59 @@ def main() -> None:
                 pj = undistort_norm_np(mk1, cx, cy, fx, fy, bc)
                 wi_e, wi_n = _proj_norm_world(i, pi)
                 wj_e, wj_n = _proj_norm_world(j, pj)
-                gate = np.hypot(wi_e - wj_e, wi_n - wj_n) <= args.gps_gate_m
+                gate = np.hypot(wi_e - wj_e, wi_n - wj_n) <= effective_gps_gate_m
                 if int(gate.sum()) < 10:
                     continue
                 pi, pj, ui_in, uj_in = pi[gate], pj[gate], mk0[gate], mk1[gate]
-                M, inl = cv2.estimateAffinePartial2D(
-                    pi.astype(np.float32), pj.astype(np.float32),
-                    method=cv2.RANSAC, ransacReprojThreshold=0.015,
-                )
-                if M is None or inl is None or int(inl.sum()) < 10:
+                homography_method = getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
+                homography_threshold = 3.0 / max(1.0, 0.5 * (fx + fy))
+                try:
+                    M, inl = cv2.findHomography(
+                        pi.astype(np.float32), pj.astype(np.float32),
+                        method=homography_method, ransacReprojThreshold=homography_threshold,
+                        maxIters=3000, confidence=0.999,
+                    )
+                except (cv2.error, TypeError):
+                    M, inl = cv2.findHomography(
+                        pi.astype(np.float32), pj.astype(np.float32),
+                        method=cv2.RANSAC, ransacReprojThreshold=homography_threshold,
+                        maxIters=3000, confidence=0.999,
+                    )
+                if M is None or inl is None or int(inl.sum()) < 12:
                     continue
                 mask = inl.ravel() == 1
+                if int(mask.sum()) < 12 or float(mask.mean()) < 0.12:
+                    continue
                 pi_in, pj_in, ui_in, uj_in = pi[mask], pj[mask], ui_in[mask], uj_in[mask]
+                h_pred = cv2.perspectiveTransform(pi_in.reshape(-1, 1, 2).astype(np.float32), M).reshape(-1, 2)
+                h_err_px = np.hypot((h_pred[:, 0] - pj_in[:, 0]) * fx, (h_pred[:, 1] - pj_in[:, 1]) * fy)
+                if float(np.median(h_err_px)) > 2.5 or float(np.percentile(h_err_px, 90)) > 5.0:
+                    continue
                 wi_e, wi_n = _proj_norm_world(i, pi_in)
                 wj_e, wj_n = _proj_norm_world(j, pj_in)
                 de_m, dn_m = float(np.median(wi_e - wj_e)), float(np.median(wi_n - wj_n))
                 mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
-                if detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n) or mad > 0.30:
+                if (
+                    detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n) or
+                    mad > pair_mad_limit_m or math.hypot(de_m, dn_m) > effective_gps_gate_m
+                ):
                     continue
                 ri, rj = get_raw_frame(i), get_raw_frame(j)
                 ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
-                stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
-                for p1, p2 in zip(pi_in[::stride], pj_in[::stride]):
+                sample_idx = spatially_distributed_indices(
+                    ui_in, np.zeros(len(ui_in), dtype=np.float64),
+                    max_points=max(4, int(args.ties_per_pair))
+                )
+                for p1, p2 in zip(pi_in[sample_idx], pj_in[sample_idx]):
                     tie_i_l.append(i)
                     tie_j_l.append(j)
                     tie_pi_l.append(p1)
                     tie_pj_l.append(p2)
                 t_ok = np.isfinite(ti_vals) & np.isfinite(tj_vals) & (ti_vals > NODATA + 1.0) & (tj_vals > NODATA + 1.0)
                 tdiff_l.append(np.abs(ti_vals[t_ok] - tj_vals[t_ok]) if t_ok.any() else np.zeros(0, dtype=np.float32))
-                ti_s = ti_vals[::stride].astype(np.float64)
-                tj_s = tj_vals[::stride].astype(np.float64)
+                ti_s = ti_vals[sample_idx].astype(np.float64)
+                tj_s = tj_vals[sample_idx].astype(np.float64)
                 ts_ok = np.isfinite(ti_s) & np.isfinite(tj_s) & (ti_s > NODATA + 1.0) & (tj_s > NODATA + 1.0)
                 tsigned_l.append(np.where(ts_ok, ti_s - tj_s, 0.0))
                 edge_pairs.append((i, j))
@@ -1169,14 +1376,64 @@ def main() -> None:
     x0[idx_pb] = init_pb_rad
     x0[idx_rb] = init_rb_rad
 
-    w_pos_f = np.where(near_turn | (deg <= 3), 3.20, 1.20)
-    w_yaw_f = np.where(near_turn | (deg <= 3), 6.5, 3.0)
-    w_scale_global = 8.0
-    w_alt_drift = 16.0
-    w_boresight = 18.0
+    # Trust the telemetry enough to prevent tie-point overfit, while allowing a
+    # smooth correction where the image network provides stronger local evidence.
+    # Coarse GPS anchors: image ties refine the track, while the local correction
+    # smoothness and adaptive trust region prevent it from bending between frames.
+    w_pos_f = np.where(near_turn | (deg <= 3), 1.20, 0.65)
+    w_yaw_f = np.where(near_turn | (deg <= 3), 4.0, 2.5)
+    w_scale_global = 12.0
+    w_alt_drift = 18.0
+    w_boresight = 24.0
     seq_prev = np.array([i - 1 for i in range(1, n) if not is_turnaround[i] and not is_turnaround[i - 1]], dtype=np.int32)
     seq_curr = seq_prev + 1
-    w_yaw_smooth = 4.0
+    # Smooth only the *corrections relative to the source trajectory*. This preserves
+    # genuine curved flight paths while suppressing frame-to-frame pose bending. near_turn
+    # is derived from the current dataset's telemetry; no line count or frames-per-line
+    # assumptions are made, and constraints never bridge detected turnarounds.
+    smooth_triplets = np.asarray(
+        [(i - 1, i, i + 1) for i in range(1, n - 1)
+         if not (near_turn[i - 1] or near_turn[i] or near_turn[i + 1])],
+        dtype=np.int32,
+    ).reshape(-1, 3)
+    w_yaw_smooth = 6.0
+    w_xy_curve_smooth = 10.0
+    w_xy_rate_smooth = 0.45
+
+    def _robust_sigma(values: np.ndarray) -> float:
+        values = np.asarray(values, dtype=np.float64)
+        if values.size == 0:
+            return float("nan")
+        med = float(np.median(values))
+        return float(1.4826 * np.median(np.abs(values - med)))
+
+    if len(smooth_triplets) >= 20:
+        tri_a, tri_b, tri_c = smooth_triplets.T
+        d2_gps_e = le[tri_a] - 2.0 * le[tri_b] + le[tri_c]
+        d2_gps_n = ln[tri_a] - 2.0 * ln[tri_b] + ln[tri_c]
+        gps_sigma_e = _robust_sigma(d2_gps_e) / math.sqrt(6.0)
+        gps_sigma_n = _robust_sigma(d2_gps_n) / math.sqrt(6.0)
+        gps_sigma_xy = float(math.hypot(gps_sigma_e, gps_sigma_n))
+        d2_heading = np.arctan2(
+            np.sin(yaw_rad[tri_a] - 2.0 * yaw_rad[tri_b] + yaw_rad[tri_c]),
+            np.cos(yaw_rad[tri_a] - 2.0 * yaw_rad[tri_b] + yaw_rad[tri_c]),
+        )
+        heading_sigma_deg = math.degrees(_robust_sigma(d2_heading) / math.sqrt(6.0))
+    else:
+        gps_sigma_xy, heading_sigma_deg = 0.75, 0.5
+    median_agl_m = max(1.0, float(np.median(np.abs(alt))))
+    # Estimate the image's ground-footprint diagonal from this run's calibrated /
+    # nominal intrinsics. This scales the correction trust region across sensor sizes,
+    # lens FOVs and flight altitudes rather than using an M17-specific metre limit.
+    camera_footprint_diagonal_m = 2.0 * median_agl_m * math.hypot(
+        fw / (2.0 * max(float(fx), 1.0)), fh / (2.0 * max(float(fy), 1.0))
+    )
+    position_limit_ceiling_m = max(1.5, min(8.0, 0.12 * median_agl_m))
+    max_position_adjustment_m = float(np.clip(
+        max(0.03 * camera_footprint_diagonal_m, 0.35 + 3.0 * gps_sigma_xy),
+        0.75, position_limit_ceiling_m,
+    ))
+    max_yaw_adjustment_deg = float(np.clip(0.50 + 3.0 * heading_sigma_deg, 2.0, 5.0))
     d_gps_yaw = np.arctan2(
         np.sin(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
         np.cos(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
@@ -1227,12 +1484,24 @@ def main() -> None:
                 dy_s = params[3 * seq_curr + 2] - params[3 * seq_prev + 2]
                 d_opt = np.arctan2(np.sin(dy_s), np.cos(dy_s))
                 r_ys = w_yaw_smooth * np.arctan2(np.sin(d_opt - d_gps_yaw), np.cos(d_opt - d_gps_yaw))
-                return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_glob, r_ys])
-            return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_glob])
+            else:
+                r_ys = np.zeros(0, dtype=np.float64)
+
+            # Second-difference regularisation acts on pose corrections, not the
+            # GPS path itself; adjacent-difference regularisation limits slow drift.
+            corr_e = params[0 : 3 * n : 3] - le
+            corr_n = params[1 : 3 * n : 3] - ln
+            tri_a, tri_b, tri_c = smooth_triplets.T if len(smooth_triplets) else (np.zeros(0, dtype=np.int32),) * 3
+            r_es = w_xy_curve_smooth * (corr_e[tri_a] - 2.0 * corr_e[tri_b] + corr_e[tri_c])
+            r_ns = w_xy_curve_smooth * (corr_n[tri_a] - 2.0 * corr_n[tri_b] + corr_n[tri_c])
+            r_erate = w_xy_rate_smooth * (corr_e[seq_curr] - corr_e[seq_prev])
+            r_nrate = w_xy_rate_smooth * (corr_n[seq_curr] - corr_n[seq_prev])
+            return np.concatenate([r_tie, r_pe, r_pn, r_yw, r_glob, r_ys, r_es, r_ns, r_erate, r_nrate])
 
         m_tie = 2 * len(ti)
         m_ys = len(seq_prev)
-        sp = lil_matrix((m_tie + 3 * n + 4 + m_ys, n_params), dtype=np.int8)
+        m_trip = len(smooth_triplets)
+        sp = lil_matrix((m_tie + 3 * n + 4 + m_ys + 2 * m_trip + 2 * m_ys, n_params), dtype=np.int8)
         rows_idx = np.arange(len(ti))
         for k in range(3):
             sp[2 * rows_idx, 3 * ti + k] = 1
@@ -1250,8 +1519,29 @@ def main() -> None:
         for k_s in range(m_ys):
             sp[base_ys + k_s, 3 * seq_prev[k_s] + 2] = 1
             sp[base_ys + k_s, 3 * seq_curr[k_s] + 2] = 1
+        base_xy_curve = base_ys + m_ys
+        for k_s, (a, b, c) in enumerate(smooth_triplets):
+            sp[base_xy_curve + k_s, 3 * a] = 1
+            sp[base_xy_curve + k_s, 3 * b] = 1
+            sp[base_xy_curve + k_s, 3 * c] = 1
+            sp[base_xy_curve + m_trip + k_s, 3 * a + 1] = 1
+            sp[base_xy_curve + m_trip + k_s, 3 * b + 1] = 1
+            sp[base_xy_curve + m_trip + k_s, 3 * c + 1] = 1
+        base_xy_rate = base_xy_curve + 2 * m_trip
+        for k_s in range(m_ys):
+            sp[base_xy_rate + k_s, 3 * seq_prev[k_s]] = 1
+            sp[base_xy_rate + k_s, 3 * seq_curr[k_s]] = 1
+            sp[base_xy_rate + m_ys + k_s, 3 * seq_prev[k_s] + 1] = 1
+            sp[base_xy_rate + m_ys + k_s, 3 * seq_curr[k_s] + 1] = 1
         lb = np.full(n_params, -np.inf)
         ub = np.full(n_params, np.inf)
+        lb[0 : 3 * n : 3] = le - max_position_adjustment_m
+        ub[0 : 3 * n : 3] = le + max_position_adjustment_m
+        lb[1 : 3 * n : 3] = ln - max_position_adjustment_m
+        ub[1 : 3 * n : 3] = ln + max_position_adjustment_m
+        yaw_adjustment_rad = math.radians(max_yaw_adjustment_deg)
+        lb[2 : 3 * n : 3] = yaw_rad - yaw_adjustment_rad
+        ub[2 : 3 * n : 3] = yaw_rad + yaw_adjustment_rad
         lb[idx_sg], ub[idx_sg] = 0.88, 1.15
         lb[idx_dalt], ub[idx_dalt] = -0.12, 0.12
         lb[idx_pb], ub[idx_pb] = math.radians(-6.0), math.radians(6.0)
@@ -1326,7 +1616,19 @@ def main() -> None:
         else:
             print(f"[warn] Only {len(tie_i)} tie point(s) (< 10); skipping BA — alignment error not measured.", flush=True)  # no false accuracy
         global_scale, altitude_drift_frac, pitch_boresight_deg, roll_boresight_deg, centers, yaws_opt, pitch_opt, roll_opt, r_c2ws = _unpack_poses(opt3)
-        if args.ba_mode == "6dof" and len(ba_tie_i) >= 10:
+        base_ba_median = float(np.median(err1)) if len(err1) else float("inf")
+        base_ba_p90 = float(np.percentile(err1, 90)) if len(err1) else float("inf")
+        auto_needs_6dof = (
+            args.ba_mode == "auto" and len(ba_tie_i) >= 10 and
+            np.isfinite(base_ba_p90) and base_ba_p90 > max(0.10, 1.5 * args.gsd)
+        )
+        run_6dof = args.ba_mode == "6dof" or auto_needs_6dof
+        if run_6dof and len(ba_tie_i) >= 10:
+            print(
+                f"      6-DOF refinement requested (mode={args.ba_mode}, "
+                f"3-DOF p90={base_ba_p90:.3f} m).",
+                flush=True,
+            )
             res6 = solve_6dof_bundle_adjustment(
                 le, ln, alt, yaw, pitch, roll,
                 ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj,
@@ -1334,14 +1636,40 @@ def main() -> None:
                 init_centers=centers, init_yaws_deg=yaws_opt,
                 init_pitch_deg=pitch_opt, init_roll_deg=roll_opt,
                 max_nfev=20, prune_outliers=False,
+                max_position_adjustment_m=max_position_adjustment_m,
+                max_yaw_adjustment_deg=max_yaw_adjustment_deg,
             )
-            if np.isfinite(res6["err1"]).all() and (len(err1) == 0 or float(np.median(res6["err1"])) <= float(np.median(err1)) * 1.05):
+            candidate6 = np.asarray(res6["err1"], dtype=np.float64)
+            candidate6_median = float(np.median(candidate6)) if len(candidate6) else float("inf")
+            candidate6_p90 = float(np.percentile(candidate6, 90)) if len(candidate6) else float("inf")
+            finite6 = len(candidate6) == len(ba_tie_i) and np.isfinite(candidate6).all()
+            # Reject a lower median obtained by damaging the long tail. The 6-DOF
+            # result is accepted only when both robust median and p90 remain bounded
+            # and at least one improves materially.
+            median_bounded = candidate6_median <= max(base_ba_median * 1.05, base_ba_median + 0.01)
+            p90_bounded = candidate6_p90 <= max(base_ba_p90 * 1.08, base_ba_p90 + 0.02)
+            materially_better = (
+                candidate6_median < base_ba_median * 0.99 or
+                candidate6_p90 < base_ba_p90 * 0.95
+            )
+            if finite6 and median_bounded and p90_bounded and materially_better:
                 centers = res6["centers"]
                 yaws_opt, pitch_opt, roll_opt = res6["yaws_deg"], res6["pitch_deg"], res6["roll_deg"]
                 r_c2ws = [build_r_c2w(yaws_opt[i], pitch_opt[i], roll_opt[i]) for i in range(n)]
-                err1 = res6["err1"]
+                err1 = candidate6
                 ba_6dof_used = True
-                print(f"      Per-frame 6-DOF BA refined ({res6['nfev']} evals): med={np.median(err1)*100:.2f} cm", flush=True)
+                print(
+                    f"      Accepted per-frame 6-DOF BA ({res6['nfev']} evals): "
+                    f"med={candidate6_median*100:.2f} cm, p90={candidate6_p90*100:.2f} cm.",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"      Rejected 6-DOF update; retained 3-DOF solution "
+                    f"(candidate med={candidate6_median*100:.2f} cm, "
+                    f"p90={candidate6_p90*100:.2f} cm).",
+                    flush=True,
+                )
 
     # Reuse accepted ties/solved poses for external DEM or sparse 3D surface; then run Stage-3 surface-coupled BA refinement.
     t_surface = time.time()
@@ -1358,9 +1686,59 @@ def main() -> None:
             p6[3::6] = np.radians(yaws_opt)
             p6[4::6] = np.radians(pitch_opt)
             p6[5::6] = np.radians(roll_opt)
-            from ba_6dof import _project_6dof_np
             return _project_6dof_np(p6, idx, pts)
         return project_enu(opt3, idx, pts)
+
+    # Metashape-style confidence-gated shared-camera self-calibration.
+    self_calibration_info = {"attempted": False, "accepted": False, "status": "not_requested"}
+    if args.self_calibration and args.geometry_backend != "colmap" and dewarp_cal is None and len(tie_i) >= 500 and args.ba_mode != "3dof":
+        self_calibration_info = estimate_shared_camera_calibration(
+            tie_i, tie_j, tie_pi, tie_pj, fx=fx, fy=fy, cx=cx, cy=cy, coeffs=bc,
+            centers=centers, yaws_deg=yaws_opt, pitch_deg=pitch_opt, roll_deg=roll_opt,
+            image_width=fw, image_height=fh,
+            observability_pitch_deg=pitch, observability_roll_deg=roll)
+        print("      Camera self-calibration: " + str(self_calibration_info.get("status")), flush=True)
+        if self_calibration_info.get("accepted"):
+            old_intrinsics = (fx, fy, cx, cy, bc)
+            old_poses = (centers.copy(), yaws_opt.copy(), pitch_opt.copy(), roll_opt.copy(), list(r_c2ws))
+            old_err = np.asarray(err1, dtype=np.float64).copy()
+            old_ba_ties = (ba_tie_pi.copy(), ba_tie_pj.copy())
+            old_all_ties = (tie_pi.copy(), tie_pj.copy())
+            calibrated_pi = np.asarray(self_calibration_info.pop("tie_pi"), dtype=np.float64)
+            calibrated_pj = np.asarray(self_calibration_info.pop("tie_pj"), dtype=np.float64)
+            fx, fy = float(self_calibration_info["fx_px"]), float(self_calibration_info["fy_px"])
+            cx, cy = float(self_calibration_info["cx_px"]), float(self_calibration_info["cy_px"])
+            bc = BrownConradyCoeffs(**self_calibration_info["coeffs"])
+            tie_pi, tie_pj = calibrated_pi, calibrated_pj
+            if len(ba_tie_i) == len(tie_i):
+                ba_tie_pi, ba_tie_pj = tie_pi, tie_pj
+            else:
+                ba_tie_pi, ba_tie_pj = tie_pi[keep], tie_pj[keep]
+            res_cal = solve_6dof_bundle_adjustment(
+                le, ln, alt, yaw, pitch, roll, ba_tie_i, ba_tie_j, ba_tie_pi, ba_tie_pj,
+                near_turn, is_turnaround, deg, init_centers=centers, init_yaws_deg=yaws_opt,
+                init_pitch_deg=pitch_opt, init_roll_deg=roll_opt, max_nfev=16, prune_outliers=False,
+                max_position_adjustment_m=max_position_adjustment_m, max_yaw_adjustment_deg=max_yaw_adjustment_deg)
+            new_err = np.asarray(res_cal["err1"], dtype=np.float64)
+            new_med = float(np.median(new_err)) if len(new_err) else float("inf")
+            new_p90 = float(np.percentile(new_err, 90)) if len(new_err) else float("inf")
+            old_med = float(np.median(old_err)) if len(old_err) else float("inf")
+            old_p90 = float(np.percentile(old_err, 90)) if len(old_err) else float("inf")
+            if len(new_err) == len(ba_tie_i) and np.isfinite(new_err).all() and new_med <= max(old_med * 1.01, old_med + 0.005) and new_p90 <= max(old_p90 * 1.02, old_p90 + 0.01):
+                centers = res_cal["centers"]
+                yaws_opt, pitch_opt, roll_opt = res_cal["yaws_deg"], res_cal["pitch_deg"], res_cal["roll_deg"]
+                r_c2ws = [build_r_c2w(yaws_opt[i], pitch_opt[i], roll_opt[i]) for i in range(n)]
+                err1 = new_err
+                ba_6dof_used = True
+                fx_source += " + per-flight self-calibration"
+                self_calibration_info.update({"pose_refinement_accepted": True, "pose_refinement_median_m": new_med, "pose_refinement_p90_m": new_p90})
+            else:
+                fx, fy, cx, cy, bc = old_intrinsics
+                centers, yaws_opt, pitch_opt, roll_opt, r_c2ws = old_poses
+                err1 = old_err
+                ba_tie_pi, ba_tie_pj = old_ba_ties
+                tie_pi, tie_pj = old_all_ties
+                self_calibration_info.update({"accepted": False, "status": "pose_refinement_rejected", "pose_refinement_candidate_median_m": new_med, "pose_refinement_candidate_p90_m": new_p90})
 
     if ext_dem is not None:
         if args.geometry_backend != "colmap" and len(err1) > 0 and len(ba_tie_i) >= 10:
@@ -1374,6 +1752,8 @@ def main() -> None:
                         near_turn, is_turnaround, deg, z_ground=z_tie,
                         init_centers=centers, init_yaws_deg=yaws_opt, init_pitch_deg=pitch_opt, init_roll_deg=roll_opt,
                         max_nfev=14, prune_outliers=False,
+                        max_position_adjustment_m=max_position_adjustment_m,
+                        max_yaw_adjustment_deg=max_yaw_adjustment_deg,
                     )
                     if np.isfinite(res_s3["err1"]).all() and float(np.median(res_s3["err1"])) <= float(np.median(err1)) * 1.05:
                         centers, yaws_opt, pitch_opt, roll_opt = res_s3["centers"], res_s3["yaws_deg"], res_s3["pitch_deg"], res_s3["roll_deg"]
@@ -1413,6 +1793,8 @@ def main() -> None:
                             near_turn, is_turnaround, deg, z_ground=z_tie,
                             init_centers=centers, init_yaws_deg=yaws_opt, init_pitch_deg=pitch_opt, init_roll_deg=roll_opt,
                             max_nfev=14, prune_outliers=False,
+                        max_position_adjustment_m=max_position_adjustment_m,
+                        max_yaw_adjustment_deg=max_yaw_adjustment_deg,
                         )
                         if np.isfinite(res_s3["err1"]).all() and float(np.median(res_s3["err1"])) <= float(np.median(err1)) * 1.05:
                             centers, yaws_opt, pitch_opt, roll_opt = res_s3["centers"], res_s3["yaws_deg"], res_s3["pitch_deg"], res_s3["roll_deg"]
@@ -1512,6 +1894,14 @@ def main() -> None:
             "accepted_tie_count": int(tie_incidence[frame_idx]),
             "rendered": bool(not (bool((~near_turn).any()) and near_turn[frame_idx])),
         })
+    # Feature descriptors/keypoint arrays are no longer needed after their counts
+    # have been copied into the report rows. Release them before raster rendering.
+    descs.clear()
+    kps_norm.clear()
+    kps_px.clear()
+    del descs, kps_norm, kps_px
+    gc.collect()
+
     residual_for_ties = err1 if len(err1) == len(ba_tie_i) else np.array([], dtype=np.float64)
     report_tie_records = []
     if len(ba_tie_i):
@@ -1579,10 +1969,14 @@ def main() -> None:
         cx, cy, fx, fy, bc,
     )
     has_straight = bool((~near_turn).any())
-    render_indices = [i for i in range(n) if not (has_straight and near_turn[i])]
+    render_indices = [i for i in range(n) if not render_exclude_mask[i]]
     skipped_turnarounds = n - len(render_indices)
     if skipped_turnarounds > 0:
-        print(f"      Skipping {skipped_turnarounds} turnaround/transition frame(s) in render for clean borders.", flush=True)
+        print(
+            f"      Excluding only {skipped_turnarounds} central turn frame(s) from rendering; "
+            "the wider transition zone remains available for coverage.",
+            flush=True,
+        )
 
     boxes = []
     for i in range(n):
@@ -1877,6 +2271,11 @@ def main() -> None:
                 errs = np.abs(meas[yk[ok_b], xk[ok_b]] - raw[iv[ok_b], iu[ok_b]])
                 indep_max_err = max(indep_max_err, float(errs.max()))
                 indep_checked += int(ok_b.sum())
+    del ys_v, xs_v
+    try:
+        del ys_s, xs_s, fids
+    except UnboundLocalError:
+        pass
 
     # Narrow seam-collar display-only blend (fast OpenCV L2 DT + lock-free parallel tiles)
     collar_px = max(2, int(args.seam_blend_px))
@@ -2082,12 +2481,38 @@ def main() -> None:
             "k1": float(bc.k1), "k2": float(bc.k2), "p1": float(bc.p1), "p2": float(bc.p2), "k3": float(bc.k3),
             "calibration_date": cal_date,
         },
+        "camera_calibration_policy": {
+            "intrinsics_source": fx_source,
+            "dji_dewarp_data_present": bool(dewarp_cal is not None),
+            "stored_camera_profile_used": bool(learned_profile is not None),
+            "distortion_source": (
+                "DJI XMP DewarpData" if dewarp_cal is not None
+                else ("stored per-camera calibration profile" if learned_profile is not None and "k1" in learned_profile
+                      else ("per-flight self-calibrated radial k1" if self_calibration_info.get("accepted") and self_calibration_info.get("k1_released")
+                            else ("explicit manual k1" if abs(float(args.k1)) > 1e-12
+                                  else "conservative zero-distortion fallback")))
+            ),
+            "distortion_model": "Brown-Conrady k1,k2,p1,p2,k3",
+            "per_flight_intrinsics_self_calibration": bool(self_calibration_info.get("accepted")),
+            "per_flight_radial_self_calibration": bool(self_calibration_info.get("accepted") and self_calibration_info.get("k1_released")),
+            "per_flight_self_calibration": self_calibration_info,
+            "learned_focal_scale": float((learned_profile.get("fx_scale", 1.0) if learned_profile else 1.0) * self_calibration_info.get("focal_scale", 1.0)),
+            "self_calibration_note": (
+                "Shared focal scale and radial k1 are estimated from tie points only when held-out image pairs validate the change. "
+                "Unobservable distortion terms remain fixed rather than being guessed."
+            ),
+            "nominal_focal_length_warning": (
+                "Focal length derived from published diagonal FOV is nominal, not a measured camera calibration."
+                if dewarp_cal is None and spec_fx is not None else None
+            ),
+        },
         "source_code_sha256": {
             name: hashlib.sha256(path.read_bytes()).hexdigest()
             for name, path in {
                 "heliomap_pipeline.py": Path(__file__),
                 "geometry3d.py": Path(__file__).with_name("geometry3d.py"),
                 "camera_distortion.py": Path(__file__).with_name("camera_distortion.py"),
+                "camera_self_calibration.py": Path(__file__).with_name("camera_self_calibration.py"),
                 "thermal_qc.py": Path(__file__).with_name("thermal_qc.py"),
                 "geo_qa.py": Path(__file__).with_name("geo_qa.py"),
                 "compute_backend.py": Path(__file__).with_name("compute_backend.py"),
@@ -2136,8 +2561,20 @@ def main() -> None:
         "tie_network_edges": len(report_tie_records),
         "frames_quarantined": len(quar_entries),
         "connected_components": num_comps,
+        "overlap_candidate_graph": candidate_graph_metrics,
+        "effective_gps_gate_m": round(float(effective_gps_gate_m), 3),
+        "pair_world_residual_mad_limit_m": round(float(pair_mad_limit_m), 3),
         "tie_observations": int(len(tie_i)),
         "pruned_outlier_ties": pruned_ties,
+        "adaptive_pose_trust_region": {
+            "gps_sigma_xy_m": round(float(gps_sigma_xy), 4),
+            "heading_sigma_deg": round(float(heading_sigma_deg), 4),
+            "max_position_adjustment_m": round(float(max_position_adjustment_m), 3),
+            "max_yaw_adjustment_deg": round(float(max_yaw_adjustment_deg), 3),
+            "median_agl_m": round(float(median_agl_m), 2),
+            "camera_footprint_diagonal_m": round(float(camera_footprint_diagonal_m), 3),
+            "estimation_method": "robust MAD of non-turnaround GPS/heading second differences; camera-footprint-scaled floor and altitude-scaled ceiling",
+        },
         "global_scale": round(global_scale, 5),
         "altitude_drift_frac": round(altitude_drift_frac, 5),
         "pitch_boresight_deg": round(pitch_boresight_deg, 4),
@@ -2164,6 +2601,32 @@ def main() -> None:
     man_path = out_dir / "run_manifest.json"
     man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
+    # TIFFs and QA layers are now on disk. Release full-resolution rasters before
+    # COG conversion; otherwise several simultaneous float32/uint arrays can
+    # dominate peak memory for large orthomosaics.
+    del _render_tile
+    try:
+        del _blend_tile
+    except UnboundLocalError:
+        pass
+    del meas, blend, meas_corr, valid_mask, src_idx, cov
+    del valid_obs, unc_std, refl_prob_best, contam_mask, qc_status, sel_reason
+    del seam, dist_seam, in_collar
+    del best_cost, best_tier, had_refl_reject, last_cam_e, last_cam_n
+    del w_cnt, w_mean, w_m2, raw_cache_mem, wallis_cache_mem
+    try:
+        del c_cont, fill_mask
+    except UnboundLocalError:
+        pass
+    gc.collect()
+    try:
+        import ctypes
+        trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+        if trim is not None:
+            trim(0)
+    except Exception:
+        pass
+
     ok_meas = run_cog_validation(tmp_meas, out_dir / "orthomosaic_measured_cog.tif", geo_path, "NEAREST", man_path)
     ok_blend = run_cog_validation(tmp_blend, out_dir / "orthomosaic_visual_blend_cog.tif", geo_path, "AVERAGE", None)
     ok_cont = True
@@ -2179,8 +2642,12 @@ def main() -> None:
     if not (ok_meas and ok_blend and ok_cont and ok_corr):
         raise SystemExit(1)
 
-    save_preview(meas, out_dir / "preview_measured.png", f"Helio Map v1.0 — {safe_run_id} (temperature, NEAREST, EPSG:{epsg})")
-    save_preview(blend, out_dir / "preview_blend.png", f"Helio Map v1.0 — {safe_run_id} (viewable ortho, ±{collar_px}px seam blend)")
+    save_preview_from_raster(
+        out_dir / "orthomosaic_measured_cog.tif", out_dir / "preview_measured.png",
+        f"Helio Map v1.0 — {safe_run_id} (temperature, NEAREST, EPSG:{epsg})")
+    save_preview_from_raster(
+        out_dir / "orthomosaic_visual_blend_cog.tif", out_dir / "preview_blend.png",
+        f"Helio Map v1.0 — {safe_run_id} (viewable ortho, ±{collar_px}px seam blend)")
 
     timings["cog_package_s"] = round(time.time() - t6, 2)
     memmap_stats = _raw_memmap_for_frame.cache_info()
