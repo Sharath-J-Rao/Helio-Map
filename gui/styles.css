@@ -1854,3 +1854,90 @@ dialog::backdrop { background: rgb(0 0 0 / 0.62); }
   opacity: 0.75;
 }
 .cp-mark-chip button:hover { opacity: 1; }
+
+/* --- Clear Run History Dialog --- */
+.rail-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.clear-runs-trigger {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.clear-runs-trigger:hover {
+  color: var(--err);
+}
+.clear-runs-dialog {
+  width: min(460px, 92vw);
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+}
+.clear-runs-dialog::backdrop {
+  background: rgba(2, 6, 23, 0.7);
+  backdrop-filter: blur(4px);
+}
+.clear-runs-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.clear-runs-actions .btn {
+  justify-content: center;
+  width: 100%;
+}
+
+/* --- Live Adaptive Calculation Model (Autopilot) --- */
+.rail-autopilot-box {
+  margin-block-start: 0.65rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-2);
+}
+.ap-subhead {
+  font-size: 0.76rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 0.45rem;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.ap-attrib-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.74rem;
+}
+.ap-attrib-row {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr) 64px;
+  gap: 0.5rem;
+  align-items: center;
+}
+.ap-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+.ap-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.ap-bar-fill.is-neg {
+  background: var(--warn);
+}
+.ap-attrib-val {
+  text-align: end;
+  color: var(--text);
+}
+

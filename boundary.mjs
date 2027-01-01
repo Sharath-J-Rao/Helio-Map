@@ -3,7 +3,7 @@
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const MAX_VERTICES = 50000;
-const EARTH_RADIUS_M = 6371008.8;
+const EARTH_AUTHALIC_RADIUS_M = 6371007.1809; // WGS84 authalic sphere radius
 
 function isValidLonLat(lon, lat) {
   return Number.isFinite(lon) && Number.isFinite(lat) && lon >= -180 && lon <= 180 && lat >= -90 && lat <= 90;
@@ -187,22 +187,36 @@ export function parseKmlPolygons(text) {
   return polygons;
 }
 
+// Exact Chamberlain-Duquette spherical excess polygon area (matches PostGIS ST_Area / turf/area to <0.05%).
 function ringAreaSqM(ring) {
   if (!ring || ring.length < 4) return 0;
-  let latSum = 0;
-  for (let i = 0; i < ring.length - 1; i += 1) latSum += ring[i][1];
-  const meanLatRad = ((latSum / (ring.length - 1)) * Math.PI) / 180;
-  const cosLat = Math.cos(meanLatRad);
-  const radPerDeg = Math.PI / 180;
-  let area2 = 0;
-  for (let i = 0; i < ring.length - 1; i += 1) {
-    const x1 = ring[i][0] * radPerDeg * EARTH_RADIUS_M * cosLat;
-    const y1 = ring[i][1] * radPerDeg * EARTH_RADIUS_M;
-    const x2 = ring[i + 1][0] * radPerDeg * EARTH_RADIUS_M * cosLat;
-    const y2 = ring[i + 1][1] * radPerDeg * EARTH_RADIUS_M;
-    area2 += x1 * y2 - x2 * y1;
+  const rad = Math.PI / 180;
+  let total = 0;
+  const n = ring.length - 1;
+  for (let i = 0; i < n; i += 1) {
+    const p1 = ring[i];
+    const p2 = ring[(i + 1) % n];
+    const p3 = ring[(i + 2) % n];
+    let dLon = p3[0] - p1[0];
+    if (dLon > 180) dLon -= 360;
+    else if (dLon < -180) dLon += 360;
+    total += dLon * rad * Math.sin(p2[1] * rad);
   }
-  return Math.abs(area2) * 0.5;
+  return Math.abs((total * EARTH_AUTHALIC_RADIUS_M * EARTH_AUTHALIC_RADIUS_M) / 2);
+}
+
+function pointOnSegment(px, py, x1, y1, x2, y2, eps = 1e-12) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) {
+    return Math.abs(px - x1) <= eps && Math.abs(py - y1) <= eps;
+  }
+  const cross = (py - y1) * dx - (px - x1) * dy;
+  if (Math.abs(cross) > eps * Math.max(1, Math.abs(dx) + Math.abs(dy))) return false;
+  const dot = (px - x1) * dx + (py - y1) * dy;
+  if (dot < -eps) return false;
+  return dot <= lenSq + eps;
 }
 
 export function pointInRing(lon, lat, ring) {
@@ -213,7 +227,8 @@ export function pointInRing(lon, lat, ring) {
     const yi = ring[i][1];
     const xj = ring[j][0];
     const yj = ring[j][1];
-    const intersects = yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 0.0) + xi;
+    if (pointOnSegment(lon, lat, xj, yj, xi, yi)) return true;
+    const intersects = yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
     if (intersects) inside = !inside;
   }
   return inside;

@@ -66,22 +66,22 @@
           <div class="hero-grid">
             <div class="hero-copy">
               <div class="hero-pill-row">
-                <span class="pill pill-accent mono">RADIOMETRIC ENGINE</span>
-                <span class="pill pill-neutral mono">v17.3 ARCHITECTURE</span>
+                <span class="pill pill-accent mono">OPEN RADIOMETRIC ENGINE</span>
+                <span class="pill pill-neutral mono">THERMAL IR + RGB · v17.3</span>
               </div>
-              <h1 class="hero-title">Thermal mapping engineered for <span class="title-accent">radiometric truth.</span></h1>
-              <p class="hero-lead">Helio Map turns DJI R-JPEG solar inspection flights into calibrated <code>Float32 °C</code> GeoTIFFs using Wallis-filtered hybrid matching, sparse 3-DOF bundle adjustment, and strict <code>NEAREST</code> sampling with true <code>NoData</code>.</p>
+              <h1 class="hero-title">Helio Map — <span class="title-accent">Radiometric Photogrammetry.</span></h1>
+              <p class="hero-lead">Solar panel rows look nearly identical from the air, which makes repetitive drone flights hard to align reliably from GPS and visual matching alone. Helio Map was built to stitch these flights cleanly while keeping source pixel values and coverage gaps explicit.</p>
               <div class="hero-actions">
-                <button type="button" class="btn btn-primary btn-bold" id="hero-open-runs">Inspect Live Orthomosaic <span aria-hidden="true">→</span></button>
-                <button type="button" class="btn btn-ghost btn-bold" id="hero-open-glare">Solar Glare Simulator</button>
-                <button type="button" class="text-link hero-text-cta" id="hero-open-cal">Quality Gates</button>
+                <button type="button" class="btn btn-primary btn-bold" id="hero-open-runs">Explore 2,950-Frame Field <span aria-hidden="true">→</span></button>
+                <button type="button" class="btn btn-ghost btn-bold" id="hero-open-glare">Check Solar Glare</button>
+                <button type="button" class="text-link hero-text-cta" id="hero-open-cal">Autopilot &amp; Gates</button>
               </div>
               <div class="hero-stack" aria-label="Core technology stack">
-                <span class="pill pill-tech mono">Rust ortho-core</span>
+                <span class="pill pill-tech mono">Pure Rust Core</span>
                 <span class="pill pill-tech mono">Wallis-SIFT</span>
-                <span class="pill pill-tech mono">3-DOF BA</span>
-                <span class="pill pill-tech mono">DJI Thermal SDK</span>
-                <span class="pill pill-tech mono">COG / GDAL</span>
+                <span class="pill pill-tech mono">Online Ridge/RLS</span>
+                <span class="pill pill-tech mono">Meeus Ephemeris</span>
+                <span class="pill pill-tech mono">Thermal + RGB</span>
               </div>
             </div>
 
@@ -148,8 +148,8 @@
         <section class="showcase-section" aria-labelledby="sc-res-heading">
           <div class="section-head">
             <div>
-              <h2 id="sc-res-heading">Alignment Residual Proof</h2>
-              <p class="meta-text">Telemetry-only baseline versus sparse 3-DOF bundle adjustment (e, n, yaw + shared global scale) across committed flights.</p>
+              <h2 id="sc-res-heading">Before vs. After the Solver</h2>
+              <p class="meta-text">Raw drone GPS drifts across repetitive solar rows. Here is how sparse 3-DOF bundle adjustment pulls 2,950 overlapping frames back into crisp alignment without inventing temperatures.</p>
             </div>
             <div class="pill-group" role="group" aria-label="Residual quantile view">
               <button type="button" class="pill-btn active" data-res-mode="all">All Quantiles</button>
@@ -170,41 +170,41 @@
         <section class="showcase-section" aria-labelledby="sc-pipe-heading">
           <div class="section-head">
             <div>
-              <h2 id="sc-pipe-heading">Production Pipeline Architecture</h2>
-              <p class="meta-text">Measured wall-clock stage breakdown on the 2,950-frame M17 production run (<span class="mono" id="sc-total-time">495.02 s</span> total, CPU-only).</p>
+              <h2 id="sc-pipe-heading">Inside the Five-Stage Engine</h2>
+              <p class="meta-text">Wall-clock CPU timings from the 2,950-frame M17 solar plant (<span class="mono" id="sc-total-time">495.02 s</span> end to end) — matching takes nearly half the budget, which is why our live Autopilot tunes features and gates dynamically.</p>
             </div>
-            <button type="button" class="text-link" id="sc-open-tools">Explore Diagnostics &amp; API →</button>
+            <button type="button" class="text-link" id="sc-open-tools">Open Geometry Lab &amp; API →</button>
           </div>
           <div class="stage-bar-track" id="sc-stage-bar" aria-hidden="true"></div>
           <div class="pipeline-grid" id="sc-pipeline-grid">
             <article class="pipe-step">
               <span class="pipe-num mono">01 · INGEST</span>
-              <h3>Ingest &amp; Decode</h3>
-              <p>DJI Thermal SDK with SHA-256 content and radiometry-settings keyed cache.</p>
+              <h3>Hash &amp; Decode</h3>
+              <p>Stat-cached XMP/EXIF reads separate Thermal R-JPEG from RGB frames and key decoded caches by radiometry hash.</p>
               <span class="pipe-time mono" data-stage-time="ingest">15.39 s</span>
             </article>
             <article class="pipe-step">
               <span class="pipe-num mono">02 · MATCH</span>
-              <h3>Wallis-SIFT Match</h3>
-              <p>Adaptive contrast strictly for matching; telemetry-gated hybrid matching blocks row aliasing.</p>
+              <h3>Beat Row Aliasing</h3>
+              <p>Solar panels look identical. Wallis-normalized contrast runs strictly for matching while GPS gates block cross-row false ties.</p>
               <span class="pipe-time mono" data-stage-time="match">238.16 s</span>
             </article>
             <article class="pipe-step">
               <span class="pipe-num mono">03 · SOLVE</span>
-              <h3>3-DOF Bundle Adjust</h3>
-              <p>Two-stage sparse <code>soft_l1</code> solver optimizing frame pose and shared global scale.</p>
+              <h3>Tighten the Block</h3>
+              <p>Sparse two-stage <code>soft_l1</code> adjustment refines position, yaw, and global scale — plus GCP/MTP marks when surveyed.</p>
               <span class="pipe-time mono" data-stage-time="ba">110.37 s</span>
             </article>
             <article class="pipe-step">
               <span class="pipe-num mono">04 · RENDER</span>
-              <h3>Radiometric Render</h3>
-              <p><code>NEAREST</code> measured temperatures with true <code>NoData</code>; separate display-only seam blend.</p>
+              <h3>Two Honest Layers</h3>
+              <p><code>NEAREST</code> preserves untouched °C readings with true voids; a separate seam-blended plate exists strictly for human viewing.</p>
               <span class="pipe-time mono" data-stage-time="render">90.91 s</span>
             </article>
             <article class="pipe-step">
               <span class="pipe-num mono">05 · EXPORT</span>
-              <h3>Strict COG Validate</h3>
-              <p>Packaged via <code>gdal_translate</code> and verified externally with <code>rio-cogeo</code>.</p>
+              <h3>Ship &amp; Learn</h3>
+              <p>Packages validated Cloud-Optimized GeoTIFFs and feeds run telemetry back into the lightweight online Autopilot model.</p>
               <span class="pipe-time mono" data-stage-time="cog">39.37 s</span>
             </article>
           </div>
@@ -214,7 +214,7 @@
         <div class="two-col-grid showcase-bottom">
           <section class="panel showcase-panel" aria-labelledby="sc-runs-heading">
             <div class="panel-head">
-              <h2 id="sc-runs-heading">Committed Flight Runs</h2>
+              <h2 id="sc-runs-heading">Real Flights on Disk</h2>
               <span class="pill pill-neutral mono" id="sc-runs-count">2 runs</span>
             </div>
             <div id="sc-featured-runs" class="featured-runs-list"></div>
@@ -222,32 +222,32 @@
 
           <section class="panel showcase-panel" aria-labelledby="sc-arch-heading">
             <div class="panel-head">
-              <h2 id="sc-arch-heading">Engineering Guardrails</h2>
-              <span class="pill pill-neutral mono">v17.3 Contracts</span>
+              <h2 id="sc-arch-heading">Non-Negotiable Rules</h2>
+              <span class="pill pill-neutral mono">Built Into Code</span>
             </div>
             <div class="pill-group guard-filters" role="group" aria-label="Filter engineering guardrails">
               <button type="button" class="pill-btn active" data-guard-filter="all">All</button>
               <button type="button" class="pill-btn" data-guard-filter="rust">Rust Core</button>
               <button type="button" class="pill-btn" data-guard-filter="radiometry">Radiometry</button>
-              <button type="button" class="pill-btn" data-guard-filter="verification">Verification</button>
-              <button type="button" class="pill-btn" data-guard-filter="scope">Trade-offs</button>
+              <button type="button" class="pill-btn" data-guard-filter="verification">Honesty</button>
+              <button type="button" class="pill-btn" data-guard-filter="scope">Limits</button>
             </div>
             <dl class="guardrails-list" id="guardrails-list">
               <div data-guard-cat="rust">
-                <dt>Pure Rust Geometry Core <span class="pill pill-tech mono">ortho-core</span></dt>
-                <dd><code>crates/ortho-core</code> uses flat <code>Vec</code> arenas with typed <code>u32</code> IDs and zero vendor SDK, GDAL, or UI dependencies.</dd>
+                <dt>Dependency-Free Math Core <span class="pill pill-tech mono">ortho-core</span></dt>
+                <dd>Flat <code>Vec</code> arenas with typed <code>u32</code> IDs. Zero vendor SDK, GDAL, network, or UI code can leak into the solver.</dd>
               </div>
               <div data-guard-cat="radiometry">
-                <dt>No Temperature Distortion <span class="pill pill-tech mono">NEAREST</span></dt>
-                <dd>No unconditional max-hold compositing, no temperature ranking before exclusion, and Wallis-filtered frames never touch <code>°C</code> outputs.</dd>
+                <dt>Never Smooth a Temperature <span class="pill pill-tech mono">NEAREST</span></dt>
+                <dd>No max-hold cheating, no Wallis-filtered pixels in outputs, and RGB visual blending stays completely isolated from thermal <code>°C</code> data.</dd>
               </div>
               <div data-guard-cat="verification">
-                <dt>Honest Verification Scope <span class="pill pill-warn mono">PENDING TARGETS</span></dt>
-                <dd><code>0.00 °C</code> asserts sample-transfer consistency only—not absolute accuracy. Ground reference target checks remain flagged pending.</dd>
+                <dt>Say What Isn't Proven Yet <span class="pill pill-warn mono">FIELD HONEST</span></dt>
+                <dd><code>0.00 °C</code> verifies sample transfer only — not absolute thermometer accuracy. Ground reference checks remain flagged pending.</dd>
               </div>
               <div data-guard-cat="scope">
-                <dt>Known Field Trade-offs <span class="pill pill-neutral mono">3-DOF FLAT</span></dt>
-                <dd>Flat-plane <code>3-DOF + scale</code> solver (not yet full 6-DOF DSM); only DJI M3T R-JPEGs are verified on real flights while other sensors stay <code>Candidate</code>.</dd>
+                <dt>Thermal First, RGB Ready <span class="pill pill-neutral mono">DUAL MODE</span></dt>
+                <dd>Real DJI M3T thermal flights are verified end to end; RGB camera inspection, GSD math, and planning work now while native RGB stitching stays flagged planned.</dd>
               </div>
             </dl>
           </section>
@@ -261,13 +261,17 @@
         <div class="rail-section">
           <div class="rail-head">
             <h2>Runs</h2>
-            <span class="meta-text mono" id="runs-count-label">0 runs</span>
+            <div class="rail-head-right">
+              <span class="meta-text mono" id="runs-count-label">0 runs</span>
+              <button type="button" id="open-clear-runs-btn" class="text-link clear-runs-trigger" title="Delete a run or clear run history">Clear…</button>
+            </div>
           </div>
           <label class="sr-only" for="run-search">Filter runs</label>
           <input id="run-search" class="input input-compact" type="search" placeholder="Filter runs…" autocomplete="off">
           <label class="sr-only" for="run-select">Select orthomosaic run</label>
           <select id="run-select" class="sr-only"></select>
           <div class="run-list" id="run-list" role="listbox" aria-label="Available orthomosaic runs"></div>
+          <button type="button" id="restore-runs-inline-btn" class="btn btn-ghost btn-small" style="width:100%;margin-block-start:0.4rem;" hidden>Restore Showcase Runs</button>
         </div>
 
         <div class="rail-section">
@@ -277,6 +281,14 @@
           </div>
           <label class="field-label" for="dataset-select">Dataset</label>
           <select id="dataset-select" class="input"></select>
+
+          <label class="field-label">Sensor modality</label>
+          <div class="pill-group rail-profile-pills" id="sensor-mode-pills" role="group" aria-label="Sensor modality">
+            <button type="button" class="pill-btn is-active" data-sensor-mode="auto">Auto</button>
+            <button type="button" class="pill-btn" data-sensor-mode="thermal">Thermal IR</button>
+            <button type="button" class="pill-btn" data-sensor-mode="rgb">RGB Visual</button>
+          </div>
+          <p class="status-text" id="sensor-mode-note" style="margin-block:0.2rem 0.45rem;" hidden>RGB Visual mode disables radiometric °C offset correction and switches matcher defaults to high-texture RootSIFT.</p>
 
           <label class="field-label">Processing profile</label>
           <div class="pill-group rail-profile-pills" id="processing-profile-pills" role="group" aria-label="Processing profile presets">
@@ -321,6 +333,18 @@
             <div class="rail-boundary-actions">
               <button type="button" id="rail-load-boundary-btn" class="btn btn-ghost btn-small">Load KML/GeoJSON</button>
               <button type="button" id="rail-review-frames-btn" class="btn btn-ghost btn-small">Select Frames →</button>
+            </div>
+          </div>
+
+          <div class="rail-autopilot-box" id="rail-autopilot-box">
+            <div class="rail-boundary-row">
+              <span class="field-label" style="margin:0;">Live Autopilot Model</span>
+              <span class="pill pill-tech mono" id="rail-autopilot-pill">READY</span>
+            </div>
+            <p class="status-text mono" id="rail-autopilot-summary" style="margin:0.3rem 0 0.4rem;">Evaluating optimal matcher, gates &amp; features…</p>
+            <div class="rail-boundary-actions">
+              <button type="button" id="rail-autopilot-apply-btn" class="btn btn-ghost btn-small">Apply Model Plan</button>
+              <button type="button" id="rail-autopilot-open-btn" class="btn btn-ghost btn-small">Inspect Model →</button>
             </div>
           </div>
 
@@ -497,7 +521,7 @@
         <div class="page-header">
           <div>
             <h1>Upload Flight Folder</h1>
-            <p class="meta-text">Stream DJI R-JPEG or thermal JPEG frames into isolated folders under <code>files/inputs/</code> and inspect camera XMP metadata.</p>
+            <p class="meta-text">Stream DJI R-JPEG thermal frames or RGB visual images (<code>.jpg</code>, <code>.png</code>, <code>.tif</code>) into isolated folders under <code>files/inputs/</code> with automatic XMP/EXIF &amp; modality detection.</p>
           </div>
           <div class="upload-actions">
             <button type="button" id="browse-files-btn" class="btn btn-primary">Browse Files</button>
@@ -506,11 +530,11 @@
         </div>
 
         <label class="dropzone" id="dropzone">
-          <span>Drop a flight folder or DJI R-JPEG / JPEG images here</span>
-          <small>Relative folder structure is preserved. Files stream individually with automatic retries.</small>
+          <span>Drop a flight folder — Thermal R-JPEG or RGB JPEG / PNG / TIFF images</span>
+          <small>Relative folder structure is preserved. Stat-cached metadata reads keep large folders responsive.</small>
         </label>
-        <input id="file-input" type="file" multiple accept=".jpg,.jpeg" class="sr-only">
-        <input id="folder-input" type="file" webkitdirectory directory multiple accept=".jpg,.jpeg" class="sr-only">
+        <input id="file-input" type="file" multiple accept=".jpg,.jpeg,.png,.tif,.tiff" class="sr-only">
+        <input id="folder-input" type="file" webkitdirectory directory multiple accept=".jpg,.jpeg,.png,.tif,.tiff" class="sr-only">
 
         <div class="upload-progress" id="upload-progress" hidden>
           <div class="progress-head">
@@ -760,6 +784,42 @@
             <pre id="cal-output" class="code-box compact-code" style="margin-block-start:0.75rem;">Evaluate a run to view suggested bounded parameter updates.</pre>
           </div>
         </div>
+
+        <!-- On-Device Live Adaptive Calculation Model (Ridge + Online RLS) -->
+        <section class="panel autopilot-panel" id="autopilot-panel" style="margin-block-start:1rem;" aria-label="Live adaptive calculation model">
+          <div class="panel-head boundary-panel-head">
+            <div>
+              <h2>Adaptive Calculation Model <span class="pill pill-tech mono" id="ap-conf-pill">COLD START</span></h2>
+              <p class="meta-text">Lightweight zero-dependency <strong>Ridge + Online RLS</strong> model trained automatically from real run manifests (<code>files/models/autopilot_model.json</code>). Selects matcher, alignment gates, feature budget, and seam collar live while building.</p>
+            </div>
+            <div class="boundary-head-actions">
+              <button type="button" id="ap-train-btn" class="btn btn-primary btn-small">Retrain from Runs</button>
+              <button type="button" id="ap-simulate-btn" class="btn btn-ghost btn-small">Simulate Live Build [Preview]</button>
+              <button type="button" id="ap-apply-rec-btn" class="btn btn-ghost btn-small">Apply Recommendation</button>
+            </div>
+          </div>
+
+          <div class="photogram-strip" id="ap-kpi-strip" style="margin-block:0.65rem;">
+            <div class="pg-cell"><span class="pg-label">Samples (n)</span><strong class="pg-val mono" id="ap-samples">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">Recommended Matcher</span><strong class="pg-val mono" id="ap-matcher">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">Cross-Strip Gate</span><strong class="pg-val mono" id="ap-cross-gate">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">GPS Match Gate</span><strong class="pg-val mono" id="ap-gps-gate">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">Max Features</span><strong class="pg-val mono" id="ap-features">—</strong></div>
+            <div class="pg-cell"><span class="pg-label">Est. Residual / Time</span><strong class="pg-val mono" id="ap-forecast">—</strong></div>
+          </div>
+
+          <div class="two-col-grid">
+            <div>
+              <h3 class="ap-subhead">Top Feature Attributions (Gate Decision)</h3>
+              <div id="ap-attributions" class="ap-attrib-list mono"></div>
+              <p class="status-text" id="ap-honest-note" style="margin-block-start:0.5rem;">—</p>
+            </div>
+            <div>
+              <h3 class="ap-subhead">Live Stage Adaptation Feed <span class="pill pill-warn mono" style="font-size:0.62rem;">ONLINE RLS</span></h3>
+              <pre id="ap-live-log" class="code-box compact-code">Click "Simulate Live Build [Preview]" to step through Ingest → Match → Solve → Render → Export and watch weights &amp; gates adapt live (does not claim field accuracy).</pre>
+            </div>
+          </div>
+        </section>
       </div>
     </section>
 
@@ -862,13 +922,14 @@
       <div class="page-container">
         <div class="page-header">
           <div>
-            <h1>Supported DJI &amp; FLIR Sensors</h1>
-            <p class="meta-text">Models remain Candidate until real sample parity against vendor reference decoders is verified.</p>
+            <h1>Supported Thermal &amp; RGB Sensors</h1>
+            <p class="meta-text">Thermal models remain Candidate until vendor reference parity is verified. RGB cameras support automatic inspection, GSD/overlap planning, and boundary/GCP workflows (native RGB stitching planned).</p>
           </div>
           <div class="segmented" role="group" aria-label="Filter sensors">
             <button type="button" class="seg-btn active" data-sensor-filter="all">All</button>
             <button type="button" class="seg-btn" data-sensor-filter="DJI">DJI</button>
             <button type="button" class="seg-btn" data-sensor-filter="FLIR">FLIR</button>
+            <button type="button" class="seg-btn" data-sensor-filter="RGB">RGB</button>
             <button type="button" class="seg-btn" data-sensor-filter="verified">Verified</button>
           </div>
         </div>
@@ -1072,6 +1133,26 @@
       <div class="auto-meta-pills" id="mark-cp-marks-list"></div>
       <span class="status-text" id="mark-cp-status">Click directly on the target center (checkerboard / panel corner) to record exact sub-pixel coordinates.</span>
     </div>
+  </dialog>
+
+  <!-- Clear Run History Dialog -->
+  <dialog id="clear-runs-dialog" class="clear-runs-dialog" closedby="any" aria-label="Manage and clear run history">
+    <div class="dialog-head">
+      <h2>Manage Run History</h2>
+      <button type="button" class="btn btn-ghost btn-small" command="close" commandfor="clear-runs-dialog">Close</button>
+    </div>
+    <p class="dialog-note">Choose how much run history to remove from <code>files/outputs/</code>. Uploaded flight folders under <code>files/inputs/</code> are never deleted by these actions.</p>
+    <label class="check-row" style="margin-block:0.6rem;">
+      <input id="clear-runs-joblog-check" type="checkbox" checked>
+      <span>Also clear job console log &amp; last queued selection snapshot</span>
+    </label>
+    <div class="clear-runs-actions">
+      <button type="button" id="clear-selected-run-btn" class="btn btn-ghost btn-small">Delete Selected Run</button>
+      <button type="button" id="clear-generated-runs-btn" class="btn btn-ghost btn-small">Clear Generated Runs Only (Keep Demos)</button>
+      <button type="button" id="clear-all-runs-btn" class="btn btn-danger btn-small">Clear All Run History</button>
+      <button type="button" id="restore-sample-runs-btn" class="btn btn-primary btn-small">Restore Showcase Runs</button>
+    </div>
+    <p id="clear-runs-status" class="status-text" role="status" aria-live="polite" style="margin-block-start:0.6rem;"></p>
   </dialog>
 
   <!-- Command Palette (Cmd+K / Ctrl+K) -->

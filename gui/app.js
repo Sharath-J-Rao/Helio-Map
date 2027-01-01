@@ -8,6 +8,7 @@ let activeTab = "overview";
 let heroLayer = "split";
 let resMode = "all";
 let sensorFilter = "all";
+let activeSensorMode = "auto";
 let pollTimer = null;
 let lastPreviewKey = "";
 let runSearchQuery = "";
@@ -61,7 +62,10 @@ function setAppTab(tab, updateHash = true) {
   for (const section of document.querySelectorAll(".tab-view")) {
     section.hidden = section.id !== `view-${activeTab}`;
   }
-  if (activeTab === "calibration") loadCalibrationView(false);
+  if (activeTab === "calibration") {
+    loadCalibrationView(false);
+    if (typeof loadAutopilotView === "function") loadAutopilotView();
+  }
   if (activeTab === "upload") {
     requestAnimationFrame(() => {
       if (activeTab === "upload" && typeof scheduleMapDraw === "function") scheduleMapDraw();
@@ -705,6 +709,8 @@ function render() {
   else if (runSelect.value) calSel.value = runSelect.value;
 
   document.getElementById("runs-count-label").textContent = `${runs.length} run${runs.length === 1 ? "" : "s"}`;
+  const restoreInline = document.getElementById("restore-runs-inline-btn");
+  if (restoreInline) restoreInline.hidden = runs.length > 0;
 
   // Render filtered clickable run list
   runList.innerHTML = "";
@@ -940,6 +946,7 @@ function render() {
   const filteredSensors = allSensors.filter((s) => {
     if (sensorFilter === "DJI") return s.vendor === "DJI";
     if (sensorFilter === "FLIR") return s.vendor === "FLIR";
+    if (sensorFilter === "RGB") return s.vendor === "RGB" || String(s.decoder).toLowerCase().includes("rgb");
     if (sensorFilter === "verified") return String(s.support).toLowerCase().includes("verified");
     return true;
   });
@@ -1074,6 +1081,7 @@ async function startJob(kind) {
     dataset,
     limit,
     processing_profile: activeProcessingProfile,
+    sensor_mode: activeSensorMode,
   };
   if (framesState.datasetId === dataset && framesState.frames.length > 0) {
     payload.selected_frames = framesState.frames.filter((f) => f.selected).map((f) => f.relative_path);
@@ -1303,12 +1311,12 @@ function fileRelativePath(file) {
 async function uploadFiles(fileList) {
   const chosen = Array.from(fileList || []);
   if (!chosen.length) return;
-  const allowed = chosen.filter((f) => /\.jpe?g$/i.test(f.name));
+  const allowed = chosen.filter((f) => /\.(jpe?g|png|tiff?)$/i.test(f.name));
   const ignored = chosen.length - allowed.length;
   if (!allowed.length) {
     uploadProgress.hidden = false;
     uploadProgressLabel.textContent = "Unsupported files";
-    uploadStatus.textContent = "Select DJI R-JPEG or JPEG thermal images.";
+    uploadStatus.textContent = "Select DJI R-JPEG thermal frames or RGB JPEG / PNG / TIFF images.";
     return;
   }
 
@@ -1614,6 +1622,11 @@ async function runSolarGlare() {
     ["Reflected · Sun", r.reflected_dot_sun],
     ["Glare Probability", `${(r.solar_glare_probability * 100).toFixed(1)}%`],
   ];
+  if (r.specular_angle_deg != null) items.push(["Specular Angle", `${r.specular_angle_deg}°`]);
+  if (r.incidence_angle_deg != null) items.push(["Incidence Angle", `${r.incidence_angle_deg}°`]);
+  if (r.refraction_deg != null) items.push(["Atm. Refraction", `+${r.refraction_deg}°`]);
+  if (r.equation_of_time_min != null) items.push(["Eq. of Time", `${r.equation_of_time_min > 0 ? "+" : ""}${r.equation_of_time_min} min`]);
+  if (r.ephemeris_mode) items.push(["Ephemeris", "Meeus J2000"]);
   for (const [k, v] of items) {
     const div = document.createElement("div");
     const l = document.createElement("span");
@@ -2406,11 +2419,24 @@ function updatePhotogrammetryKpis() {
   const medAlt = calcMedian(alts);
   document.getElementById("pg-alt").textContent = medAlt != null ? `${medAlt.toFixed(1)} m` : "—";
 
-  // Estimated GSD using DJI M3T thermal optical baseline (HFOV ~40.6°, 640px wide) only when altitude is present
-  const refWidth = framesState.frames.find((f) => f.width)?.width || 640;
-  const hfovRad = (40.6 * Math.PI) / 180;
+  // Camera-aware thermal & RGB HFOV (falls back honestly to M3T 40.6° thermal baseline)
+  const sampleFrame = framesState.frames.find((f) => f.model) || framesState.frames[0] || {};
+  const sampleModel = String(sampleFrame.model || "").toUpperCase();
+  const isRgbFrame = sampleFrame.modality === "rgb" || activeSensorMode === "rgb";
+  let hfovDeg = isRgbFrame ? 69.0 : 40.6;
+  let refWidth = framesState.frames.find((f) => f.width)?.width || (isRgbFrame ? 4000 : 640);
+  let refHeight = framesState.frames.find((f) => f.height)?.height || (isRgbFrame ? 3000 : 512);
+  if (sampleModel.includes("H30T") && isRgbFrame) { hfovDeg = 70.6; }
+  else if (sampleModel.includes("H30T")) { hfovDeg = 45.2; if (!framesState.frames.find((f) => f.width)) { refWidth = 1280; refHeight = 1024; } }
+  else if (sampleModel.includes("P4RTK") || sampleModel.includes("FC6310")) { hfovDeg = 73.7; }
+  else if (sampleModel.includes("M3E") || (isRgbFrame && (sampleModel.includes("M3T") || sampleModel.includes("M30T")))) { hfovDeg = 72.3; }
+  else if (isRgbFrame && sampleModel.includes("H20T")) { hfovDeg = 71.3; }
+  else if (sampleModel.includes("XT2") || sampleModel.includes("WIRIS")) { hfovDeg = 45.0; }
+  else if (sampleModel.includes("ADVANCED")) { hfovDeg = 31.8; }
+  const hfovRad = (hfovDeg * Math.PI) / 180;
+  const aspect = refWidth > 0 ? refHeight / refWidth : 0.8;
   const estGsdM = medAlt != null ? (2 * medAlt * Math.tan(hfovRad / 2)) / refWidth : null;
-  const estFootprintM = medAlt != null ? 2 * medAlt * Math.tan(hfovRad / 2) * 0.8 : null; // 4:5 vertical footprint
+  const estFootprintM = medAlt != null ? 2 * medAlt * Math.tan(hfovRad / 2) * aspect : null;
   document.getElementById("pg-gsd").textContent = estGsdM != null ? `~${(estGsdM * 100).toFixed(1)} cm/px` : "—";
 
   if (geo.length >= 2) {
@@ -2938,7 +2964,9 @@ function drawBoundaryMap() {
   ctx.fillStyle = mutedCol;
   ctx.font = "600 10px ui-monospace, SFMono-Regular, monospace";
   ctx.fillText("N ↑", w - 30, 18);
-  const metersPerDegLat = 111320;
+  // Exact WGS84 meridional arc length per degree of latitude at midLat
+  const midLatRad = (midLat * Math.PI) / 180;
+  const metersPerDegLat = 111132.92 - 559.82 * Math.cos(2 * midLatRad) + 1.175 * Math.cos(4 * midLatRad);
   const targetPx = 70;
   const rawMeters = (targetPx / effPx) * metersPerDegLat;
   const niceSteps = [5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
@@ -3819,11 +3847,282 @@ render = function patchedRender() {
   syncSelectionRailPills();
 };
 
+// --- Clear Run History Dialog ---
+const clearRunsDialog = document.getElementById("clear-runs-dialog");
+const clearRunsStatus = document.getElementById("clear-runs-status");
+const clearSelBtn = document.getElementById("clear-selected-run-btn");
+const clearJobLogCheck = document.getElementById("clear-runs-joblog-check");
+
+function refreshClearRunsDialogState() {
+  const activeRun = runSelect?.value || "";
+  if (clearSelBtn) {
+    clearSelBtn.disabled = !activeRun;
+    clearSelBtn.textContent = activeRun ? `Delete Selected Run (${activeRun})` : "Delete Selected Run (None)";
+  }
+}
+
+document.getElementById("open-clear-runs-btn")?.addEventListener("click", () => {
+  refreshClearRunsDialogState();
+  if (clearRunsStatus) clearRunsStatus.textContent = "";
+  clearRunsDialog?.showModal();
+});
+
+clearSelBtn?.addEventListener("click", async () => {
+  const runId = runSelect?.value;
+  if (!runId) return;
+  try {
+    const res = await fetch(`/api/v1/heliorise/runs/${encodeURIComponent(runId)}`, {
+      method: "DELETE",
+      headers: authHeaders(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    clearRunsDialog?.close();
+    lastPreviewKey = "";
+    await fetchState();
+    showToast(`Deleted run ${runId}`);
+  } catch (err) {
+    if (clearRunsStatus) clearRunsStatus.textContent = err.message;
+  }
+});
+
+async function executeClearRuns(scope) {
+  try {
+    const res = await postJson("/api/v1/runs/clear", {
+      scope,
+      clear_job_log: Boolean(clearJobLogCheck?.checked),
+    });
+    clearRunsDialog?.close();
+    lastPreviewKey = "";
+    await fetchState();
+    showToast(`Cleared ${res.deleted_count} run(s)`);
+  } catch (err) {
+    if (clearRunsStatus) clearRunsStatus.textContent = err.message;
+  }
+}
+
+document.getElementById("clear-generated-runs-btn")?.addEventListener("click", () => executeClearRuns("generated"));
+document.getElementById("clear-all-runs-btn")?.addEventListener("click", () => executeClearRuns("all"));
+
+async function restoreShowcaseRuns() {
+  try {
+    const res = await postJson("/api/v1/runs/restore-samples", {});
+    clearRunsDialog?.close();
+    lastPreviewKey = "";
+    await fetchState();
+    showToast(`Restored ${res.runs?.length || 0} showcase run(s)`);
+  } catch (err) {
+    if (clearRunsStatus) clearRunsStatus.textContent = err.message;
+    showToast(`Restore failed: ${err.message}`);
+  }
+}
+document.getElementById("restore-sample-runs-btn")?.addEventListener("click", restoreShowcaseRuns);
+document.getElementById("restore-runs-inline-btn")?.addEventListener("click", restoreShowcaseRuns);
+
+// --- Sensor Modality Pills (Auto / Thermal IR / RGB Visual) ---
+document.getElementById("sensor-mode-pills")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-sensor-mode]");
+  if (!btn) return;
+  activeSensorMode = btn.dataset.sensorMode || "auto";
+  for (const b of document.querySelectorAll("#sensor-mode-pills [data-sensor-mode]")) {
+    b.classList.toggle("is-active", b === btn);
+  }
+  const note = document.getElementById("sensor-mode-note");
+  if (note) note.hidden = activeSensorMode !== "rgb";
+  updatePhotogrammetryKpis();
+  refreshAutopilotPrediction();
+});
+
+// --- Live Adaptive Calculation Model (Autopilot: Ridge + Online RLS) ---
+let lastAutopilotPrediction = null;
+let apSimRunning = false;
+
+function currentAutopilotContext() {
+  const dsFrames = framesState.datasetId && framesState.datasetId === datasetSelect?.value
+    ? framesState.frames
+    : [];
+  const framesCount = dsFrames.length
+    ? dsFrames.filter((f) => f.selected).length || dsFrames.length
+    : Number(document.getElementById("limit-select")?.value) || 300;
+  const gsdVal = parseFloat(document.getElementById("gsd-select")?.value) || 0.1;
+  const scored = dsFrames.filter((f) => typeof f.quality_score === "number");
+  const blurRatio = scored.length ? scored.filter((f) => f.quality_score < 0.5).length / scored.length : 0;
+  const alts = dsFrames.map((f) => f.relative_altitude_m).filter((v) => Number.isFinite(v) && v > 1);
+  const medAlt = calcMedian(alts) ?? 60;
+  const gcpCount = typeof cpState !== "undefined" && cpState.datasetId === datasetSelect?.value
+    ? cpState.points.filter((p) => p.kind === "GCP").length
+    : 0;
+  const mod = activeSensorMode === "auto"
+    ? (dsFrames.some((f) => f.modality === "rgb") ? "rgb" : "thermal")
+    : activeSensorMode;
+  return {
+    frames: framesCount,
+    gsd_m: gsdVal,
+    alt_m: medAlt,
+    modality: mod,
+    gcp_count: gcpCount,
+    blur_ratio: blurRatio,
+  };
+}
+
+function renderAutopilotUi(modelInfo, prediction) {
+  lastAutopilotPrediction = prediction;
+  const rec = prediction?.recommended;
+  const fc = prediction?.forecasts;
+
+  const railPill = document.getElementById("rail-autopilot-pill");
+  const railSum = document.getElementById("rail-autopilot-summary");
+  if (railPill && prediction) {
+    railPill.textContent = `n=${prediction.sample_count} · ${prediction.modality.toUpperCase()}`;
+  }
+  if (railSum && rec) {
+    railSum.textContent = `${rec.matcher.toUpperCase()} · cg=${rec.cross_strip_gate_m}m · gg=${rec.gps_gate_m}m · feat=${rec.max_features} · ~${fc?.expected_runtime_s ?? "—"}s`;
+  }
+
+  const confPill = document.getElementById("ap-conf-pill");
+  if (confPill && prediction) {
+    confPill.textContent = prediction.confidence_tier;
+    confPill.className = `pill mono ${prediction.sample_count >= 6 ? "pill-ok" : "pill-warn"}`;
+  }
+  const setText = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  if (prediction && rec) {
+    setText("ap-samples", `${prediction.sample_count} (${modelInfo?.live_updates_count || 0} live)`);
+    setText("ap-matcher", `${rec.matcher.toUpperCase()} / ${rec.surface_model}`);
+    setText("ap-cross-gate", `${rec.cross_strip_gate_m} m`);
+    setText("ap-gps-gate", `${rec.gps_gate_m} m`);
+    setText("ap-features", `${rec.max_features} pts · ${rec.ties_per_pair} ties`);
+    setText("ap-forecast", `~${fc?.expected_residual_cm ?? "—"} cm / ${fc?.expected_runtime_s ?? "—"} s`);
+    setText("ap-honest-note", prediction.honest_note || "");
+  }
+
+  const attrEl = document.getElementById("ap-attributions");
+  if (attrEl && Array.isArray(prediction?.attributions)) {
+    attrEl.innerHTML = "";
+    const maxAbs = Math.max(0.01, ...prediction.attributions.map((a) => Math.abs(a.gate_contribution)));
+    for (const a of prediction.attributions) {
+      const row = document.createElement("div");
+      row.className = "ap-attrib-row";
+      const lbl = document.createElement("span");
+      lbl.textContent = a.feature;
+      const track = document.createElement("div");
+      track.className = "ap-bar-track";
+      const fill = document.createElement("div");
+      fill.className = `ap-bar-fill${a.gate_contribution < 0 ? " is-neg" : ""}`;
+      fill.style.width = `${Math.min(100, Math.max(3, (Math.abs(a.gate_contribution) / maxAbs) * 100)).toFixed(1)}%`;
+      track.appendChild(fill);
+      const val = document.createElement("span");
+      val.className = "ap-attrib-val";
+      val.textContent = `${a.gate_contribution >= 0 ? "+" : ""}${a.gate_contribution.toFixed(3)}m`;
+      row.append(lbl, track, val);
+      attrEl.appendChild(row);
+    }
+  }
+}
+
+async function refreshAutopilotPrediction() {
+  try {
+    const res = await postJson("/api/v1/autopilot/predict", currentAutopilotContext());
+    if (res?.ok && res.prediction) renderAutopilotUi(null, res.prediction);
+  } catch {
+    // Silent non-blocking refresh
+  }
+}
+
+async function loadAutopilotView() {
+  try {
+    const infoRes = await fetch(withToken("/api/v1/autopilot"), { headers: authHeaders(), cache: "no-store" });
+    const info = infoRes.ok ? await infoRes.json() : null;
+    const predRes = await postJson("/api/v1/autopilot/predict", currentAutopilotContext());
+    if (predRes?.ok && predRes.prediction) {
+      renderAutopilotUi(info?.model || null, predRes.prediction);
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function applyAutopilotRecommendation() {
+  if (!lastAutopilotPrediction?.recommended) {
+    await refreshAutopilotPrediction();
+  }
+  const rec = lastAutopilotPrediction?.recommended;
+  if (!rec) return;
+  try {
+    await postJson("/api/v1/settings", {
+      matcher: rec.matcher,
+      surface_model: rec.surface_model,
+      cross_strip_gate_m: rec.cross_strip_gate_m,
+      gps_gate_m: rec.gps_gate_m,
+      max_features: rec.max_features,
+      ties_per_pair: rec.ties_per_pair,
+      seam_blend_px: rec.seam_blend_px,
+      correct_offsets: Boolean(rec.correct_offsets),
+    });
+    await loadSettingsAndApis();
+    showToast(`Applied Autopilot plan (${rec.matcher.toUpperCase()}, cg=${rec.cross_strip_gate_m}m, feat=${rec.max_features})`);
+  } catch (err) {
+    showToast(`Could not apply Autopilot plan: ${err.message}`);
+  }
+}
+
+document.getElementById("ap-train-btn")?.addEventListener("click", async () => {
+  try {
+    const res = await postJson("/api/v1/autopilot/train", {});
+    await loadAutopilotView();
+    showToast(`Retrained Autopilot on ${res.model?.sample_count ?? 0} real run(s)`);
+  } catch (err) {
+    showToast(`Training failed: ${err.message}`);
+  }
+});
+
+document.getElementById("ap-apply-rec-btn")?.addEventListener("click", applyAutopilotRecommendation);
+document.getElementById("rail-autopilot-apply-btn")?.addEventListener("click", applyAutopilotRecommendation);
+document.getElementById("rail-autopilot-open-btn")?.addEventListener("click", () => {
+  setAppTab("calibration");
+  document.getElementById("autopilot-panel")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+});
+
+document.getElementById("ap-simulate-btn")?.addEventListener("click", async () => {
+  if (apSimRunning) return;
+  apSimRunning = true;
+  const logEl = document.getElementById("ap-live-log");
+  const ctx = currentAutopilotContext();
+  const stages = [
+    { stage: "ingest", blur_ratio: Math.max(0.06, ctx.blur_ratio), connected_components: 1, inlier_ratio: 0.9, median_residual_cm: 10.5 },
+    { stage: "match", connected_components: 2, inlier_ratio: 0.58, median_residual_cm: 15.2, gps_shift_max_m: 4.8 },
+    { stage: "solve", connected_components: 1, inlier_ratio: 0.84, median_residual_cm: 9.4, gps_shift_max_m: 2.3 },
+    { stage: "render", connected_components: 1, inlier_ratio: 0.91, median_residual_cm: 7.2, blur_ratio: 0.14 },
+    { stage: "export", connected_components: 1, inlier_ratio: 0.92, median_residual_cm: 6.8, elapsed_s: Math.max(12, ctx.frames * 0.15) },
+  ];
+  const lines = ["[PREVIEW TELEMETRY — NOT FIELD ACCURACY] Starting online RLS adaptation…"];
+  if (logEl) logEl.textContent = lines.join("\n");
+  try {
+    for (const step of stages) {
+      const res = await postJson("/api/v1/autopilot/live-step", { ...ctx, ...step, persist: false });
+      lines.push(`\n[${step.stage.toUpperCase()}] ${res.actions.join(" | ")}`);
+      lines.push(`  → live plan: ${res.live_recommendation.matcher.toUpperCase()}, cg=${res.live_recommendation.cross_strip_gate_m}m, feat=${res.live_recommendation.max_features}, ties=${res.live_recommendation.ties_per_pair}`);
+      if (logEl) logEl.textContent = lines.join("\n");
+      if (res.prediction) renderAutopilotUi(res.model_summary, res.prediction);
+      await new Promise((r) => setTimeout(r, 260));
+    }
+    lines.push("\nDone. Preview simulation did not overwrite saved model weights in files/models/autopilot_model.json.");
+    if (logEl) logEl.textContent = lines.join("\n");
+  } catch (err) {
+    if (logEl) logEl.textContent = `Simulation error: ${err.message}`;
+  } finally {
+    apSimRunning = false;
+  }
+});
+
 // Boot (supports #overview, #runs, #upload, #calibration, #tools, #sensors deep links)
 const initialHash = location.hash.replace(/^#/, "");
 setAppTab(initialHash || "overview", false);
 fetchState().then(() => {
   syncFramesDatasetDropdown();
   if (framesDsSelect?.value) loadDatasetFrames(framesDsSelect.value);
+  refreshAutopilotPrediction();
 });
 loadSettingsAndApis();

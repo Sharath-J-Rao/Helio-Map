@@ -7,8 +7,8 @@
   "scripts": {
     "dev": "node server.mjs",
     "start": "node server.mjs",
-    "build": "node --check server.mjs && node --check boundary.mjs && node --check gui/app.js",
-    "lint": "node --check server.mjs && node --check boundary.mjs && node --check gui/app.js"
+    "build": "node --check server.mjs && node --check boundary.mjs && node --check autopilot.mjs && node --check gui/app.js",
+    "lint": "node --check server.mjs && node --check boundary.mjs && node --check autopilot.mjs && node --check gui/app.js"
   },
   "engines": {
     "node": ">=20"

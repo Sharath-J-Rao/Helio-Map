@@ -21,6 +21,15 @@ import {
   sanitizeNormalizedPolygons,
   summarizeBoundary,
 } from "./boundary.mjs";
+import {
+  evaluateLiveAdaptation,
+  fitRidgeModel,
+  loadAutopilotModel,
+  manifestToSample,
+  predictWithModel,
+  saveAutopilotModel,
+  summarizeModel,
+} from "./autopilot.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const ROOT = path.dirname(__filename);
@@ -30,6 +39,7 @@ const OUTPUTS_DIR = path.join(FILES_DIR, "outputs");
 const INPUTS_DIR = path.join(FILES_DIR, "inputs");
 const QUAR_FILE = path.join(FILES_DIR, "quarantine", "quarantined_frames.json");
 const SETTINGS_FILE = path.join(FILES_DIR, "settings.json");
+const AUTOPILOT_MODEL_FILE = path.join(FILES_DIR, "models", "autopilot_model.json");
 const KNOWN_ISSUES_DIR = path.join(ROOT, "known_issues");
 const DOCS_DIR = path.join(ROOT, "docs");
 
@@ -108,6 +118,13 @@ const API_CATALOG = [
   ["GET", "/api/v1/datasets/<dataset_id>/file", "Stream a preview JPEG from inside a dataset folder"],
   ["GET", "/api/v1/datasets/<dataset_id>/control-points", "Load saved GCP and MTP control points and image marks for a dataset"],
   ["POST", "/api/v1/datasets/<dataset_id>/control-points", "Validate and persist GCP/MTP control points and image marks under files/"],
+  ["DELETE", "/api/v1/heliorise/runs/<run_id>", "Delete a single run folder from files/outputs/"],
+  ["POST", "/api/v1/runs/clear", "Clear generated runs or all run history (and optionally job log/selection)"],
+  ["POST", "/api/v1/runs/restore-samples", "Restore bundled showcase runs into files/outputs/"],
+  ["GET", "/api/v1/autopilot", "Inspect the online Ridge/RLS adaptive calculation model weights, RMSE, and training log"],
+  ["POST", "/api/v1/autopilot/train", "Automatically retrain the adaptive calculation model from completed run manifests"],
+  ["POST", "/api/v1/autopilot/predict", "Predict optimal matcher, gates, features, and runtime with linear feature attributions"],
+  ["POST", "/api/v1/autopilot/live-step", "Feed live mid-build telemetry to adapt parameters and update RLS weights online"],
 ];
 
 const SENSOR_REGISTRY = [
@@ -126,6 +143,13 @@ const SENSOR_REGISTRY = [
   ["FLIR", "TZ20-R", "640x512", "Radiometric TIFF", "Candidate (Awaiting Parity)"],
   ["FLIR", "XT2", "640x512", "Planck FFF", "Candidate (Awaiting Parity)"],
   ["FLIR", "XT", "640x512", "Planck FFF", "Candidate (Awaiting Parity)"],
+  ["RGB", "M3E (Wide)", "5280x3956", "Visual RGB (No Radiometry)", "Inspection & Planning Ready (Native Stitch Planned)"],
+  ["RGB", "M3T Wide", "8064x6048", "Visual RGB (No Radiometry)", "Inspection & Planning Ready (Native Stitch Planned)"],
+  ["RGB", "M30T Wide", "8000x6000", "Visual RGB (No Radiometry)", "Inspection & Planning Ready (Native Stitch Planned)"],
+  ["RGB", "H30T Wide", "8064x6048", "Visual RGB (No Radiometry)", "Inspection & Planning Ready (Native Stitch Planned)"],
+  ["RGB", "H20T Wide", "4056x3040", "Visual RGB (No Radiometry)", "Inspection & Planning Ready (Native Stitch Planned)"],
+  ["RGB", "P4 RTK", "5472x3648", "Visual RGB (No Radiometry)", "Inspection & Planning Ready (Native Stitch Planned)"],
+  ["RGB", "Generic RGB", "Variable", "Visual RGB (No Radiometry)", "Inspection & Planning Ready (Native Stitch Planned)"],
 ];
 
 const MODEL_ALIASES = {
@@ -134,6 +158,12 @@ const MODEL_ALIASES = {
   M3T: "M3T",
   "MAVIC 3T ADVANCED": "M3T ADVANCED",
   "M3T ADVANCED": "M3T ADVANCED",
+  "MAVIC 3E": "M3E",
+  "M3E": "M3E",
+  "FC6310R": "P4RTK",
+  "FC6310": "P4RTK",
+  "PHANTOM 4 RTK": "P4RTK",
+  "P4RTK": "P4RTK",
   "MATRICE 30T": "M30T",
   M30T: "M30T",
   "ZENMUSE H20T": "H20T",
@@ -159,22 +189,29 @@ const MODEL_ALIASES = {
 };
 
 const CAMERA_PROFILES = {
-  M3T: { vendor: "DJI", width: 640, height: 512, dfov_deg: 61.0, pixel_pitch_um: 12.0, decoder: "DJI Thermal SDK" },
-  "M3T ADVANCED": { vendor: "DJI", width: 640, height: 512, dfov_deg: 41.2, pixel_pitch_um: 8.0, decoder: "DJI Thermal SDK" },
-  M30T: { vendor: "DJI", width: 640, height: 512, dfov_deg: 61.0, decoder: "DJI Thermal SDK" },
-  H20T: { vendor: "DJI", width: 640, height: 512, decoder: "DJI Thermal SDK" },
-  H20N: { vendor: "DJI", width: 640, height: 512, decoder: "DJI Thermal SDK" },
-  H30T: { vendor: "DJI", width: 1280, height: 1024, dfov_deg: 45.2, decoder: "DJI Thermal SDK" },
-  M4T: { vendor: "DJI", width: 640, height: 512, decoder: "DJI Thermal SDK" },
-  M4TD: { vendor: "DJI", width: 640, height: 512, decoder: "DJI Thermal SDK" },
-  M2EA: { vendor: "DJI", width: 640, height: 512, decoder: "DJI Thermal SDK" },
-  M3TD: { vendor: "DJI", width: 640, height: 512, decoder: "DJI Thermal SDK" },
-  "VUE PRO R": { vendor: "FLIR", width: 640, height: 512, decoder: "FLIR/Planck (not DJI SDK compatible)" },
-  "DUO PRO R": { vendor: "FLIR", width: 640, height: 512, decoder: "FLIR/Planck (not DJI SDK compatible)" },
-  "HADRON 640R": { vendor: "FLIR", width: 640, height: 512, decoder: "Radiometric TIFF" },
-  "TZ20-R": { vendor: "FLIR", width: 640, height: 512, decoder: "Radiometric TIFF" },
-  XT2: { vendor: "FLIR", width: 640, height: 512, decoder: "FLIR/Planck (not DJI SDK compatible)" },
-  XT: { vendor: "FLIR", width: 640, height: 512, decoder: "FLIR/Planck (not DJI SDK compatible)" },
+  M3T: { vendor: "DJI", modality: "thermal", width: 640, height: 512, dfov_deg: 61.0, hfov_deg: 40.6, pixel_pitch_um: 12.0, decoder: "DJI Thermal SDK" },
+  "M3T ADVANCED": { vendor: "DJI", modality: "thermal", width: 640, height: 512, dfov_deg: 41.2, hfov_deg: 31.8, pixel_pitch_um: 8.0, decoder: "DJI Thermal SDK" },
+  M30T: { vendor: "DJI", modality: "thermal", width: 640, height: 512, dfov_deg: 61.0, hfov_deg: 40.6, decoder: "DJI Thermal SDK" },
+  H20T: { vendor: "DJI", modality: "thermal", width: 640, height: 512, hfov_deg: 40.6, decoder: "DJI Thermal SDK" },
+  H20N: { vendor: "DJI", modality: "thermal", width: 640, height: 512, hfov_deg: 40.6, decoder: "DJI Thermal SDK" },
+  H30T: { vendor: "DJI", modality: "thermal", width: 1280, height: 1024, dfov_deg: 45.2, hfov_deg: 45.2, decoder: "DJI Thermal SDK" },
+  M4T: { vendor: "DJI", modality: "thermal", width: 640, height: 512, hfov_deg: 40.6, decoder: "DJI Thermal SDK" },
+  M4TD: { vendor: "DJI", modality: "thermal", width: 640, height: 512, hfov_deg: 40.6, decoder: "DJI Thermal SDK" },
+  M2EA: { vendor: "DJI", modality: "thermal", width: 640, height: 512, hfov_deg: 40.6, decoder: "DJI Thermal SDK" },
+  M3TD: { vendor: "DJI", modality: "thermal", width: 640, height: 512, hfov_deg: 40.6, decoder: "DJI Thermal SDK" },
+  "VUE PRO R": { vendor: "FLIR", modality: "thermal", width: 640, height: 512, hfov_deg: 45.0, decoder: "FLIR/Planck (not DJI SDK compatible)" },
+  "DUO PRO R": { vendor: "FLIR", modality: "thermal", width: 640, height: 512, hfov_deg: 45.0, decoder: "FLIR/Planck (not DJI SDK compatible)" },
+  "HADRON 640R": { vendor: "FLIR", modality: "thermal", width: 640, height: 512, hfov_deg: 32.0, decoder: "Radiometric TIFF" },
+  "TZ20-R": { vendor: "FLIR", modality: "thermal", width: 640, height: 512, hfov_deg: 18.0, decoder: "Radiometric TIFF" },
+  XT2: { vendor: "FLIR", modality: "thermal", width: 640, height: 512, hfov_deg: 45.0, decoder: "FLIR/Planck (not DJI SDK compatible)" },
+  XT: { vendor: "FLIR", modality: "thermal", width: 640, height: 512, hfov_deg: 45.0, decoder: "FLIR/Planck (not DJI SDK compatible)" },
+  M3E: { vendor: "DJI", modality: "rgb", width: 5280, height: 3956, dfov_deg: 84.0, hfov_deg: 72.3, decoder: "Visual RGB (no radiometry)" },
+  P4RTK: { vendor: "DJI", modality: "rgb", width: 5472, height: 3648, dfov_deg: 84.0, hfov_deg: 73.7, decoder: "Visual RGB (no radiometry)" },
+  "M3T WIDE": { vendor: "DJI", modality: "rgb", width: 8064, height: 6048, dfov_deg: 84.0, hfov_deg: 72.3, decoder: "Visual RGB (no radiometry)" },
+  "M30T WIDE": { vendor: "DJI", modality: "rgb", width: 8000, height: 6000, dfov_deg: 84.0, hfov_deg: 72.3, decoder: "Visual RGB (no radiometry)" },
+  "H30T WIDE": { vendor: "DJI", modality: "rgb", width: 8064, height: 6048, dfov_deg: 82.1, hfov_deg: 70.6, decoder: "Visual RGB (no radiometry)" },
+  "H20T WIDE": { vendor: "DJI", modality: "rgb", width: 4056, height: 3040, dfov_deg: 82.9, hfov_deg: 71.3, decoder: "Visual RGB (no radiometry)" },
+  "GENERIC RGB": { vendor: "RGB", modality: "rgb", width: 4000, height: 3000, hfov_deg: 69.0, decoder: "Visual RGB (no radiometry)" },
 };
 
 const QUALITY_GATES = {
@@ -223,7 +260,11 @@ function copyIfMissing(src, dest) {
   }
 }
 
-function seedCommittedRuns() {
+const SEED_RUN_IDS = new Set(["m17_full_2950_v2", "test_ir_v2"]);
+const RUNS_CLEARED_MARKER = path.join(FILES_DIR, "runtime", ".runs_cleared");
+
+function seedCommittedRuns({ force = false } = {}) {
+  if (!force && fs.existsSync(RUNS_CLEARED_MARKER)) return;
   const m17Dir = path.join(OUTPUTS_DIR, "m17_full_2950_v2");
   const irDir = path.join(OUTPUTS_DIR, "test_ir_v2");
 
@@ -442,9 +483,66 @@ function walkFiles(dir) {
   return results;
 }
 
+const SUPPORTED_IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".tif", ".tiff"]);
 function isJpeg(filePath) {
   const ext = path.extname(filePath).toLowerCase();
-  return ext === ".jpg" || ext === ".jpeg";
+  return SUPPORTED_IMAGE_EXTS.has(ext);
+}
+
+// Stat-keyed LRU metadata cache (avoids re-reading 128-512 KB per frame on repeated scans)
+const META_CACHE = new Map();
+const META_CACHE_MAX = 2048;
+let META_CACHE_STATS = { hits: 0, misses: 0 };
+
+function cacheGetMeta(key) {
+  if (!META_CACHE.has(key)) {
+    META_CACHE_STATS.misses += 1;
+    return null;
+  }
+  const val = META_CACHE.get(key);
+  META_CACHE.delete(key);
+  META_CACHE.set(key, val);
+  META_CACHE_STATS.hits += 1;
+  return val;
+}
+
+function cacheSetMeta(key, val) {
+  if (META_CACHE.has(key)) META_CACHE.delete(key);
+  META_CACHE.set(key, val);
+  if (META_CACHE.size > META_CACHE_MAX) {
+    const oldest = META_CACHE.keys().next().value;
+    META_CACHE.delete(oldest);
+  }
+}
+
+function detectImageModality({ filePath = "", xmp = "", model = "", width = null, height = null }) {
+  const name = path.basename(filePath).toUpperCase();
+  const ext = path.extname(name).toLowerCase();
+  const upperModel = String(model || "").toUpperCase();
+  // Explicit DJI/FLIR filename & XMP thermal markers take priority
+  if (/_T\.(JPG|JPEG|TIF|TIFF)$/i.test(name) || /_THM\./i.test(name) || /_IR\./i.test(name)) return "thermal";
+  if (/ThermalData|FLIR|Emissivity|CentralTemperature|ObjectDistance|PlanckR1/i.test(xmp)) return "thermal";
+  if (/_W\.(JPG|JPEG|PNG|TIF|TIFF)$/i.test(name) || /_V\.(JPG|JPEG|PNG|TIF|TIFF)$/i.test(name) || /_Z\.(JPG|JPEG|PNG|TIF|TIFF)$/i.test(name)) return "rgb";
+  if (width && height && width * height >= 2_000_000) return "rgb";
+  if (width && height && ((width === 640 && height === 512) || (width === 1280 && height === 1024) || (width === 336 && height === 256))) {
+    return "thermal";
+  }
+  const prof = CAMERA_PROFILES[upperModel];
+  if (prof?.modality) return prof.modality;
+  if (ext === ".png") return "rgb";
+  return "thermal";
+}
+
+function trainAutopilotFromDisk() {
+  const samples = [];
+  for (const d of listRunDirs()) {
+    const manifest = readJsonSafe(path.join(d.path, "run_manifest.json"), null);
+    const s = manifestToSample(manifest);
+    if (s) samples.push(s);
+  }
+  const model = fitRidgeModel(samples, 1.5);
+  saveAutopilotModel(AUTOPILOT_MODEL_FILE, model);
+  return model;
 }
 
 function discoverDatasets() {
@@ -603,19 +701,19 @@ function suggestNextSettings(manifest, currentSettings) {
   const suggested = {};
   const reasons = [];
 
-  const comps = Number.parseInt(String(manifest.connected_components || 0), 10);
-  const resMed = Number(manifest.residual_after_median_cm || 0);
-  const resP90 = Number(manifest.residual_after_p90_cm || 0);
-  const gpsMax = Number(manifest.gps_shift_max_m || 0);
+  const comps = finiteNumOrNull(manifest.connected_components);
+  const resMed = finiteNumOrNull(manifest.residual_after_median_cm);
+  const resP90 = finiteNumOrNull(manifest.residual_after_p90_cm);
+  const gpsMax = finiteNumOrNull(manifest.gps_shift_max_m);
   const rad = manifest.radiometry || {};
-  const tMed = Number(rad.tie_temp_diff_median_c || 0);
+  const tMed = finiteNumOrNull(rad.tie_temp_diff_median_c);
 
   const cg = Number(currentSettings.cross_strip_gate_m ?? 2.2);
   const gg = Number(currentSettings.gps_gate_m ?? 2.2);
   const mf = Number.parseInt(String(currentSettings.max_features ?? 450), 10);
   const tp = Number.parseInt(String(currentSettings.ties_per_pair ?? 8), 10);
 
-  if (comps > 1) {
+  if (comps !== null && comps > 1) {
     const newCg = Number(Math.min(3.2, cg + 0.4).toFixed(2));
     const newGg = Number(Math.min(3.5, gg + 0.3).toFixed(2));
     if (newCg !== cg) {
@@ -626,13 +724,13 @@ function suggestNextSettings(manifest, currentSettings) {
       suggested.gps_gate_m = newGg;
       reasons.push(`Disconnected components (${comps} > 1) -> widen gps_gate_m ${gg} -> ${newGg} m`);
     }
-  } else if (resMed > 12.0 || resP90 > 30.0) {
+  } else if ((resMed !== null && resMed > 12.0) || (resP90 !== null && resP90 > 30.0)) {
     const newCg = Number(Math.max(1.4, cg - 0.2).toFixed(2));
     const newMf = Math.min(900, mf + 100);
     const newTp = Math.min(14, tp + 2);
     if (newCg !== cg) {
       suggested.cross_strip_gate_m = newCg;
-      reasons.push(`High residual (med=${resMed.toFixed(1)}, p90=${resP90.toFixed(1)} cm) -> tighten cross_strip_gate_m ${cg} -> ${newCg} m`);
+      reasons.push(`High residual (med=${resMed != null ? resMed.toFixed(1) : "n/a"}, p90=${resP90 != null ? resP90.toFixed(1) : "n/a"} cm) -> tighten cross_strip_gate_m ${cg} -> ${newCg} m`);
     }
     if (newMf !== mf) {
       suggested.max_features = newMf;
@@ -644,7 +742,7 @@ function suggestNextSettings(manifest, currentSettings) {
     }
   }
 
-  if (gpsMax > 3.0 && !("gps_gate_m" in suggested)) {
+  if (gpsMax !== null && gpsMax > 3.0 && !("gps_gate_m" in suggested)) {
     const newGg = Number(Math.max(1.4, gg - 0.2).toFixed(2));
     if (newGg !== gg) {
       suggested.gps_gate_m = newGg;
@@ -652,7 +750,7 @@ function suggestNextSettings(manifest, currentSettings) {
     }
   }
 
-  if (tMed > 1.2 && !currentSettings.correct_offsets) {
+  if (tMed !== null && tMed > 1.2 && !currentSettings.correct_offsets) {
     suggested.correct_offsets = true;
     reasons.push(`Inter-frame temp diff ${tMed.toFixed(2)} C > 1.2 C -> enable correct_offsets`);
   }
@@ -881,13 +979,32 @@ function extractExifApp1(buf) {
 }
 
 async function inspectImageMetadata(filePath) {
+  let stat;
+  try {
+    stat = await fsp.stat(filePath);
+  } catch (err) {
+    return { file: path.basename(filePath), error: `${err.name}: ${err.message}` };
+  }
+  const cacheKey = `${filePath}|${stat.size}|${Math.trunc(stat.mtimeMs)}`;
+  const cached = cacheGetMeta(cacheKey);
+  if (cached) return cached;
+
   let buf;
   try {
     const fh = await fsp.open(filePath, "r");
     try {
-      const target = Buffer.allocUnsafe(512 * 1024);
-      const { bytesRead } = await fh.read(target, 0, target.length, 0);
-      buf = target.subarray(0, bytesRead);
+      // Fast 128 KB initial read covers 99% of XMP/EXIF headers; expand to 512 KB only if XMP tag is unclosed
+      const firstLen = Math.min(stat.size, 128 * 1024);
+      const firstBuf = Buffer.allocUnsafe(firstLen);
+      const { bytesRead } = await fh.read(firstBuf, 0, firstLen, 0);
+      buf = firstBuf.subarray(0, bytesRead);
+      const probe = buf.toString("latin1");
+      if (probe.includes("<x:xmpmeta") && !probe.includes("</x:xmpmeta>") && stat.size > firstLen) {
+        const bigLen = Math.min(stat.size, 512 * 1024);
+        const bigBuf = Buffer.allocUnsafe(bigLen);
+        const r2 = await fh.read(bigBuf, 0, bigLen, 0);
+        buf = bigBuf.subarray(0, r2.bytesRead);
+      }
     } finally {
       await fh.close();
     }
@@ -901,7 +1018,10 @@ async function inspectImageMetadata(filePath) {
   const exif = extractExifApp1(buf);
 
   if (!xmp && !Object.keys(exif).length) {
-    return { file: path.basename(filePath), model: "UNKNOWN", metadata_found: false };
+    const mod = detectImageModality({ filePath, xmp: "", model: "", width: null, height: null });
+    const resObj = { file: path.basename(filePath), model: "UNKNOWN", modality: mod, metadata_found: false };
+    cacheSetMeta(cacheKey, resObj);
+    return resObj;
   }
 
   const modelRaw = (xmp && extractXmpTag(xmp, "Model", "CameraModel", "Camera:Model")) || exif.model_raw || "";
@@ -915,6 +1035,7 @@ async function inspectImageMetadata(filePath) {
   const height = heightRaw && Number.isFinite(Number.parseInt(heightRaw, 10))
     ? Number.parseInt(heightRaw, 10)
     : (exif.height ?? profile.height ?? null);
+  const modality = detectImageModality({ filePath, xmp, model, width, height });
 
   const num = (...tags) => {
     if (!xmp) return null;
@@ -935,11 +1056,12 @@ async function inspectImageMetadata(filePath) {
     null;
   const ts = parseCaptureTimestamp(capturedRaw);
 
-  return {
+  const result = {
     file: path.basename(filePath),
     model_raw: modelRaw || null,
     model,
-    vendor: profile.vendor || "unknown",
+    modality,
+    vendor: profile.vendor || (modality === "rgb" ? "RGB" : "unknown"),
     width,
     height,
     metadata_found: true,
@@ -958,6 +1080,8 @@ async function inspectImageMetadata(filePath) {
     tz_assumed_utc: ts?.tz_assumed_utc ?? null,
     profile,
   };
+  cacheSetMeta(cacheKey, result);
+  return result;
 }
 
 async function inspectDatasetMetadata(dataset) {
@@ -969,6 +1093,7 @@ async function inspectDatasetMetadata(dataset) {
   }
   const inspected = await Promise.all(sampled.map((p) => inspectImageMetadata(p)));
   const modelCounts = {};
+  const modalityCounts = { thermal: 0, rgb: 0 };
   const dimensions = {};
   const lats = [];
   const lons = [];
@@ -986,6 +1111,8 @@ async function inspectDatasetMetadata(dataset) {
   for (const item of inspected) {
     const model = normalizeModel(item.model);
     modelCounts[model] = (modelCounts[model] || 0) + 1;
+    if (item.modality === "rgb") modalityCounts.rgb += 1;
+    else modalityCounts.thermal += 1;
     if (item.width && item.height) {
       const key = `${item.width}x${item.height}`;
       dimensions[key] = (dimensions[key] || 0) + 1;
@@ -1011,6 +1138,7 @@ async function inspectDatasetMetadata(dataset) {
       representative.push({
         file: item.file,
         model: item.model,
+        modality: item.modality || "thermal",
         width: item.width ?? null,
         height: item.height ?? null,
         latitude: item.latitude ?? null,
@@ -1027,12 +1155,18 @@ async function inspectDatasetMetadata(dataset) {
 
   timestamps.sort();
   const knownModels = Object.keys(modelCounts).filter((k) => k !== "UNKNOWN");
+  const dominantModality =
+    modalityCounts.rgb > 0 && modalityCounts.thermal > 0
+      ? "mixed"
+      : modalityCounts.rgb > 0
+        ? "rgb"
+        : "thermal";
   const recommendation =
     knownModels.length === 1
       ? knownModels[0]
       : knownModels.length > 1 || Object.keys(modelCounts).length > 0
         ? "Choose a camera override; dataset contains multiple/unknown models."
-        : "No thermal JPEG XMP/EXIF metadata found.";
+        : "No thermal JPEG or RGB EXIF/XMP metadata found.";
 
   const medLat = medianOf(lats);
   const medLon = medianOf(lons);
@@ -1047,6 +1181,8 @@ async function inspectDatasetMetadata(dataset) {
     folder: dataset.path,
     sampled_files: inspected.length,
     model_counts: modelCounts,
+    modality_counts: modalityCounts,
+    dominant_modality: dominantModality,
     dimensions,
     unknown_model_count: modelCounts.UNKNOWN || 0,
     mixed_camera_models: knownModels.length > 1,
@@ -1056,6 +1192,7 @@ async function inspectDatasetMetadata(dataset) {
     auto_extracted: {
       dataset_id: dataset.id,
       camera_model: knownModels.length === 1 ? knownModels[0] : null,
+      modality: dominantModality,
       latitude: medLat != null ? Number(medLat.toFixed(6)) : null,
       longitude: medLon != null ? Number(medLon.toFixed(6)) : null,
       relative_altitude_m: medAlt != null ? Number(medAlt.toFixed(2)) : null,
@@ -1071,33 +1208,73 @@ async function inspectDatasetMetadata(dataset) {
   };
 }
 
-// --- Pure port of sidecars/reflection_sidecar.py ---
+// --- Pure port + precision upgrades of sidecars/reflection_sidecar.py ---
 
-function computeSolarGlare({ lat, lon, day_of_year, utc_hour, panel_tilt_deg = 0.0, panel_azimuth_deg = 180.0 }) {
+function noaaRefractionDeg(geomElevDeg) {
+  // Standard NOAA atmospheric refraction approximation (valid down to -0.575 deg)
+  if (geomElevDeg > 85.0) return 0.0;
+  const te = Math.tan(geomElevDeg * (Math.PI / 180));
+  if (geomElevDeg > 5.0) {
+    return (58.1 / te - 0.07 / (te ** 3) + 0.000086 / (te ** 5)) / 3600.0;
+  }
+  if (geomElevDeg > -0.575) {
+    return (1735.0 + geomElevDeg * (-518.2 + geomElevDeg * (103.4 + geomElevDeg * (-12.79 + geomElevDeg * 0.711)))) / 3600.0;
+  }
+  return (-20.774 / te) / 3600.0;
+}
+
+function computeSolarGlare({
+  lat,
+  lon,
+  day_of_year,
+  utc_hour,
+  year = null,
+  panel_tilt_deg = 0.0,
+  panel_azimuth_deg = 180.0,
+  camera_pitch_deg = -90.0,
+  camera_yaw_deg = 0.0,
+}) {
   const deg2rad = Math.PI / 180;
   const rad2deg = 180 / Math.PI;
-  const gamma = ((2.0 * Math.PI) / 365.0) * (day_of_year - 1 + (utc_hour - 12.0) / 24.0);
+  const effYear = Number.isFinite(Number(year)) ? Number(year) : new Date().getUTCFullYear();
+  // Exact UTC Julian Day & Julian Century from J2000.0 (Meeus Astronomical Algorithms Ch. 25)
+  const jd0 = Date.UTC(effYear, 0, 1, 0, 0, 0) / 86400000 + 2440587.5;
+  const jd = jd0 + (day_of_year - 1) + utc_hour / 24.0;
+  const T = (jd - 2451545.0) / 36525.0;
+
+  const L0 = ((280.46646 + T * (36000.76983 + 0.0003032 * T)) % 360 + 360) % 360;
+  const M = ((357.52911 + T * (35999.05029 - 0.0001537 * T)) % 360 + 360) % 360;
+  const Mrad = M * deg2rad;
+  const ecc = 0.016708634 - T * (0.000042037 + 0.0000001267 * T);
+  const C =
+    Math.sin(Mrad) * (1.914602 - T * (0.004817 + 0.000014 * T)) +
+    Math.sin(2 * Mrad) * (0.019993 - 0.000101 * T) +
+    Math.sin(3 * Mrad) * 0.000289;
+  const sunTrueLong = L0 + C;
+  const omega = 125.04 - 1934.136 * T;
+  const lambdaApp = sunTrueLong - 0.00569 - 0.00478 * Math.sin(omega * deg2rad);
+  const meanObliq = 23 + (26 + (21.448 - T * (46.815 + T * (0.00059 - T * 0.001813))) / 60) / 60;
+  const obliqCorr = (meanObliq + 0.00256 * Math.cos(omega * deg2rad)) * deg2rad;
+  const decl = Math.asin(Math.max(-1, Math.min(1, Math.sin(obliqCorr) * Math.sin(lambdaApp * deg2rad))));
+
+  const y = Math.tan(obliqCorr / 2) ** 2;
+  const L0r = L0 * deg2rad;
   const eqtime =
-    229.18 *
-    (0.000075 +
-      0.001868 * Math.cos(gamma) -
-      0.032077 * Math.sin(gamma) -
-      0.014615 * Math.cos(2 * gamma) -
-      0.040849 * Math.sin(2 * gamma));
-  const decl =
-    0.006918 -
-    0.399912 * Math.cos(gamma) +
-    0.070257 * Math.sin(gamma) -
-    0.006758 * Math.cos(2 * gamma) +
-    0.000907 * Math.sin(2 * gamma) -
-    0.002697 * Math.cos(3 * gamma) +
-    0.00148 * Math.sin(3 * gamma);
+    4 * rad2deg *
+    (y * Math.sin(2 * L0r) -
+      2 * ecc * Math.sin(Mrad) +
+      4 * ecc * y * Math.sin(Mrad) * Math.cos(2 * L0r) -
+      0.5 * y * y * Math.sin(4 * L0r) -
+      1.25 * ecc * ecc * Math.sin(2 * Mrad));
+
   const tst = (((utc_hour * 60.0 + eqtime + 4.0 * lon) % 1440.0) + 1440.0) % 1440.0;
   const ha = (tst / 4.0 - 180.0) * deg2rad;
   const latRad = lat * deg2rad;
   const cosZ = Math.max(-1.0, Math.min(1.0, Math.sin(latRad) * Math.sin(decl) + Math.cos(latRad) * Math.cos(decl) * Math.cos(ha)));
   const zen = Math.acos(cosZ);
-  const elev = 90.0 - zen * rad2deg;
+  const geomElev = 90.0 - zen * rad2deg;
+  const refraction = noaaRefractionDeg(geomElev);
+  const elev = geomElev + refraction;
   const cosAz = Math.max(
     -1.0,
     Math.min(1.0, (Math.sin(decl) - Math.sin(latRad) * cosZ) / (Math.max(Math.cos(latRad), 1e-6) * Math.max(Math.sin(zen), 1e-6)))
@@ -1105,30 +1282,51 @@ function computeSolarGlare({ lat, lon, day_of_year, utc_hour, panel_tilt_deg = 0
   let az = Math.acos(cosAz) * rad2deg;
   if (ha > 0) az = 360.0 - az;
 
+  // Panel unit normal (ENU: x=East, y=North, z=Up)
   const tilt = panel_tilt_deg * deg2rad;
   const paz = panel_azimuth_deg * deg2rad;
   const nx = Math.sin(tilt) * Math.sin(paz);
   const ny = Math.sin(tilt) * Math.cos(paz);
   const nz = Math.cos(tilt);
-  const dotDn = -nz;
-  const rx = -2.0 * dotDn * nx;
-  const ry = -2.0 * dotDn * ny;
-  const rz = -1.0 - 2.0 * dotDn * nz;
+
+  // Incoming camera ray direction (supports nadir=-90 deg and oblique gimbal pitch/yaw)
+  const cp = camera_pitch_deg * deg2rad;
+  const cy = camera_yaw_deg * deg2rad;
+  const dx = Math.cos(cp) * Math.sin(cy);
+  const dy = Math.cos(cp) * Math.cos(cy);
+  const dz = Math.sin(cp); // -1.0 at nadir
+
+  // Specular reflection ray r = d - 2*(d·n)*n
+  const dotDn = dx * nx + dy * ny + dz * nz;
+  const rx = dx - 2.0 * dotDn * nx;
+  const ry = dy - 2.0 * dotDn * ny;
+  const rz = dz - 2.0 * dotDn * nz;
+
   const se = elev * deg2rad;
   const sa = az * deg2rad;
   const sx = Math.cos(se) * Math.sin(sa);
   const sy = Math.cos(se) * Math.cos(sa);
   const sz = Math.sin(se);
+
   const rDotS = Math.max(-1.0, Math.min(1.0, rx * sx + ry * sy + rz * sz));
-  const glareProb = elev <= 0.0 ? 0.0 : Math.max(0.0, Math.min(1.0, (rDotS - 0.9) / 0.1));
+  const specularAngleDeg = Math.acos(rDotS) * rad2deg;
+  const incidenceCos = Math.max(0.0, Math.min(1.0, sx * nx + sy * ny + sz * nz));
+  const incidenceAngleDeg = Math.acos(incidenceCos) * rad2deg;
+  const glareProb = geomElev <= 0.0 || incidenceCos <= 0.0 ? 0.0 : Math.max(0.0, Math.min(1.0, (rDotS - 0.9) / 0.1));
 
   return {
-    sun_elevation_deg: Number(elev.toFixed(2)),
+    sun_elevation_deg: Number(elev.toFixed(3)),
+    sun_elevation_geometric_deg: Number(geomElev.toFixed(3)),
+    refraction_deg: Number(refraction.toFixed(3)),
     sun_azimuth_deg: Number(az.toFixed(2)),
+    equation_of_time_min: Number(eqtime.toFixed(2)),
+    ephemeris_mode: "meeus_julian_century",
     reflected_dot_sun: Number(rDotS.toFixed(4)),
+    specular_angle_deg: Number(specularAngleDeg.toFixed(2)),
+    incidence_angle_deg: Number(incidenceAngleDeg.toFixed(2)),
     solar_glare_probability: Number(glareProb.toFixed(4)),
     class: glareProb > 0.5 ? "SolarGlare" : "Clean",
-    ml_model_status: "disabled_no_labeled_data",
+    ml_model_status: "geometry_physics_only",
   };
 }
 
@@ -1204,6 +1402,7 @@ function runJobAsync(kind, gsd, datasetId, limit, jobOptions = {}) {
             gsd_m: gsd,
             limit,
             processing_profile: jobOptions.processing_profile || "thermal_balanced",
+            sensor_mode: jobOptions.sensor_mode || "auto",
             total_frames: ds.count,
             selected_count: selectedFrames ? selectedFrames.length : ds.count,
             excluded_count: excludedFrames.length,
@@ -1228,10 +1427,11 @@ function runJobAsync(kind, gsd, datasetId, limit, jobOptions = {}) {
       : `frames=${ds.count}`;
     const bndNote = boundaryPath ? `, boundary=${boundaryPath}` : "";
     const profNote = jobOptions.processing_profile ? `, profile=${jobOptions.processing_profile}` : "";
+    const modeNote = jobOptions.sensor_mode ? `, sensor=${jobOptions.sensor_mode}` : "";
     const cp = jobOptions.control_points_summary;
     const cpNote = cp && (cp.gcp_count || cp.mtp_count) ? `, gcp=${cp.gcp_count || 0}, mtp=${cp.mtp_count || 0}` : "";
     appendLog(
-      `Saved job selection (${selNote}${bndNote}${profNote}${cpNote}) to files/runtime/last_job_selection.json. Orthomosaic stitching (${ds.id}, limit=${limit}, gsd=${gsd} m/px) requires the native Rust heliomap binary, Python/OpenCV pipeline, and DJI Thermal SDK, which are not available in this Node.js cloud container.`,
+      `Saved job selection (${selNote}${bndNote}${profNote}${modeNote}${cpNote}) to files/runtime/last_job_selection.json. Orthomosaic stitching (${ds.id}, limit=${limit}, gsd=${gsd} m/px) requires the native Rust heliomap binary, Python/OpenCV pipeline, and DJI Thermal SDK, which are not available in this Node.js cloud container.`,
       "Failed",
       0
     );
@@ -1244,6 +1444,13 @@ function runJobAsync(kind, gsd, datasetId, limit, jobOptions = {}) {
 
 ensureDirs();
 seedCommittedRuns();
+if (!fs.existsSync(AUTOPILOT_MODEL_FILE)) {
+  try {
+    trainAutopilotFromDisk();
+  } catch {
+    // Non-fatal on cold boot
+  }
+}
 
 const app = express();
 app.disable("x-powered-by");
@@ -1378,6 +1585,7 @@ app.get("/api/v1/heliorise/runs", (_req, res) => {
     }
     return {
       run_id: d.name,
+      is_seed: SEED_RUN_IDS.has(d.name),
       epsg: georef?.epsg ?? manifest?.epsg ?? null,
       gsd_m: georef?.gsd_m ?? null,
       nodata: georef?.nodata ?? -9999.0,
@@ -1391,6 +1599,151 @@ app.get("/api/v1/heliorise/runs", (_req, res) => {
     };
   });
   res.json({ runs });
+});
+
+app.delete("/api/v1/heliorise/runs/:runId", (req, res) => {
+  const runId = String(req.params.runId || "").trim();
+  if (!runId || runId === "." || runId === ".." || /[\\/:\0]/.test(runId) || !/^[A-Za-z0-9._-]+$/.test(runId)) {
+    return res.status(400).json({ ok: false, error: "Invalid run ID." });
+  }
+  const target = path.resolve(OUTPUTS_DIR, runId);
+  if (!isInside(OUTPUTS_DIR, target) || !fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+    return res.status(404).json({ ok: false, error: `Run not found: ${runId}` });
+  }
+  if (JOB_STATE.running) {
+    return res.status(409).json({ ok: false, error: "Cannot delete runs while a job is actively running." });
+  }
+  try {
+    fs.rmSync(target, { recursive: true, force: true });
+    // If all runs were removed (including showcase seeds), remember cleared state across restarts
+    if (listRunDirs().length === 0) {
+      fs.mkdirSync(path.dirname(RUNS_CLEARED_MARKER), { recursive: true });
+      fs.writeFileSync(RUNS_CLEARED_MARKER, new Date().toISOString(), "utf-8");
+    }
+    res.json({ ok: true, deleted: runId, remaining_runs: listRunDirs().length });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: `Could not delete run: ${err.message}` });
+  }
+});
+
+app.post("/api/v1/runs/clear", (req, res) => {
+  if (JOB_STATE.running) {
+    return res.status(409).json({ ok: false, error: "Cannot clear run history while a job is actively running." });
+  }
+  const scope = req.body?.scope === "generated" ? "generated" : "all";
+  const clearJobLog = req.body?.clear_job_log !== false;
+  const dirs = listRunDirs();
+  const deleted = [];
+  for (const d of dirs) {
+    if (scope === "generated" && SEED_RUN_IDS.has(d.name)) continue;
+    if (!isInside(OUTPUTS_DIR, d.path)) continue;
+    try {
+      fs.rmSync(d.path, { recursive: true, force: true });
+      deleted.push(d.name);
+    } catch {
+      // skip locked dir
+    }
+  }
+  if (scope === "all" && listRunDirs().length === 0) {
+    fs.mkdirSync(path.dirname(RUNS_CLEARED_MARKER), { recursive: true });
+    fs.writeFileSync(RUNS_CLEARED_MARKER, new Date().toISOString(), "utf-8");
+  }
+  if (clearJobLog) {
+    JOB_STATE.log = [];
+    JOB_STATE.stage = "Idle";
+    JOB_STATE.progress = 0;
+    JOB_STATE.last_exit = null;
+    const lastJobSel = path.join(FILES_DIR, "runtime", "last_job_selection.json");
+    if (fs.existsSync(lastJobSel)) {
+      try { fs.unlinkSync(lastJobSel); } catch { /* ignore */ }
+    }
+  }
+  res.json({
+    ok: true,
+    scope,
+    deleted_count: deleted.length,
+    deleted,
+    remaining_runs: listRunDirs().length,
+    job_log_cleared: clearJobLog,
+  });
+});
+
+app.post("/api/v1/runs/restore-samples", (_req, res) => {
+  try {
+    if (fs.existsSync(RUNS_CLEARED_MARKER)) fs.unlinkSync(RUNS_CLEARED_MARKER);
+    seedCommittedRuns({ force: true });
+    trainAutopilotFromDisk();
+    res.json({ ok: true, runs: listRunDirs().map((d) => d.name) });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: `Could not restore showcase runs: ${err.message}` });
+  }
+});
+
+// --- Online Adaptive Calculation Model (Autopilot) ---
+
+app.get("/api/v1/autopilot", (_req, res) => {
+  const model = loadAutopilotModel(AUTOPILOT_MODEL_FILE);
+  res.json({
+    ok: true,
+    model_path: toPosixRel(AUTOPILOT_MODEL_FILE),
+    cache_stats: { ...META_CACHE_STATS, entries: META_CACHE.size },
+    model: summarizeModel(model),
+  });
+});
+
+app.post("/api/v1/autopilot/train", (_req, res) => {
+  try {
+    const model = trainAutopilotFromDisk();
+    res.json({
+      ok: true,
+      model_path: toPosixRel(AUTOPILOT_MODEL_FILE),
+      model: summarizeModel(model),
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: `Autopilot training failed: ${err.message}` });
+  }
+});
+
+app.post("/api/v1/autopilot/predict", (req, res) => {
+  const body = req.body || {};
+  const model = loadAutopilotModel(AUTOPILOT_MODEL_FILE);
+  const prediction = predictWithModel(model, {
+    frames: body.frames,
+    gsd_m: body.gsd_m ?? body.gsd,
+    alt_m: body.alt_m ?? body.relative_altitude_m,
+    overlap_est: body.overlap_est,
+    residual_before_cm: body.residual_before_cm,
+    gps_shift_median_m: body.gps_shift_median_m,
+    modality: body.modality ?? body.sensor_mode ?? "thermal",
+    gcp_count: body.gcp_count ?? 0,
+    blur_ratio: body.blur_ratio ?? 0,
+    tie_temp_diff_median_c: body.tie_temp_diff_median_c ?? 0,
+  });
+  res.json({ ok: true, prediction });
+});
+
+app.post("/api/v1/autopilot/live-step", (req, res) => {
+  const body = req.body || {};
+  const persist = body.persist !== false;
+  const model = loadAutopilotModel(AUTOPILOT_MODEL_FILE);
+  const result = evaluateLiveAdaptation(model, body);
+  if (persist) {
+    try {
+      saveAutopilotModel(AUTOPILOT_MODEL_FILE, model);
+    } catch {
+      // Non-fatal preview save error
+    }
+  }
+  res.json({
+    ok: true,
+    persisted: persist,
+    ...result,
+    model_summary: {
+      sample_count: model.sample_count,
+      live_updates_count: model.live_updates_count,
+      trained_at: model.trained_at,
+    },
+  });
 });
 
 app.get("/api/v1/heliorise/runs/:runId/artifacts/:filename", (req, res) => {
@@ -1764,6 +2117,10 @@ app.post("/api/v1/tools/reflection", async (req, res) => {
   const lon = expLon ?? extracted?.longitude ?? -102.06;
   const doy = expDoy ?? extracted?.day_of_year ?? 172;
   const hour = expHour ?? extracted?.utc_hour ?? 18.0;
+  const isoYear = extracted?.captured_start_utc ? Number.parseInt(String(extracted.captured_start_utc).slice(0, 4), 10) : null;
+  const year = finiteNumOrNull(body.year) ?? (Number.isFinite(isoYear) ? isoYear : null);
+  const camPitch = finiteNumOrNull(body.camera_pitch_deg) ?? extracted?.gimbal_pitch_deg ?? -90.0;
+  const camYaw = finiteNumOrNull(body.camera_yaw_deg) ?? extracted?.gimbal_yaw_deg ?? 0.0;
   if (source === "manual" && !hasExplicitCoords) source = "fallback_defaults";
 
   const report = computeSolarGlare({
@@ -1771,8 +2128,11 @@ app.post("/api/v1/tools/reflection", async (req, res) => {
     lon: clamp(lon, -180, 180, -102.06),
     day_of_year: clampInt(doy, 1, 366, 172),
     utc_hour: clamp(hour, 0, 24, 18.0),
+    year,
     panel_tilt_deg: clamp(finiteNumOrNull(body.panel_tilt_deg) ?? 15.0, 0, 90, 15.0),
     panel_azimuth_deg: clamp(finiteNumOrNull(body.panel_azimuth_deg) ?? 180.0, 0, 360, 180.0),
+    camera_pitch_deg: clamp(camPitch, -90, 0, -90.0),
+    camera_yaw_deg: clamp(camYaw, -180, 360, 0.0),
   });
   res.json({ ok: true, source, extracted, report });
 });
@@ -1799,6 +2159,8 @@ app.post(["/api/run", "/api/v1/heliorise/jobs"], (req, res) => {
   const processingProfile = body.processing_profile
     ? String(body.processing_profile).replace(/[^a-z0-9_]/gi, "").slice(0, 32) || "thermal_balanced"
     : "thermal_balanced";
+  const sensorModeRaw = String(body.sensor_mode || "auto").toLowerCase();
+  const sensorMode = ["auto", "thermal", "rgb"].includes(sensorModeRaw) ? sensorModeRaw : "auto";
   const controlPointsPath = body.control_points_path ? String(body.control_points_path).trim().slice(0, 260) : null;
   const controlPointsSummary = body.control_points_summary && typeof body.control_points_summary === "object"
     ? {
@@ -1829,6 +2191,7 @@ app.post(["/api/run", "/api/v1/heliorise/jobs"], (req, res) => {
 
   runJobAsync(kind, gsd, datasetId, limit, {
     processing_profile: processingProfile,
+    sensor_mode: sensorMode,
     selected_frames: selectedFrames,
     excluded_frames: excludedFrames,
     boundary_path: boundaryPath,
@@ -1843,6 +2206,7 @@ app.post(["/api/run", "/api/v1/heliorise/jobs"], (req, res) => {
     dataset: datasetId,
     limit,
     processing_profile: processingProfile,
+    sensor_mode: sensorMode,
     selected_count: selectedFrames ? selectedFrames.length : null,
     excluded_count: excludedFrames.length,
     boundary_path: boundaryPath,
@@ -1900,9 +2264,9 @@ app.post("/api/upload/file", (req, res) => {
     return res.status(400).json({ error: "Invalid relative file path" });
   }
   const ext = path.posix.extname(parts[parts.length - 1]).toLowerCase();
-  if (ext !== ".jpg" && ext !== ".jpeg") {
+  if (!SUPPORTED_IMAGE_EXTS.has(ext)) {
     return res.status(415).json({
-      error: `Only DJI R-JPEG/JPEG thermal frames are currently supported by the production decoder; unsupported extension: ${ext}`,
+      error: `Supported image formats: JPEG/R-JPEG (.jpg, .jpeg) for thermal or visual RGB, plus PNG/TIFF (.png, .tif, .tiff) for RGB inspection. Unsupported extension: ${ext}`,
     });
   }
   const target = path.resolve(flightDir, ...parts);
@@ -2139,6 +2503,7 @@ app.post("/api/v1/datasets/:datasetId/frames", async (req, res) => {
           size_bytes: sizeBytes,
           metadata_inspected: globalIdx < maxInspect,
           model: meta?.model ?? null,
+          modality: meta?.modality ?? "thermal",
           width: meta?.width ?? null,
           height: meta?.height ?? null,
           latitude: lat,
@@ -2182,6 +2547,19 @@ app.post("/api/v1/datasets/:datasetId/frames", async (req, res) => {
     inside_count: insideCount,
     outside_count: outsideCount,
     no_gps_count: noGpsCount,
+    modality_counts: frames.reduce(
+      (acc, f) => {
+        if (f.modality === "rgb") acc.rgb += 1;
+        else acc.thermal += 1;
+        return acc;
+      },
+      { thermal: 0, rgb: 0 }
+    ),
+    dominant_modality: (() => {
+      const rgbN = frames.filter((f) => f.modality === "rgb").length;
+      const thmN = frames.length - rgbN;
+      return rgbN > 0 && thmN > 0 ? "mixed" : rgbN > 0 ? "rgb" : "thermal";
+    })(),
     boundary: boundary
       ? {
           format: boundary.format,
