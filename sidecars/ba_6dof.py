@@ -95,6 +95,8 @@ def solve_6dof_bundle_adjustment(
     init_roll_deg=None,
     max_nfev: int = 25,
     prune_outliers: bool = True,
+    max_position_adjustment_m: float | None = None,
+    max_yaw_adjustment_deg: float | None = None,
 ) -> dict:
     """Solve sparse per-frame 6-DOF BA `(e, n, z, yaw, pitch, roll)` with robust soft-L1 loss."""
     import numpy as np
@@ -172,10 +174,15 @@ def solve_6dof_bundle_adjustment(
     else:
         gps_sigma_xy, heading_sigma_deg = 0.75, 0.5
     median_agl_m = max(1.0, float(np.median(np.abs(alt))))
-    max_position_adjustment_m = float(np.clip(
-        0.35 + 3.0 * gps_sigma_xy, 0.60, max(1.5, min(8.0, 0.15 * median_agl_m))
-    ))
-    max_yaw_adjustment_deg = float(np.clip(0.25 + 3.0 * heading_sigma_deg, 0.75, 5.0))
+    if max_position_adjustment_m is None:
+        # Backward-compatible fallback when called without camera intrinsics.
+        footprint_proxy_m = 0.60 * median_agl_m
+        max_position_adjustment_m = float(np.clip(
+            max(0.03 * footprint_proxy_m, 0.35 + 3.0 * gps_sigma_xy),
+            0.75, max(1.5, min(8.0, 0.12 * median_agl_m)),
+        ))
+    if max_yaw_adjustment_deg is None:
+        max_yaw_adjustment_deg = float(np.clip(0.50 + 3.0 * heading_sigma_deg, 2.0, 5.0))
 
     # Safe physical bounds around telemetry priors (prevents gimbal flip / underground cameras)
     lb = np.full(n_params, -np.inf, dtype=np.float64)
