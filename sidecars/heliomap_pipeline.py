@@ -1162,33 +1162,55 @@ def main() -> None:
                 if int(gate.sum()) < 10:
                     continue
                 pi, pj, ui_in, uj_in = pi[gate], pj[gate], mk0[gate], mk1[gate]
-                M, inl = cv2.estimateAffinePartial2D(
-                    pi.astype(np.float32), pj.astype(np.float32),
-                    method=cv2.RANSAC, ransacReprojThreshold=max(0.0025, 3.0 / max(1.0, 0.5 * (fx + fy))),
-                )
-                if M is None or inl is None or int(inl.sum()) < 10:
+                homography_method = getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
+                homography_threshold = 3.0 / max(1.0, 0.5 * (fx + fy))
+                try:
+                    M, inl = cv2.findHomography(
+                        pi.astype(np.float32), pj.astype(np.float32),
+                        method=homography_method, ransacReprojThreshold=homography_threshold,
+                        maxIters=3000, confidence=0.999,
+                    )
+                except (cv2.error, TypeError):
+                    M, inl = cv2.findHomography(
+                        pi.astype(np.float32), pj.astype(np.float32),
+                        method=cv2.RANSAC, ransacReprojThreshold=homography_threshold,
+                        maxIters=3000, confidence=0.999,
+                    )
+                if M is None or inl is None or int(inl.sum()) < 12:
                     continue
                 mask = inl.ravel() == 1
+                if int(mask.sum()) < 12 or float(mask.mean()) < 0.12:
+                    continue
                 pi_in, pj_in, ui_in, uj_in = pi[mask], pj[mask], ui_in[mask], uj_in[mask]
+                h_pred = cv2.perspectiveTransform(pi_in.reshape(-1, 1, 2).astype(np.float32), M).reshape(-1, 2)
+                h_err_px = np.hypot((h_pred[:, 0] - pj_in[:, 0]) * fx, (h_pred[:, 1] - pj_in[:, 1]) * fy)
+                if float(np.median(h_err_px)) > 2.5 or float(np.percentile(h_err_px, 90)) > 5.0:
+                    continue
                 wi_e, wi_n = _proj_norm_world(i, pi_in)
                 wj_e, wj_n = _proj_norm_world(j, pj_in)
                 de_m, dn_m = float(np.median(wi_e - wj_e)), float(np.median(wi_n - wj_n))
                 mad = float(np.median(np.hypot((wi_e - wj_e) - de_m, (wi_n - wj_n) - dn_m)))
-                if detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n) or mad > pair_mad_limit_m:
+                if (
+                    detect_periodic_shift_risk(wi_e - wj_e, wi_n - wj_n) or
+                    mad > pair_mad_limit_m or math.hypot(de_m, dn_m) > effective_gps_gate_m
+                ):
                     continue
                 ri, rj = get_raw_frame(i), get_raw_frame(j)
                 ti_vals = ri[np.clip(np.round(ui_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(ui_in[:, 0]).astype(np.int32), 0, fw - 1)]
                 tj_vals = rj[np.clip(np.round(uj_in[:, 1]).astype(np.int32), 0, fh - 1), np.clip(np.round(uj_in[:, 0]).astype(np.int32), 0, fw - 1)]
-                stride = max(1, len(pi_in) // max(4, int(args.ties_per_pair)))
-                for p1, p2 in zip(pi_in[::stride], pj_in[::stride]):
+                sample_idx = spatially_distributed_indices(
+                    ui_in, np.zeros(len(ui_in), dtype=np.float64),
+                    max_points=max(4, int(args.ties_per_pair))
+                )
+                for p1, p2 in zip(pi_in[sample_idx], pj_in[sample_idx]):
                     tie_i_l.append(i)
                     tie_j_l.append(j)
                     tie_pi_l.append(p1)
                     tie_pj_l.append(p2)
                 t_ok = np.isfinite(ti_vals) & np.isfinite(tj_vals) & (ti_vals > NODATA + 1.0) & (tj_vals > NODATA + 1.0)
                 tdiff_l.append(np.abs(ti_vals[t_ok] - tj_vals[t_ok]) if t_ok.any() else np.zeros(0, dtype=np.float32))
-                ti_s = ti_vals[::stride].astype(np.float64)
-                tj_s = tj_vals[::stride].astype(np.float64)
+                ti_s = ti_vals[sample_idx].astype(np.float64)
+                tj_s = tj_vals[sample_idx].astype(np.float64)
                 ts_ok = np.isfinite(ti_s) & np.isfinite(tj_s) & (ti_s > NODATA + 1.0) & (tj_s > NODATA + 1.0)
                 tsigned_l.append(np.where(ts_ok, ti_s - tj_s, 0.0))
                 edge_pairs.append((i, j))
@@ -1524,7 +1546,7 @@ def main() -> None:
         base_ba_p90 = float(np.percentile(err1, 90)) if len(err1) else float("inf")
         auto_needs_6dof = (
             args.ba_mode == "auto" and len(ba_tie_i) >= 10 and
-            np.isfinite(base_ba_p90) and base_ba_p90 > max(0.10, 1.5 * gsd)
+            np.isfinite(base_ba_p90) and base_ba_p90 > max(0.10, 1.5 * args.gsd)
         )
         run_6dof = args.ba_mode == "6dof" or auto_needs_6dof
         if run_6dof and len(ba_tie_i) >= 10:
