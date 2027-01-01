@@ -356,3 +356,25 @@ fn geoid_grid_roundtrip_and_sap_gsp_solver() {
             < 0.15
     );
 }
+
+
+#[test]
+fn utm_zone_special_cases_and_projection_reference() {
+    use ortho_core::{auto_detect_utm_epsg, wgs84_to_utm, EllipsoidalM, Wgs84Coord};
+
+    assert_eq!(auto_detect_utm_epsg(60.0, 4.0).ok(), Some((32, true, 32632)));
+    assert_eq!(auto_detect_utm_epsg(78.0, 5.0).ok(), Some((31, true, 32631)));
+    assert_eq!(auto_detect_utm_epsg(78.0, 16.0).ok(), Some((33, true, 32633)));
+    assert_eq!(auto_detect_utm_epsg(78.0, 25.0).ok(), Some((35, true, 32635)));
+    assert_eq!(auto_detect_utm_epsg(78.0, 35.0).ok(), Some((37, true, 32637)));
+    assert!(auto_detect_utm_epsg(f64::NAN, 0.0).is_err());
+    assert!(auto_detect_utm_epsg(0.0, f64::INFINITY).is_err());
+
+    // PROJ reference: WGS84 (12°E, 56°N) in UTM zone 32N.
+    let utm = wgs84_to_utm(
+        Wgs84Coord { lat_deg: 56.0, lon_deg: 12.0, alt_ellip: EllipsoidalM(0.0) },
+        Some(32),
+    ).expect("valid WGS84 coordinate");
+    assert!((utm.easting - 687_071.44).abs() < 0.02);
+    assert!((utm.northing - 6_210_141.33).abs() < 0.02);
+}
