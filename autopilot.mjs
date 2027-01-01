@@ -82,89 +82,69 @@ export function extractFeatureVector(ctx = {}) {
 export function manifestToSample(manifest) {
   if (!manifest || typeof manifest !== "object") return null;
   const frames = Number(manifest.frames_ingested);
-  if (!Number.isFinite(frames) || frames <= 0) return null;
-
-  const resPre = Number.isFinite(Number(manifest.residual_before_cm))
-    ? Number(manifest.residual_before_cm)
-    : Number.isFinite(Number(manifest.residual_before_median_cm))
-      ? Number(manifest.residual_before_median_cm)
-      : 45;
-  const resAfter = Number.isFinite(Number(manifest.residual_after_median_cm))
-    ? Number(manifest.residual_after_median_cm)
-    : 10;
-  const resP90 = Number.isFinite(Number(manifest.residual_after_p90_cm))
-    ? Number(manifest.residual_after_p90_cm)
-    : resAfter * 2.3;
-  const gpsMed = Number.isFinite(Number(manifest.gps_shift_median_m))
-    ? Number(manifest.gps_shift_median_m)
-    : 1.0;
-  const gpsMax = Number.isFinite(Number(manifest.gps_shift_max_m))
-    ? Number(manifest.gps_shift_max_m)
-    : gpsMed * 3.0;
-  const comps = Number.isFinite(Number(manifest.connected_components))
-    ? Number(manifest.connected_components)
-    : 1;
-  const totalS = Number.isFinite(Number(manifest.timings_s?.total_s))
-    ? Number(manifest.timings_s.total_s)
+  const settings = manifest.processing_settings && typeof manifest.processing_settings === "object"
+    ? manifest.processing_settings
     : null;
-  const ties = Number.isFinite(Number(manifest.tie_observations)) ? Number(manifest.tie_observations) : 0;
-  const pruned = Number.isFinite(Number(manifest.pruned_outlier_ties)) ? Number(manifest.pruned_outlier_ties) : 0;
-  const outlierRate = ties + pruned > 0 ? pruned / (ties + pruned) : 0.05;
+  const resAfter = Number(manifest.residual_after_median_cm);
+  if (!Number.isFinite(frames) || frames <= 0 || !settings || !Number.isFinite(resAfter)) {
+    return null;
+  }
+
+  const resPre = Number(manifest.residual_before_median_cm);
+  const gpsMed = Number(manifest.gps_shift_median_m);
+  const totalS = Number(manifest.timings_s?.total_s);
   const modeStr = String(manifest.sensor_mode || manifest.modality || "").toLowerCase();
   const isRgb = modeStr === "rgb" || modeStr === "visual";
+  const gcpCount = Number(manifest.gcp_count ?? manifest.control_points_summary?.gcp_count ?? 0);
 
+  // Features may use explicit documented priors where a manifest has no value,
+  // but training labels below are exclusively actual run settings or measured outcomes.
   const x = extractFeatureVector({
     frames,
-    gsd_m: manifest.gsd_m ?? 0.1,
-    alt_m: manifest.median_alt_m ?? 60,
-    overlap_est: manifest.overlap_est ?? 0.8,
-    residual_before_cm: resPre,
-    gps_shift_median_m: gpsMed,
+    gsd_m: settings.gsd_m ?? manifest.gsd_m,
+    alt_m: manifest.median_alt_m ?? manifest.median_relative_altitude_m,
+    overlap_est: manifest.overlap_est,
+    residual_before_cm: Number.isFinite(resPre) ? resPre : undefined,
+    gps_shift_median_m: Number.isFinite(gpsMed) ? gpsMed : undefined,
     modality: isRgb ? "rgb" : "thermal",
-    has_gcp: Number(manifest.gcp_count ?? 0) > 0,
-    blur_ratio: clampNum(manifest.frames_quarantined / Math.max(1, frames), 0, 1, 0),
+    has_gcp: Number.isFinite(gcpCount) && gcpCount > 0,
+    blur_ratio: Number.isFinite(Number(manifest.frames_quarantined))
+      ? clampNum(Number(manifest.frames_quarantined) / frames, 0, 1, 0)
+      : undefined,
   });
 
-  // Ground-truth-informed target recommendations derived strictly from run outcomes
-  const targetCross = comps > 1
-    ? clampNum(2.2 + 0.55 * Math.min(3, comps - 1), 1.4, 3.8, 2.6)
-    : resAfter > 12 || resP90 > 30
-      ? clampNum(2.2 - 0.35, 1.3, 2.2, 1.85)
-      : clampNum(1.8 + 0.18 * (gpsMed / 2), 1.4, 2.8, 2.0);
-  const targetGps = comps > 1
-    ? clampNum(2.4 + 0.35, 1.6, 3.6, 2.75)
-    : gpsMax > 4.0
-      ? clampNum(1.75 + 0.05 * Math.min(6, gpsMed), 1.4, 2.4, 1.9)
-      : 2.2;
-  const targetFeatures = clampNum(
-    400 + (frames > 1000 ? 200 : 0) + (outlierRate > 0.08 ? 150 : 0) + (resAfter > 8 ? 100 : 0) + (isRgb ? 250 : 0),
-    250,
-    1600,
-    450
-  );
-  const targetTies = clampNum(
-    7 + (outlierRate > 0.08 ? 3 : 1) + (resP90 > 20 ? 2 : 0),
-    4,
-    20,
-    8
-  );
-  const targetSeam = isRgb ? 8 : clampNum(resAfter > 8 ? 6 : 4, 2, 12, 5);
-  const rtPer100 = totalS != null ? clampNum((totalS / frames) * 100, 1, 120, 16.8) : 16.8;
+  const y = {
+    expected_residual_cm: clampNum(resAfter, TARGET_SPECS.expected_residual_cm.min,
+      TARGET_SPECS.expected_residual_cm.max, TARGET_SPECS.expected_residual_cm.prior),
+  };
+  const actualSettingTargets = [
+    "gps_gate_m",
+    "max_features",
+    "ties_per_pair",
+    "seam_blend_px",
+  ];
+  for (const key of actualSettingTargets) {
+    const value = Number(settings[key]);
+    const spec = TARGET_SPECS[key];
+    if (spec && Number.isFinite(value) && value >= spec.min && value <= spec.max) {
+      y[key] = value;
+    }
+  }
+  if (Number.isFinite(totalS) && totalS > 0) {
+    y.runtime_s_per_100 = clampNum(
+      (totalS / frames) * 100,
+      TARGET_SPECS.runtime_s_per_100.min,
+      TARGET_SPECS.runtime_s_per_100.max,
+      TARGET_SPECS.runtime_s_per_100.prior,
+    );
+  }
 
   return {
     source_id: String(manifest.run_id || "unknown"),
     source_type: "manifest",
     x,
-    y: {
-      cross_strip_gate_m: Number(targetCross.toFixed(3)),
-      gps_gate_m: Number(targetGps.toFixed(3)),
-      max_features: Math.round(targetFeatures),
-      ties_per_pair: Math.round(targetTies),
-      seam_blend_px: Math.round(targetSeam),
-      expected_residual_cm: Number(clampNum(resAfter, 0.5, 120, 10).toFixed(3)),
-      runtime_s_per_100: Number(rtPer100.toFixed(3)),
-    },
-    observed_at: new Date().toISOString(),
+    y,
+    observed_at: String(manifest.completed_at || manifest.created_at || ""),
   };
 }
 
@@ -218,6 +198,7 @@ function dot(a, b) {
 
 /** Build a fresh prior-centered Ridge model (intercept = prior, slopes = 0). */
 export function createEmptyModel(lambda = 1.5) {
+  lambda = clampNum(lambda, 0.01, 1e6, 1.5);
   const weights = {};
   const rmse = {};
   for (const key of TARGET_KEYS) {
@@ -253,6 +234,7 @@ export function createEmptyModel(lambda = 1.5) {
  * (keeps predictions physically bounded even with tiny real sample counts `n = 1..5`).
  */
 export function fitRidgeModel(samples, lambda = 1.5) {
+  lambda = clampNum(lambda, 0.01, 1e6, 1.5);
   const model = createEmptyModel(lambda);
   const valid = samples.filter((s) => s && Array.isArray(s.x) && s.x.length === DIM && s.y);
   if (valid.length === 0) {
@@ -334,9 +316,13 @@ export function fitRidgeModel(samples, lambda = 1.5) {
  * Updates weights & inverse covariance immediately without full retraining.
  */
 export function applyOnlineRlsUpdate(model, x, observedTargets, label = "live_step") {
+  const validX = Array.isArray(x) && x.length === DIM && x.every(Number.isFinite);
   const m = model && model.weights && model.cov_inv ? model : createEmptyModel();
-  const ff = clampNum(m.rls_forgetting ?? 0.96, 0.85, 1.0, 0.96);
   const P = m.cov_inv;
+  const validP = Array.isArray(P) && P.length === DIM
+    && P.every((row) => Array.isArray(row) && row.length === DIM && row.every(Number.isFinite));
+  if (!validX || !validP) return m;
+  const ff = clampNum(m.rls_forgetting ?? 0.96, 0.85, 1.0, 0.96);
 
   const Px = matVec(P, x);
   const denom = ff + dot(x, Px);
@@ -354,6 +340,9 @@ export function applyOnlineRlsUpdate(model, x, observedTargets, label = "live_st
     m.weights[key] = m.weights[key].map((w, i) => Number((w + kGain[i] * err).toFixed(6)));
     updatedKeys.push({ key, err: Number(err.toFixed(3)), target: y });
   }
+
+  // Do not count an unlabeled/no-op telemetry event as a training sample.
+  if (updatedKeys.length === 0) return m;
 
   // Update P = (P - k x^T P) / ff and keep symmetric
   const newP = Array.from({ length: DIM }, () => new Array(DIM).fill(0));
@@ -584,7 +573,17 @@ export function loadAutopilotModel(modelPath) {
   try {
     if (fs.existsSync(modelPath)) {
       const parsed = JSON.parse(fs.readFileSync(modelPath, "utf-8"));
-      if (parsed && parsed.weights && parsed.cov_inv && parsed.feature_names?.length === DIM) {
+      const weightsValid = parsed && parsed.weights && TARGET_KEYS.every((key) =>
+        Array.isArray(parsed.weights[key]) && parsed.weights[key].length === DIM
+          && parsed.weights[key].every(Number.isFinite)
+      );
+      const covarianceValid = Array.isArray(parsed?.cov_inv) && parsed.cov_inv.length === DIM
+        && parsed.cov_inv.every((row) => Array.isArray(row) && row.length === DIM && row.every(Number.isFinite));
+      if (weightsValid && covarianceValid
+        && Array.isArray(parsed.feature_names)
+        && parsed.feature_names.length === DIM
+        && parsed.feature_names.every((name, i) => name === FEATURE_NAMES[i])
+      ) {
         return parsed;
       }
     }
