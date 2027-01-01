@@ -1117,7 +1117,11 @@ def main() -> None:
         ):
             return None
         sp_dist = {
-            "image_i": sp_dist_i, "image_j": sp_dist_j,
+            "image_i": sp_dist_i,
+            "image_j": sp_dist_j,
+            "quadrants_covered": int(min(sp_dist_i["quadrants_covered"], sp_dist_j["quadrants_covered"])),
+            "grid_cells_covered": int(min(sp_dist_i["grid_cells_covered"], sp_dist_j["grid_cells_covered"])),
+            "collinearity_ratio": float(min(sp_dist_i["collinearity_ratio"], sp_dist_j["collinearity_ratio"])),
             "well_distributed": bool(sp_dist_i["well_distributed"] and sp_dist_j["well_distributed"]),
         }
         return i, j, pi_in[sample_idx], pj_in[sample_idx], tdiffs, ts_diff, sp_dist
