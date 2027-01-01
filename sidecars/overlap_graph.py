@@ -73,25 +73,17 @@ def build_footprint_candidates(
 
     positive_diag = diagonals[diagonals > 0.0]
     median_diag = float(np.median(positive_diag)) if len(positive_diag) else 1.0
-    cell_size = max(1.0, median_diag * 0.40)
+    # A global grid is essential: per-image cell sizes can silently miss
+    # intersections because neighbouring footprints would hash to different cells.
+    max_diag = float(np.max(positive_diag)) if len(positive_diag) else median_diag
+    cell_size = max(1.0, median_diag * 0.40, max_diag / 16.0)
     buckets: dict[tuple[int, int], list[int]] = {}
     for i, (x0, y0, x1, y1) in enumerate(bounds):
         ix0, iy0 = math.floor(x0 / cell_size), math.floor(y0 / cell_size)
         ix1, iy1 = math.floor(x1 / cell_size), math.floor(y1 / cell_size)
-        # Avoid pathological cell explosions for mixed sensor/altitude datasets.
-        if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) > 256:
-            local_cell = max(cell_size, math.sqrt(max(areas[i], 1.0)) / 8.0)
-            ix0, iy0 = math.floor(x0 / local_cell), math.floor(y0 / local_cell)
-            ix1, iy1 = math.floor(x1 / local_cell), math.floor(y1 / local_cell)
-            # Use a per-image coarser bucket grid, while still retaining exact
-            # bounding-box and polygon intersection tests below.
-            for gx in range(ix0, ix1 + 1):
-                for gy in range(iy0, iy1 + 1):
-                    buckets.setdefault((gx, gy), []).append(i)
-        else:
-            for gx in range(ix0, ix1 + 1):
-                for gy in range(iy0, iy1 + 1):
-                    buckets.setdefault((gx, gy), []).append(i)
+        for gx in range(ix0, ix1 + 1):
+            for gy in range(iy0, iy1 + 1):
+                buckets.setdefault((gx, gy), []).append(i)
 
     raw_pairs: set[tuple[int, int]] = set()
     for members in buckets.values():
@@ -117,7 +109,7 @@ def build_footprint_candidates(
                 continue
             raw_pairs.add((min(i, j), max(i, j)))
 
-    scored: dict[tuple[int, int], tuple[float, float, bool]] = {}
+    scored: dict[tuple[int, int], tuple[float, float, bool, float]] = {}
     for i, j in raw_pairs:
         # Cheap AABB rejection before the exact convex intersection.
         x0 = max(bounds[i, 0], bounds[j, 0])
@@ -133,14 +125,14 @@ def build_footprint_candidates(
         if is_overlap:
             # Prefer more common image area; use center distance only as a tie-break.
             score = overlap - 1e-4 * dist / max(median_diag, 1.0)
-            scored[(i, j)] = (score, dist, True)
+            scored[(i, j)] = (score, dist, True, overlap)
         elif dist <= fallback_radius:
-            scored[(i, j)] = (0.001 - 1e-4 * dist / max(median_diag, 1.0), dist, False)
+            scored[(i, j)] = (0.001 - 1e-4 * dist / max(median_diag, 1.0), dist, False, 0.0)
 
     # Select a bounded number per image, then union the selections so graph edges
     # remain undirected and either endpoint can nominate a useful loop closure.
     nominations: dict[int, list[tuple[float, float, int]]] = {i: [] for i in range(n)}
-    for (i, j), (score, dist, _) in scored.items():
+    for (i, j), (score, dist, _, _) in scored.items():
         nominations[i].append((score, dist, j))
         nominations[j].append((score, dist, i))
     selected: set[tuple[int, int]] = set()
@@ -150,7 +142,7 @@ def build_footprint_candidates(
             selected.add((min(i, j), max(i, j)))
 
     overlap_selected = sum(1 for pair in selected if scored[pair][2])
-    overlap_fracs = [scored[pair][0] for pair in selected if scored[pair][2]]
+    overlap_fracs = [scored[pair][3] for pair in selected if scored[pair][2]]
     return sorted(selected), {
         "candidate_pairs": len(selected),
         "projected_overlap_pairs": overlap_selected,
