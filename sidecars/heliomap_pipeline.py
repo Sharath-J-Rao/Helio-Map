@@ -1214,6 +1214,33 @@ def main() -> None:
     w_yaw_smooth = 6.0
     w_xy_curve_smooth = 10.0
     w_xy_rate_smooth = 0.45
+
+    def _robust_sigma(values: np.ndarray) -> float:
+        values = np.asarray(values, dtype=np.float64)
+        if values.size == 0:
+            return float("nan")
+        med = float(np.median(values))
+        return float(1.4826 * np.median(np.abs(values - med)))
+
+    if len(smooth_triplets) >= 20:
+        tri_a, tri_b, tri_c = smooth_triplets.T
+        d2_gps_e = le[tri_a] - 2.0 * le[tri_b] + le[tri_c]
+        d2_gps_n = ln[tri_a] - 2.0 * ln[tri_b] + ln[tri_c]
+        gps_sigma_e = _robust_sigma(d2_gps_e) / math.sqrt(6.0)
+        gps_sigma_n = _robust_sigma(d2_gps_n) / math.sqrt(6.0)
+        gps_sigma_xy = float(math.hypot(gps_sigma_e, gps_sigma_n))
+        d2_heading = np.arctan2(
+            np.sin(yaw_rad[tri_a] - 2.0 * yaw_rad[tri_b] + yaw_rad[tri_c]),
+            np.cos(yaw_rad[tri_a] - 2.0 * yaw_rad[tri_b] + yaw_rad[tri_c]),
+        )
+        heading_sigma_deg = math.degrees(_robust_sigma(d2_heading) / math.sqrt(6.0))
+    else:
+        gps_sigma_xy, heading_sigma_deg = 0.75, 0.5
+    median_agl_m = max(1.0, float(np.median(np.abs(alt))))
+    max_position_adjustment_m = float(np.clip(
+        0.35 + 3.0 * gps_sigma_xy, 0.60, max(1.5, min(8.0, 0.15 * median_agl_m))
+    ))
+    max_yaw_adjustment_deg = float(np.clip(0.25 + 3.0 * heading_sigma_deg, 0.75, 5.0))
     d_gps_yaw = np.arctan2(
         np.sin(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
         np.cos(yaw_rad[seq_curr] - yaw_rad[seq_prev]),
@@ -1315,6 +1342,13 @@ def main() -> None:
             sp[base_xy_rate + m_ys + k_s, 3 * seq_curr[k_s] + 1] = 1
         lb = np.full(n_params, -np.inf)
         ub = np.full(n_params, np.inf)
+        lb[0 : 3 * n : 3] = le - max_position_adjustment_m
+        ub[0 : 3 * n : 3] = le + max_position_adjustment_m
+        lb[1 : 3 * n : 3] = ln - max_position_adjustment_m
+        ub[1 : 3 * n : 3] = ln + max_position_adjustment_m
+        yaw_adjustment_rad = math.radians(max_yaw_adjustment_deg)
+        lb[2 : 3 * n : 3] = yaw_rad - yaw_adjustment_rad
+        ub[2 : 3 * n : 3] = yaw_rad + yaw_adjustment_rad
         lb[idx_sg], ub[idx_sg] = 0.88, 1.15
         lb[idx_dalt], ub[idx_dalt] = -0.12, 0.12
         lb[idx_pb], ub[idx_pb] = math.radians(-6.0), math.radians(6.0)
@@ -2222,6 +2256,14 @@ def main() -> None:
         "connected_components": num_comps,
         "tie_observations": int(len(tie_i)),
         "pruned_outlier_ties": pruned_ties,
+        "adaptive_pose_trust_region": {
+            "gps_sigma_xy_m": round(float(gps_sigma_xy), 4),
+            "heading_sigma_deg": round(float(heading_sigma_deg), 4),
+            "max_position_adjustment_m": round(float(max_position_adjustment_m), 3),
+            "max_yaw_adjustment_deg": round(float(max_yaw_adjustment_deg), 3),
+            "median_agl_m": round(float(median_agl_m), 2),
+            "estimation_method": "robust MAD of non-turnaround GPS/heading second differences; altitude-scaled ceiling",
+        },
         "global_scale": round(global_scale, 5),
         "altitude_drift_frac": round(altitude_drift_frac, 5),
         "pitch_boresight_deg": round(pitch_boresight_deg, 4),
