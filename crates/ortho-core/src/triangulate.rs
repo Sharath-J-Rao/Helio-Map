@@ -14,7 +14,11 @@ pub struct TriangulatedPoint {
 }
 
 fn norm3(v: [f64; 3]) -> Option<[f64; 3]> {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if !v.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    // hypot is scaled internally and avoids overflow/underflow from squaring.
+    let len = v[0].hypot(v[1]).hypot(v[2]);
     if len <= 1e-12 || !len.is_finite() {
         return None;
     }
@@ -35,6 +39,14 @@ pub fn triangulate_two_rays(
     min_parallax_deg: f64,
     max_ray_gap_m: f64,
 ) -> Option<TriangulatedPoint> {
+    if !c1.iter().chain(c2.iter()).all(|x| x.is_finite())
+        || !min_parallax_deg.is_finite()
+        || !(0.0..=180.0).contains(&min_parallax_deg)
+        || !max_ray_gap_m.is_finite()
+        || max_ray_gap_m < 0.0
+    {
+        return None;
+    }
     let d1 = norm3(d1_raw)?;
     let d2 = norm3(d2_raw)?;
     let w0 = [c1[0] - c2[0], c1[1] - c2[1], c1[2] - c2[2]];
@@ -47,14 +59,20 @@ pub fn triangulate_two_rays(
     let e = dot3(d2, w0);
     let sc = (b * e - d) / denom;
     let tc = (e - b * d) / denom;
-    if sc <= 0.5 || tc <= 0.5 {
+    // Rays are half-lines: positive depth is required, but there is no
+    // arbitrary 0.5 m minimum camera-to-object distance.
+    if !sc.is_finite() || !tc.is_finite() || sc <= 0.0 || tc <= 0.0 {
         return None;
     }
     let p1 = [c1[0] + sc * d1[0], c1[1] + sc * d1[1], c1[2] + sc * d1[2]];
     let p2 = [c2[0] + tc * d2[0], c2[1] + tc * d2[1], c2[2] + tc * d2[2]];
     let gap = ((p1[0] - p2[0]).powi(2) + (p1[1] - p2[1]).powi(2) + (p1[2] - p2[2]).powi(2)).sqrt();
     let parallax_deg = b.abs().acos().to_degrees();
-    if parallax_deg < min_parallax_deg || gap > max_ray_gap_m {
+    if !gap.is_finite()
+        || !parallax_deg.is_finite()
+        || parallax_deg < min_parallax_deg
+        || gap > max_ray_gap_m
+    {
         return None;
     }
     Some(TriangulatedPoint {
