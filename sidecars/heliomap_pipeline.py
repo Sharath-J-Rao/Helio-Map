@@ -1458,6 +1458,8 @@ def main() -> None:
                 init_centers=centers, init_yaws_deg=yaws_opt,
                 init_pitch_deg=pitch_opt, init_roll_deg=roll_opt,
                 max_nfev=20, prune_outliers=False,
+                max_position_adjustment_m=max_position_adjustment_m,
+                max_yaw_adjustment_deg=max_yaw_adjustment_deg,
             )
             if np.isfinite(res6["err1"]).all() and (len(err1) == 0 or float(np.median(res6["err1"])) <= float(np.median(err1)) * 1.05):
                 centers = res6["centers"]
@@ -1498,6 +1500,8 @@ def main() -> None:
                         near_turn, is_turnaround, deg, z_ground=z_tie,
                         init_centers=centers, init_yaws_deg=yaws_opt, init_pitch_deg=pitch_opt, init_roll_deg=roll_opt,
                         max_nfev=14, prune_outliers=False,
+                        max_position_adjustment_m=max_position_adjustment_m,
+                        max_yaw_adjustment_deg=max_yaw_adjustment_deg,
                     )
                     if np.isfinite(res_s3["err1"]).all() and float(np.median(res_s3["err1"])) <= float(np.median(err1)) * 1.05:
                         centers, yaws_opt, pitch_opt, roll_opt = res_s3["centers"], res_s3["yaws_deg"], res_s3["pitch_deg"], res_s3["roll_deg"]
@@ -1537,6 +1541,8 @@ def main() -> None:
                             near_turn, is_turnaround, deg, z_ground=z_tie,
                             init_centers=centers, init_yaws_deg=yaws_opt, init_pitch_deg=pitch_opt, init_roll_deg=roll_opt,
                             max_nfev=14, prune_outliers=False,
+                        max_position_adjustment_m=max_position_adjustment_m,
+                        max_yaw_adjustment_deg=max_yaw_adjustment_deg,
                         )
                         if np.isfinite(res_s3["err1"]).all() and float(np.median(res_s3["err1"])) <= float(np.median(err1)) * 1.05:
                             centers, yaws_opt, pitch_opt, roll_opt = res_s3["centers"], res_s3["yaws_deg"], res_s3["pitch_deg"], res_s3["roll_deg"]
